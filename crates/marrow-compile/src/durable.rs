@@ -41,7 +41,7 @@ use marrow_syntax::{
 
 use crate::diag::{IdentityGap, SourceDiagnostic};
 use crate::scalar::ScalarType;
-use crate::types::{GArg, TypeRegistry};
+use crate::types::{GArg, GenericInvariant, TypeRegistry};
 
 /// The application's fixed ledger anchor path: one local application per
 /// project, so the anchor is the project itself.
@@ -348,7 +348,7 @@ impl DurableRegistry {
         stores: &[(String, &StoreDecl)],
         ledger: Option<&IdentityLedger>,
         diagnostics: &mut Vec<SourceDiagnostic>,
-    ) -> Self {
+    ) -> Result<Self, GenericInvariant> {
         let mut registry = Self::default();
         for (file, store) in stores {
             // A repeated placement name has no unambiguous address and cannot key a second
@@ -367,7 +367,7 @@ impl DurableRegistry {
                 continue;
             }
             if let Some(built) =
-                build_one(draft, records, resources, file, store, ledger, diagnostics)
+                build_one(draft, records, resources, file, store, ledger, diagnostics)?
             {
                 registry.declared_roots.push(built.name);
                 if let Some(root) = built.executable {
@@ -375,7 +375,7 @@ impl DurableRegistry {
                 }
             }
         }
-        registry
+        Ok(registry)
     }
 }
 
@@ -402,24 +402,26 @@ fn build_one(
     store: &StoreDecl,
     ledger: Option<&IdentityLedger>,
     diagnostics: &mut Vec<SourceDiagnostic>,
-) -> Option<BuiltRoot> {
+) -> Result<Option<BuiltRoot>, GenericInvariant> {
     if store.root.keys.len() > bounds::MAX_KEY_COLUMNS {
         diagnostics.push(unsupported(
             file,
             store.root.span,
             "a store key with more than eight columns",
         ));
-        return None;
+        return Ok(None);
     }
     // Resolve each root key column's scalar in declared tuple order. A singleton
     // root has no columns.
-    let key_scalars = resolve_key_scalars(
+    let Some(key_scalars) = resolve_key_scalars(
         file,
         store.root.span,
         &store.root.keys,
         records,
         diagnostics,
-    )?;
+    ) else {
+        return Ok(None);
+    };
     let Some(record) = records.by_name(&store.resource) else {
         diagnostics.push(SourceDiagnostic::at(
             Code::CheckType.as_str(),
@@ -427,11 +429,26 @@ fn build_one(
             store.span,
             format!("`{}` is not a resource in this project", store.resource),
         ));
-        return None;
+        return Ok(None);
     };
-    let (_, resource) = resources
+    let Some((_, resource)) = resources
         .iter()
-        .find(|(_, decl)| decl.name == store.resource)?;
+        .find(|(_, decl)| decl.name == store.resource)
+    else {
+        return Ok(None);
+    };
+
+    // Compiler-owned enum readiness is validated before the first ledger lookup.
+    // This keeps a malformed Ready body out of both contextual Unsupported
+    // diagnostics and durable identity resolution.
+    for field in &record.fields {
+        records.validate_durable_enum_shapes(field.ty)?;
+    }
+    for group in &record.groups {
+        for field in &group.fields {
+            records.validate_durable_enum_shapes(field.ty)?;
+        }
+    }
 
     // Resolve the durable graph's ledger identities. The application, the root
     // placement, its product, and each root key column anchor first; then the
@@ -478,6 +495,10 @@ fn build_one(
     let groups_and_branches =
         resolver.build_extras(draft, records, &resource.members, &store.resource);
 
+    if let Some(invariant) = resolver.invariant {
+        return Err(invariant);
+    }
+
     // Resolve the root's managed indexes before appending the group/branch members
     // (an index projects only the root's identity keys and top-level fields, so it
     // resolves against exactly those leaves). `members[0..record.fields.len()]` is
@@ -523,7 +544,7 @@ fn build_one(
     // operation over it is not additionally mislabelled "not yet executable"
     // (the identity gap is the diagnosis, whatever the shape).
     if !resolver.complete {
-        return None;
+        return Ok(None);
     }
     draft.set_application_identity(application);
     let key_columns: Vec<KeyColumn> = key_scalars
@@ -637,10 +658,10 @@ fn build_one(
     });
 
     if !executable {
-        return Some(BuiltRoot {
+        return Ok(Some(BuiltRoot {
             name: store.root.root.clone(),
             executable: None,
-        });
+        }));
     }
     // A flat root's top-level fields map positionally to `top_field_sites`, so
     // `top_field_sites[i]` is the field-leaf site of `record.fields[i]` (both in
@@ -658,7 +679,7 @@ fn build_one(
         })
         .collect();
 
-    Some(BuiltRoot {
+    Ok(Some(BuiltRoot {
         name: store.root.root.clone(),
         executable: Some(DurableRoot {
             name: store.root.root.clone(),
@@ -672,7 +693,7 @@ fn build_one(
             branches,
             indexes: lowered_indexes,
         }),
-    })
+    }))
 }
 
 /// Resolve each key column's scalar in declared tuple order, rejecting a key type
@@ -732,6 +753,9 @@ struct IdentityResolver<'a> {
     /// been resolved, so an enum reachable from several durable fields resolves —
     /// and reports any identity gap — exactly once.
     seen_enums: BTreeSet<String>,
+    /// The first compiler-owned enum-shape coherence failure. It bypasses source
+    /// diagnostics and aborts the durable build at the compile invariant boundary.
+    invariant: Option<GenericInvariant>,
     diagnostics: &'a mut Vec<SourceDiagnostic>,
 }
 
@@ -748,6 +772,7 @@ impl<'a> IdentityResolver<'a> {
             ledger,
             complete: true,
             seen_enums: BTreeSet::new(),
+            invariant: None,
             diagnostics,
         }
     }
@@ -822,12 +847,14 @@ impl<'a> IdentityResolver<'a> {
         enum_id: marrow_image::EnumId,
         depth: usize,
     ) -> DurableValueShape {
-        let Some(spelling) = records.enum_anchor_spelling(enum_id) else {
-            self.reject_value("this enum value");
+        let Some(variants) =
+            self.accept_ready_shape(records.enum_variants(enum_id), "this enum value")
+        else {
             return DurableValueShape::Scalar(ScalarType::Int.image());
         };
-        let Some(variants) = records.enum_variants(enum_id) else {
-            self.reject_value("this enum value");
+        let Some(spelling) =
+            self.accept_ready_shape(records.enum_anchor_spelling(enum_id), "this enum value")
+        else {
             return DurableValueShape::Scalar(ScalarType::Int.image());
         };
         // Resolve (and gap-report) an enum's anchors only the first time it is
@@ -850,6 +877,31 @@ impl<'a> IdentityResolver<'a> {
             })
             .collect();
         DurableValueShape::Enum { sum, members }
+    }
+
+    fn accept_ready_shape<T>(
+        &mut self,
+        result: Result<Option<T>, GenericInvariant>,
+        subject: &str,
+    ) -> Option<T> {
+        match result {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => {
+                self.reject_value(subject);
+                None
+            }
+            Err(invariant) => {
+                self.remember_invariant(invariant);
+                None
+            }
+        }
+    }
+
+    fn remember_invariant(&mut self, invariant: GenericInvariant) {
+        self.complete = false;
+        if self.invariant.is_none() {
+            self.invariant = Some(invariant);
+        }
     }
 
     /// Resolve one enum sum/member anchor. On the enum's first occurrence this is the
@@ -885,6 +937,9 @@ impl<'a> IdentityResolver<'a> {
     /// placeholder id — the caller discards the whole graph when `complete` is
     /// false, so the placeholder is never encoded.
     fn resolve(&mut self, kind: IdentityKind, path: &str) -> LedgerIdBytes {
+        if self.invariant.is_some() {
+            return LedgerIdBytes::from_bytes([0u8; 16]);
+        }
         let (live, retired) = match self.ledger {
             Some(ledger) => (ledger.lookup(kind, path), ledger.is_retired(kind, path)),
             None => (None, false),
@@ -1641,7 +1696,8 @@ fn unsupported(file: &str, span: SourceSpan, subject: &str) -> SourceDiagnostic 
 #[cfg(test)]
 mod generic_enum_shape_tests {
     use super::*;
-    use crate::types::MintSite;
+    use crate::types::{MintSite, TypeInstId, TypeInstKind};
+    use marrow_syntax::{Declaration, parse_source};
 
     /// A committed reserved enum reaches the durable-shape owner
     /// with its exact member and payload layout. Missing ledger rows may make the
@@ -1725,5 +1781,91 @@ mod generic_enum_shape_tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code, Code::CheckUnsupported.as_str());
         assert!(diagnostics[0].identity.is_none());
+    }
+
+    #[test]
+    fn ready_enum_with_struct_body_is_not_contextualized_or_resolved() {
+        let mut draft = ImageDraft::new();
+        let mut build_diagnostics = Vec::new();
+        let records =
+            TypeRegistry::build(&mut draft, &[], &[], &[], &[], &[], &mut build_diagnostics);
+        let option = records
+            .instantiate_reserved_option(
+                &mut draft,
+                GArg::Scalar(ScalarType::Int),
+                MintSite {
+                    file: "src/main.mw",
+                    span: SourceSpan::default(),
+                },
+            )
+            .expect("Option row mints ready");
+        let expected = GenericInvariant::TypeBodyKindMismatch {
+            id: TypeInstId::Enum(option),
+            body: TypeInstKind::Struct,
+        };
+        let mut diagnostics = Vec::new();
+        let mut resolver =
+            IdentityResolver::new("src/main.mw", SourceSpan::default(), None, &mut diagnostics);
+
+        assert!(
+            resolver
+                .accept_ready_shape::<()>(Err(expected), "this enum value")
+                .is_none()
+        );
+        assert_eq!(resolver.invariant, Some(expected));
+        assert!(resolver.seen_enums.is_empty());
+        drop(resolver);
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn durable_typed_error_stops_before_identity_or_draft_effects() {
+        let parsed = parse_source(
+            r#"resource Holder {
+    required value: Option<int>
+}
+
+store ^holders[id: int]: Holder
+"#,
+        );
+        assert!(parsed.diagnostics.is_empty());
+        let resource = parsed
+            .file
+            .declarations
+            .iter()
+            .find_map(|declaration| match declaration {
+                Declaration::Resource(resource) => Some(resource),
+                _ => None,
+            })
+            .expect("resource parses");
+        let resources = vec![("src/main.mw".to_string(), resource)];
+        let mut draft = ImageDraft::new();
+        let mut diagnostics = Vec::new();
+        let records =
+            TypeRegistry::build(&mut draft, &[], &[], &[], &[], &resources, &mut diagnostics);
+        assert!(diagnostics.is_empty());
+        let option = match records.by_name("Holder").expect("record exists").fields[0].ty {
+            GArg::Enum(id) => id,
+            _ => panic!("resource field resolves to Option"),
+        };
+        let expected = GenericInvariant::TypeBodyKindMismatch {
+            id: TypeInstId::Enum(option),
+            body: TypeInstKind::Struct,
+        };
+        let before = draft.encode().expect("seeded draft encodes");
+        let mut resolver =
+            IdentityResolver::new("src/main.mw", SourceSpan::default(), None, &mut diagnostics);
+        assert!(
+            resolver
+                .accept_ready_shape::<()>(Err(expected), "this durable value")
+                .is_none()
+        );
+        assert_eq!(resolver.invariant, Some(expected));
+        assert!(resolver.seen_enums.is_empty());
+        drop(resolver);
+        assert!(diagnostics.is_empty());
+        let after = draft.encode().expect("rejected draft still encodes");
+        assert_eq!(after.bytes, before.bytes);
+        assert_eq!(after.image_id, before.image_id);
     }
 }

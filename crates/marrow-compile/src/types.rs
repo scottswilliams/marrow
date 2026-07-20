@@ -184,6 +184,25 @@ pub(crate) enum CollSpec {
     Map { key: GArg, value: GArg },
 }
 
+impl CollSpec {
+    fn kind(self) -> CollectionKind {
+        match self {
+            Self::List { .. } => CollectionKind::List,
+            Self::Map { .. } => CollectionKind::Map,
+        }
+    }
+
+    fn definition(self) -> CollectionTypeDef {
+        match self {
+            Self::List { elem } => CollectionTypeDef::List { elem: elem.image() },
+            Self::Map { key, value } => CollectionTypeDef::Map {
+                key: key.image(),
+                value: value.image(),
+            },
+        }
+    }
+}
+
 /// The `none`/`some` and `ok`/`err` variant indices, fixed for every `Option` and
 /// `Result` instantiation so construction, `match`, and `try` agree on the tag.
 /// They follow from the declaration order of the reserved templates' variants.
@@ -228,6 +247,107 @@ impl ResolveRefusal {
     }
 }
 
+/// A generic-resolution failure is either a source-semantic refusal or a compiler
+/// coherence failure. Only the refusal arm may enter a rejected cache row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveError {
+    Refusal(ResolveRefusal),
+    Invariant(GenericInvariant),
+}
+
+impl From<ResolveRefusal> for ResolveError {
+    fn from(refusal: ResolveRefusal) -> Self {
+        Self::Refusal(refusal)
+    }
+}
+
+impl From<GenericInvariant> for ResolveError {
+    fn from(invariant: GenericInvariant) -> Self {
+        Self::Invariant(invariant)
+    }
+}
+
+/// Whether a generic value-type template or instantiated body is product- or
+/// sum-shaped. This remains compiler-private bookkeeping, not a source type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeInstKind {
+    Struct,
+    Enum,
+}
+
+/// Which compiler-owned collection family participates in a cache/draft mismatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollectionKind {
+    List,
+    Map,
+}
+
+/// Why a proof-clone boundary could not produce an isolated coherent owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProofCloneError {
+    UnstableFillState,
+    LimitOwnerNotOpen,
+}
+
+/// A closed classification of malformed generic-cache bookkeeping. These cases are
+/// compiler coherence failures and cannot be contextualized as source Unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenericCacheInvariant {
+    ActiveBatchMissing,
+    ActiveBatchRange,
+    ActiveRowCardinality,
+    ActiveRowKeyMismatch,
+    ActiveFillStackNotEmpty,
+    FailureIndexOutOfRange,
+    DependentIndexOutOfRange,
+    StableRowInActiveBatch,
+    IncompleteRowWithoutRefusal,
+    FillingReuseOutsideBatch,
+    SettledRowMissing,
+    SettledRowStillFilling,
+    FillStackMismatch,
+}
+
+/// Detailed compiler-private causes that cross the build boundary only through the
+/// redacted public `CompileInvariant` wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenericInvariant {
+    ProofClone(ProofCloneError),
+    CacheState(GenericCacheInvariant),
+    ReservedTemplateMissing(Reserved),
+    TemplateKindMismatch {
+        template: usize,
+        expected: TypeInstKind,
+        actual: TypeInstKind,
+    },
+    TypeBodyKindMismatch {
+        id: TypeInstId,
+        body: TypeInstKind,
+    },
+    ReadyBodyMissing(TypeInstId),
+    ReadyEnumVariantMissing {
+        id: EnumId,
+        template: usize,
+        variant: usize,
+    },
+    CollectionIndexMismatch {
+        kind: CollectionKind,
+        cache_index: usize,
+        draft_index: usize,
+    },
+}
+
+/// A row position already proven to be relative to the active fill batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FillOffset(usize);
+
+/// One monotone refusal update waiting to traverse reverse dependency edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRefusal {
+    offset: FillOffset,
+    refusal: ResolveRefusal,
+}
+
 /// Whether `name` is a reserved generic type name the user cannot redeclare. The
 /// toolchain owns `Option`/`Result` (as generic enums) and `List`/`Map` (as
 /// compiler collections).
@@ -261,6 +381,9 @@ struct TemplateVariant {
     payload: Vec<TemplatePayload>,
 }
 
+type TemplateVariantPayload = (usize, Vec<(String, TypeExpr)>);
+pub(crate) type ResolvedEnumVariants = Vec<(String, Vec<GArg>)>;
+
 /// The member shape of a generic type template: a `struct`'s named fields or an
 /// `enum`'s variants, each carried as a type expression over the template's type
 /// parameters and substituted at instantiation.
@@ -268,6 +391,15 @@ struct TemplateVariant {
 enum TemplateBody {
     Struct(Vec<(String, TypeExpr)>),
     Enum(Vec<TemplateVariant>),
+}
+
+impl TemplateBody {
+    fn kind(&self) -> TypeInstKind {
+        match self {
+            Self::Struct(_) => TypeInstKind::Struct,
+            Self::Enum(_) => TypeInstKind::Enum,
+        }
+    }
 }
 
 /// One generic value-type template: a `struct Name[T, ...]` or `enum Name[T, ...]`
@@ -299,6 +431,15 @@ pub(crate) enum InstBody {
     Enum(Vec<InstVariant>),
 }
 
+impl InstBody {
+    fn kind(&self) -> TypeInstKind {
+        match self {
+            Self::Struct(_) => TypeInstKind::Struct,
+            Self::Enum(_) => TypeInstKind::Enum,
+        }
+    }
+}
+
 /// One resolved variant of a minted enum instantiation: its name and the concrete
 /// value types its payload fields carry, in declaration order.
 #[derive(Clone)]
@@ -312,6 +453,15 @@ pub(crate) struct InstVariant {
 pub(crate) enum TypeInstId {
     Record(TypeId),
     Enum(EnumId),
+}
+
+impl TypeInstId {
+    fn kind(self) -> TypeInstKind {
+        match self {
+            Self::Record(_) => TypeInstKind::Struct,
+            Self::Enum(_) => TypeInstKind::Enum,
+        }
+    }
 }
 
 /// A sortable active-batch key for a generic type row. Image IDs are insertion
@@ -605,32 +755,117 @@ pub(crate) struct TypeRegistry {
     /// order. Interior-mutable so a shared `&TypeRegistry` can mint one on first use
     /// of a concrete `List`/`Map`, deduping by source element/key/value types.
     collections: RefCell<Vec<CollSpec>>,
+    /// A coherence failure found while the declare/fill build still owned this
+    /// registry mutably. The public build driver checks it before any consumer runs.
+    build_invariant: Option<GenericInvariant>,
 }
 
 impl TypeRegistry {
+    /// Validate the three representations that make one instantiated body usable:
+    /// the template declaration, the reserved image-ID domain, and the resolved
+    /// body shape. The image ID is checked against the body first because that is
+    /// the direct safety boundary every semantic reader relies on.
+    fn validate_inst_body(
+        &self,
+        template: usize,
+        id: TypeInstId,
+        body: &InstBody,
+    ) -> Result<(), GenericInvariant> {
+        let body_kind = body.kind();
+        if id.kind() != body_kind {
+            return Err(GenericInvariant::TypeBodyKindMismatch {
+                id,
+                body: body_kind,
+            });
+        }
+        let template_kind = self.type_templates[template].body.kind();
+        if template_kind != id.kind() {
+            return Err(GenericInvariant::TemplateKindMismatch {
+                template,
+                expected: template_kind,
+                actual: id.kind(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Return a semantic body only after the central template/ID/body law holds.
+    /// Filling and Rejected rows deliberately remain unavailable; their immutable
+    /// template/argument metadata is reserved for display spelling only.
+    fn ready_inst_body<'a>(
+        &self,
+        inst: &'a TypeInst,
+    ) -> Result<Option<&'a InstBody>, GenericInvariant> {
+        let TypeInstState::Ready(body) = &inst.state else {
+            return Ok(None);
+        };
+        self.validate_inst_body(inst.template, inst.id, body)?;
+        Ok(Some(body))
+    }
+
     /// The image enum index of the reserved `Option[inner]`, minting it on first use.
     pub(crate) fn instantiate_reserved_option(
         &self,
         draft: &mut ImageDraft,
         inner: GArg,
         site: MintSite<'_>,
-    ) -> Result<EnumId, ResolveRefusal> {
-        let template = self.reserved_template(Reserved::Option);
+    ) -> Result<EnumId, ResolveError> {
+        let template = self.application_template("Option")?;
         match self.mint_type_instance(draft, template, &[inner], site) {
             Ok(TypeInstId::Enum(id)) => Ok(id),
-            Ok(TypeInstId::Record(_)) => {
-                unreachable!("the reserved Option template mints an enum for one value argument")
-            }
-            Err(refusal) => Err(refusal),
+            Ok(TypeInstId::Record(_)) => Err(ResolveError::Invariant(
+                GenericInvariant::TemplateKindMismatch {
+                    template,
+                    expected: TypeInstKind::Enum,
+                    actual: TypeInstKind::Struct,
+                },
+            )),
+            Err(error) => Err(error),
         }
     }
 
+    /// Select the compiler-owned template for one generic application. Reserved
+    /// applications resolve by their reserved identity, never by a same-spelled
+    /// user row, and both reserved templates are required to remain enums.
+    pub(crate) fn application_template(&self, head: &str) -> Result<usize, ResolveError> {
+        let reserved = match head {
+            "Option" => Some(Reserved::Option),
+            "Result" => Some(Reserved::Result),
+            _ => None,
+        };
+        let template = if let Some(reserved) = reserved {
+            self.type_templates
+                .iter()
+                .position(|template| template.reserved == Some(reserved))
+                .ok_or(ResolveError::Invariant(
+                    GenericInvariant::ReservedTemplateMissing(reserved),
+                ))?
+        } else {
+            self.type_template_by_name(head)
+                .ok_or(ResolveError::Refusal(ResolveRefusal::Unsupported))?
+        };
+        if reserved.is_some() {
+            let actual = self.type_templates[template].body.kind();
+            if actual != TypeInstKind::Enum {
+                return Err(ResolveError::Invariant(
+                    GenericInvariant::TemplateKindMismatch {
+                        template,
+                        expected: TypeInstKind::Enum,
+                        actual,
+                    },
+                ));
+            }
+        }
+        Ok(template)
+    }
+
     /// The template index of a reserved toolchain generic.
+    #[cfg(test)]
     fn reserved_template(&self, reserved: Reserved) -> usize {
-        self.type_templates
-            .iter()
-            .position(|template| template.reserved == Some(reserved))
-            .expect("the reserved Option/Result templates are registered at build")
+        match reserved {
+            Reserved::Option => 0,
+            Reserved::Result => 1,
+        }
     }
 
     /// The template index of a generic value type named `head` (a reserved
@@ -665,34 +900,47 @@ impl TypeRegistry {
     pub(crate) fn template_struct_fields(
         &self,
         template: usize,
-    ) -> Option<Vec<(String, TypeExpr)>> {
+    ) -> Result<Vec<(String, TypeExpr)>, GenericInvariant> {
         match &self.type_templates[template].body {
-            TemplateBody::Struct(fields) => Some(fields.clone()),
-            TemplateBody::Enum(_) => None,
+            TemplateBody::Struct(fields) => Ok(fields.clone()),
+            TemplateBody::Enum(_) => Err(GenericInvariant::TemplateKindMismatch {
+                template,
+                expected: TypeInstKind::Struct,
+                actual: TypeInstKind::Enum,
+            }),
         }
     }
 
     /// The declared payload field names and type expressions of one variant of a
-    /// generic enum template, for construction inference. `None` if the template is a
-    /// struct or has no such variant. The `Some` result also reports whether the
-    /// variant exists (an empty payload is `Some(vec![])`).
+    /// generic enum template, for construction inference. The returned ordinal binds
+    /// the later Ready-body lookup to the exact template member selected here.
+    /// `None` means an enum template has no such variant; a struct template is an
+    /// exact kind invariant rather than an absent enum member.
     pub(crate) fn template_variant_payload(
         &self,
         template: usize,
         variant: &str,
-    ) -> Option<Vec<(String, TypeExpr)>> {
+    ) -> Result<Option<TemplateVariantPayload>, GenericInvariant> {
         match &self.type_templates[template].body {
-            TemplateBody::Enum(variants) => variants
+            TemplateBody::Enum(variants) => Ok(variants
                 .iter()
-                .find(|candidate| candidate.name == variant)
-                .map(|candidate| {
-                    candidate
-                        .payload
-                        .iter()
-                        .map(|field| (field.name.clone(), field.ty.clone()))
-                        .collect()
-                }),
-            TemplateBody::Struct(_) => None,
+                .enumerate()
+                .find(|(_, candidate)| candidate.name == variant)
+                .map(|(index, candidate)| {
+                    (
+                        index,
+                        candidate
+                            .payload
+                            .iter()
+                            .map(|field| (field.name.clone(), field.ty.clone()))
+                            .collect(),
+                    )
+                })),
+            TemplateBody::Struct(_) => Err(GenericInvariant::TemplateKindMismatch {
+                template,
+                expected: TypeInstKind::Enum,
+                actual: TypeInstKind::Struct,
+            }),
         }
     }
 
@@ -705,7 +953,7 @@ impl TypeRegistry {
         draft: &mut ImageDraft,
         annotation: &TypeExpr,
         site: MintSite<'_>,
-    ) -> Result<GArg, ResolveRefusal> {
+    ) -> Result<GArg, ResolveError> {
         self.resolve_garg_expanded(draft, &self.expand(annotation), &[], site)
     }
 
@@ -718,7 +966,7 @@ impl TypeRegistry {
         ty: &TypeExpr,
         subst: &[(String, GArg)],
         site: MintSite<'_>,
-    ) -> Result<GArg, ResolveRefusal> {
+    ) -> Result<GArg, ResolveError> {
         self.resolve_garg_expanded(draft, &self.expand(ty), subst, site)
     }
 
@@ -728,7 +976,7 @@ impl TypeRegistry {
         ty: &TypeExpr,
         subst: &[(String, GArg)],
         site: MintSite<'_>,
-    ) -> Result<GArg, ResolveRefusal> {
+    ) -> Result<GArg, ResolveError> {
         match ty {
             TypeExpr::Name { text, .. } => {
                 if let Some((_, arg)) = subst.iter().find(|(name, _)| name == text) {
@@ -742,36 +990,34 @@ impl TypeRegistry {
                 } else {
                     self.enum_by_name(text)
                         .map(|info| GArg::Enum(info.enum_id))
-                        .ok_or(ResolveRefusal::Unsupported)
+                        .ok_or(ResolveError::Refusal(ResolveRefusal::Unsupported))
                 }
             }
             TypeExpr::Apply { head, args, .. } => match head.as_str() {
                 "List" => {
                     let [elem] = args.as_slice() else {
-                        return Err(ResolveRefusal::Unsupported);
+                        return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
                     };
                     let elem =
                         self.resolve_garg_expanded(draft, &self.expand(elem), subst, site)?;
-                    Ok(GArg::Collection(self.instantiate_list(draft, elem)))
+                    Ok(GArg::Collection(self.instantiate_list(draft, elem)?))
                 }
                 "Map" => {
                     let [key, value] = args.as_slice() else {
-                        return Err(ResolveRefusal::Unsupported);
+                        return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
                     };
                     let key = self.resolve_garg_expanded(draft, &self.expand(key), subst, site)?;
                     // A map key is drawn from the durable-key scalar family; a struct,
                     // enum, collection, or decimal key is not admitted.
                     if !key.is_key_type() {
-                        return Err(ResolveRefusal::Unsupported);
+                        return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
                     }
                     let value =
                         self.resolve_garg_expanded(draft, &self.expand(value), subst, site)?;
-                    Ok(GArg::Collection(self.instantiate_map(draft, key, value)))
+                    Ok(GArg::Collection(self.instantiate_map(draft, key, value)?))
                 }
                 _ => {
-                    let template = self
-                        .type_template_by_name(head)
-                        .ok_or(ResolveRefusal::Unsupported)?;
+                    let template = self.application_template(head)?;
                     let mut resolved = Vec::with_capacity(args.len());
                     for arg in args {
                         resolved.push(self.resolve_garg_expanded(
@@ -782,7 +1028,7 @@ impl TypeRegistry {
                         )?);
                     }
                     if resolved.len() != self.type_templates[template].type_params.len() {
-                        return Err(ResolveRefusal::Unsupported);
+                        return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
                     }
                     // Concrete constraint revalidation: every resolved argument (a
                     // `Param` only reaches here in the throwaway template-check draft)
@@ -796,7 +1042,7 @@ impl TypeRegistry {
                             && !matches!(arg, GArg::Param(_))
                             && !arg.satisfies(*constraint)
                         {
-                            return Err(ResolveRefusal::Unsupported);
+                            return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
                         }
                     }
                     self.mint_type_instance(draft, template, &resolved, site)
@@ -806,7 +1052,7 @@ impl TypeRegistry {
                         })
                 }
             },
-            _ => Err(ResolveRefusal::Unsupported),
+            _ => Err(ResolveError::Refusal(ResolveRefusal::Unsupported)),
         }
     }
 
@@ -824,7 +1070,7 @@ impl TypeRegistry {
         template: usize,
         args: &[GArg],
         site: MintSite<'_>,
-    ) -> Result<TypeInstId, ResolveRefusal> {
+    ) -> Result<TypeInstId, ResolveError> {
         let existing = self
             .generics
             .borrow()
@@ -832,13 +1078,50 @@ impl TypeRegistry {
             .iter()
             .position(|inst| inst.template == template && inst.args == args);
         if let Some(index) = existing {
-            self.record_active_dependency(index);
-            let generics = self.generics.borrow();
-            let inst = &generics.type_insts[index];
-            return match inst.state {
-                TypeInstState::Ready(_) | TypeInstState::Filling { .. } => Ok(inst.id),
-                TypeInstState::Rejected(refusal) => Err(refusal),
+            let mut generics = self.generics.borrow_mut();
+            let id = generics.type_insts[index].id;
+            match &generics.type_insts[index].state {
+                TypeInstState::Ready(_) => {
+                    self.ready_inst_body(&generics.type_insts[index])?;
+                    return Ok(id);
+                }
+                TypeInstState::Rejected(refusal) => {
+                    return Err(ResolveError::Refusal(*refusal));
+                }
+                TypeInstState::Filling { .. } => {}
+            }
+            let Some(start) = generics.fill_batch_start else {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::FillingReuseOutsideBatch,
+                )));
             };
+            let Some(&dependent) = generics.fill_stack.last() else {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::FillingReuseOutsideBatch,
+                )));
+            };
+            let valid = index >= start
+                && index < generics.type_insts.len()
+                && dependent >= start
+                && dependent < generics.type_insts.len()
+                && generics.fill_rows.get(&TypeInstKey::from(id)) == Some(&index)
+                && matches!(
+                    generics.type_insts[dependent].state,
+                    TypeInstState::Filling { .. }
+                )
+                && generics
+                    .fill_rows
+                    .get(&TypeInstKey::from(generics.type_insts[dependent].id))
+                    == Some(&dependent);
+            if !valid {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::FillingReuseOutsideBatch,
+                )));
+            }
+            if dependent != index {
+                generics.type_insts[index].dependents.push(dependent);
+            }
+            return Ok(id);
         }
         {
             let generics = self.generics.borrow();
@@ -860,7 +1143,7 @@ impl TypeRegistry {
                     site,
                     "a generic type likely nests inside itself over an ever-growing type",
                 );
-                return Err(ResolveRefusal::Limit);
+                return Err(ResolveError::Refusal(ResolveRefusal::Limit));
             }
         }
         // Reserve the image index and a provisional cache row before filling, so a
@@ -908,12 +1191,7 @@ impl TypeRegistry {
             generics.fill_stack.push(inst_index);
         }
         let filled = self.fill_type_body(draft, template, id, args, site);
-        let outermost = {
-            let mut generics = self.generics.borrow_mut();
-            let popped = generics.fill_stack.pop();
-            debug_assert_eq!(popped, Some(inst_index));
-            generics.fill_stack.is_empty()
-        };
+        let outermost = self.finish_fill_stack(inst_index)?;
         let immediate_refusal = match filled {
             Ok(body) => {
                 self.record_inst_body_dependencies(inst_index, &body);
@@ -921,12 +1199,15 @@ impl TypeRegistry {
                     TypeInstState::Filling { staged: Some(body) };
                 None
             }
-            Err(refusal) => {
+            Err(ResolveError::Refusal(refusal)) => {
                 self.generics
                     .borrow_mut()
                     .fill_failures
                     .push((inst_index, refusal));
                 Some(refusal)
+            }
+            Err(ResolveError::Invariant(invariant)) => {
+                return Err(ResolveError::Invariant(invariant));
             }
         };
         if outermost {
@@ -934,9 +1215,22 @@ impl TypeRegistry {
             return self.settled_type_result(inst_index, id);
         }
         match immediate_refusal {
-            Some(refusal) => Err(refusal),
+            Some(refusal) => Err(ResolveError::Refusal(refusal)),
             None => Ok(id),
         }
+    }
+
+    /// Close one native fill frame. A mismatch is observed without consuming the
+    /// actual top frame so the first cache invariant preserves all hostile state.
+    fn finish_fill_stack(&self, inst_index: usize) -> Result<bool, ResolveError> {
+        let mut generics = self.generics.borrow_mut();
+        if generics.fill_stack.last() != Some(&inst_index) {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::FillStackMismatch,
+            )));
+        }
+        generics.fill_stack.pop();
+        Ok(generics.fill_stack.is_empty())
     }
 
     /// Resolve a reserved type instantiation's members under its argument
@@ -950,7 +1244,16 @@ impl TypeRegistry {
         id: TypeInstId,
         args: &[GArg],
         site: MintSite<'_>,
-    ) -> Result<InstBody, ResolveRefusal> {
+    ) -> Result<InstBody, ResolveError> {
+        let body_kind = self.type_templates[template].body.kind();
+        if id.kind() != body_kind {
+            return Err(ResolveError::Invariant(
+                GenericInvariant::TypeBodyKindMismatch {
+                    id,
+                    body: body_kind,
+                },
+            ));
+        }
         let subst: Vec<(String, GArg)> = self.type_templates[template]
             .type_params
             .iter()
@@ -971,9 +1274,15 @@ impl TypeRegistry {
                     });
                     resolved.push((fname.clone(), arg));
                 }
-                if let TypeInstId::Record(ty) = id {
-                    draft.set_record_fields(ty, defs);
-                }
+                let TypeInstId::Record(ty) = id else {
+                    return Err(ResolveError::Invariant(
+                        GenericInvariant::TypeBodyKindMismatch {
+                            id,
+                            body: TypeInstKind::Struct,
+                        },
+                    ));
+                };
+                draft.set_record_fields(ty, defs);
                 InstBody::Struct(resolved)
             }
             TemplateBody::Enum(variants) => {
@@ -1014,9 +1323,15 @@ impl TypeRegistry {
                         payload,
                     });
                 }
-                if let TypeInstId::Enum(enum_id) = id {
-                    draft.set_enum_variants(enum_id, defs);
-                }
+                let TypeInstId::Enum(enum_id) = id else {
+                    return Err(ResolveError::Invariant(
+                        GenericInvariant::TypeBodyKindMismatch {
+                            id,
+                            body: TypeInstKind::Enum,
+                        },
+                    ));
+                };
+                draft.set_enum_variants(enum_id, defs);
                 InstBody::Enum(resolved)
             }
         })
@@ -1084,131 +1399,199 @@ impl TypeRegistry {
 
     fn strengthen_refusal(
         refusals: &mut [Option<ResolveRefusal>],
-        start: usize,
-        index: usize,
+        offset: FillOffset,
         incoming: ResolveRefusal,
-    ) -> Result<bool, ResolveRefusal> {
-        let Some(offset) = index.checked_sub(start) else {
-            return Err(ResolveRefusal::Unsupported);
-        };
-        let Some(slot) = refusals.get_mut(offset) else {
-            return Err(ResolveRefusal::Unsupported);
-        };
+    ) -> Option<ResolveRefusal> {
+        let slot = &mut refusals[offset.0];
         let joined = slot.map_or(incoming, |current| current.join(incoming));
         if *slot == Some(joined) {
-            Ok(false)
+            None
         } else {
             *slot = Some(joined);
-            Ok(true)
+            Some(joined)
         }
     }
 
-    fn settle_fill_batch(&self) -> Result<(), ResolveRefusal> {
+    /// Publish one prevalidated staged body. The helper remains typed even though
+    /// settlement validates the complete plan first, so a hostile internal caller
+    /// cannot silently leave a row provisional or publish an incoherent body.
+    fn commit_ready_state(&self, inst: &mut TypeInst) -> Result<(), ResolveError> {
+        let TypeInstState::Filling { staged } = &inst.state else {
+            return Err(GenericInvariant::CacheState(
+                GenericCacheInvariant::StableRowInActiveBatch,
+            )
+            .into());
+        };
+        let Some(body) = staged.as_ref() else {
+            return Err(GenericInvariant::CacheState(
+                GenericCacheInvariant::IncompleteRowWithoutRefusal,
+            )
+            .into());
+        };
+        self.validate_inst_body(inst.template, inst.id, body)?;
+
+        let body = match &mut inst.state {
+            TypeInstState::Filling { staged } => staged.take().ok_or({
+                ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::IncompleteRowWithoutRefusal,
+                ))
+            })?,
+            TypeInstState::Ready(_) | TypeInstState::Rejected(_) => {
+                return Err(GenericInvariant::CacheState(
+                    GenericCacheInvariant::StableRowInActiveBatch,
+                )
+                .into());
+            }
+        };
+        inst.state = TypeInstState::Ready(body);
+        Ok(())
+    }
+
+    fn settle_fill_batch(&self) -> Result<(), ResolveError> {
         let mut generics = self.generics.borrow_mut();
-        let Some(start) = generics.fill_batch_start.take() else {
-            return Err(ResolveRefusal::Unsupported);
+        let Some(start) = generics.fill_batch_start else {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::ActiveBatchMissing,
+            )));
         };
         let end = generics.type_insts.len();
         let Some(active_len) = end.checked_sub(start) else {
-            return Err(ResolveRefusal::Unsupported);
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::ActiveBatchRange,
+            )));
         };
-        let fill_rows = std::mem::take(&mut generics.fill_rows);
-        let mut coherent = fill_rows.len() == active_len
-            && fill_rows.iter().all(|(key, index)| {
-                (*index >= start)
-                    && (*index < end)
-                    && generics
-                        .type_insts
-                        .get(*index)
-                        .is_some_and(|inst| TypeInstKey::from(inst.id) == *key)
-            });
+        if !generics.fill_stack.is_empty() {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::ActiveFillStackNotEmpty,
+            )));
+        }
+        if generics.fill_rows.len() != active_len {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::ActiveRowCardinality,
+            )));
+        }
+        if !generics.fill_rows.iter().all(|(key, index)| {
+            (*index >= start)
+                && (*index < end)
+                && generics
+                    .type_insts
+                    .get(*index)
+                    .is_some_and(|inst| TypeInstKey::from(inst.id) == *key)
+        }) {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::ActiveRowKeyMismatch,
+            )));
+        }
+        if generics
+            .fill_failures
+            .iter()
+            .any(|(index, _)| *index < start || *index >= end)
+        {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::FailureIndexOutOfRange,
+            )));
+        }
+
         let mut refusals = vec![None; active_len];
         let mut pending = VecDeque::new();
-
-        // A provisional row with no completed body is itself unsupported. Seed it
-        // before propagation so none of its reverse dependents can be promoted.
-        for index in start..end {
-            if matches!(
-                generics.type_insts[index].state,
-                TypeInstState::Filling { staged: None }
-            ) && Self::strengthen_refusal(
-                &mut refusals,
-                start,
-                index,
-                ResolveRefusal::Unsupported,
-            )? {
-                pending.push_back(index);
+        for &(index, refusal) in &generics.fill_failures {
+            let offset = FillOffset(index - start);
+            if let Some(refusal) = Self::strengthen_refusal(&mut refusals, offset, refusal) {
+                pending.push_back(PendingRefusal { offset, refusal });
             }
         }
-
-        for (index, refusal) in std::mem::take(&mut generics.fill_failures) {
-            if Self::strengthen_refusal(&mut refusals, start, index, refusal)? {
-                pending.push_back(index);
-            }
-        }
-
-        let reverse: Vec<Vec<usize>> = generics.type_insts[start..]
-            .iter_mut()
-            .map(|inst| std::mem::take(&mut inst.dependents))
-            .collect();
-        while let Some(dependency) = pending.pop_front() {
-            let offset = dependency
-                .checked_sub(start)
-                .ok_or(ResolveRefusal::Unsupported)?;
-            let refusal = refusals
-                .get(offset)
-                .copied()
-                .flatten()
-                .ok_or(ResolveRefusal::Unsupported)?;
-            let dependents = reverse.get(offset).ok_or(ResolveRefusal::Unsupported)?;
-            for &dependent in dependents {
-                if Self::strengthen_refusal(&mut refusals, start, dependent, refusal)? {
-                    pending.push_back(dependent);
-                }
-            }
-        }
-
-        for (offset, inst) in generics.type_insts[start..].iter_mut().enumerate() {
-            let refusal = refusals[offset];
-            let prior = std::mem::replace(
-                &mut inst.state,
-                TypeInstState::Rejected(ResolveRefusal::Unsupported),
-            );
-            inst.state = match prior {
-                TypeInstState::Filling { staged } => match (refusal, staged) {
-                    (Some(refusal), _) => TypeInstState::Rejected(refusal),
-                    (None, Some(body)) => TypeInstState::Ready(body),
-                    (None, None) => TypeInstState::Rejected(ResolveRefusal::Unsupported),
-                },
-                stable @ (TypeInstState::Ready(_) | TypeInstState::Rejected(_)) => {
-                    coherent = false;
-                    stable
-                }
+        for (offset, inst) in generics.type_insts[start..].iter().enumerate() {
+            let TypeInstState::Filling { staged } = &inst.state else {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::StableRowInActiveBatch,
+                )));
             };
+            if inst
+                .dependents
+                .iter()
+                .any(|dependent| *dependent < start || *dependent >= end)
+            {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::DependentIndexOutOfRange,
+                )));
+            }
+            if staged.is_none() && refusals[offset].is_none() {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::IncompleteRowWithoutRefusal,
+                )));
+            }
         }
-        if coherent {
-            Ok(())
-        } else {
-            Err(ResolveRefusal::Unsupported)
+
+        while let Some(work) = pending.pop_front() {
+            // An earlier weaker update may still be queued after this row has joined
+            // a stronger refusal. Only the current lattice value traverses edges.
+            if refusals[work.offset.0] != Some(work.refusal) {
+                continue;
+            }
+            for &dependent in &generics.type_insts[start + work.offset.0].dependents {
+                let offset = FillOffset(dependent - start);
+                if let Some(refusal) = Self::strengthen_refusal(&mut refusals, offset, work.refusal)
+                {
+                    pending.push_back(PendingRefusal { offset, refusal });
+                }
+            }
         }
+
+        // Validate the complete commit plan before moving any body.
+        for (offset, inst) in generics.type_insts[start..].iter().enumerate() {
+            let TypeInstState::Filling { staged } = &inst.state else {
+                return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    GenericCacheInvariant::StableRowInActiveBatch,
+                )));
+            };
+            if refusals[offset].is_none() {
+                let Some(body) = staged.as_ref() else {
+                    return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                        GenericCacheInvariant::IncompleteRowWithoutRefusal,
+                    )));
+                };
+                self.validate_inst_body(inst.template, inst.id, body)?;
+            }
+        }
+
+        // Every coherence check and refusal propagation above is read-only with
+        // respect to the owner. Move state only after the whole batch is validated.
+        for (inst, refusal) in generics.type_insts[start..].iter_mut().zip(refusals) {
+            if let Some(refusal) = refusal {
+                inst.state = TypeInstState::Rejected(refusal);
+            } else {
+                self.commit_ready_state(inst)?;
+            }
+        }
+        generics.fill_batch_start = None;
+        generics.fill_rows.clear();
+        generics.fill_failures = Vec::new();
+        for inst in &mut generics.type_insts[start..] {
+            inst.dependents = Vec::new();
+        }
+        Ok(())
     }
 
     fn settled_type_result(
         &self,
         index: usize,
         id: TypeInstId,
-    ) -> Result<TypeInstId, ResolveRefusal> {
-        let mut generics = self.generics.borrow_mut();
-        let Some(inst) = generics.type_insts.get_mut(index) else {
-            return Err(ResolveRefusal::Unsupported);
+    ) -> Result<TypeInstId, ResolveError> {
+        let generics = self.generics.borrow();
+        let Some(inst) = generics.type_insts.get(index) else {
+            return Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::SettledRowMissing,
+            )));
         };
-        match inst.state {
-            TypeInstState::Ready(_) => Ok(id),
-            TypeInstState::Rejected(refusal) => Err(refusal),
-            TypeInstState::Filling { .. } => {
-                inst.state = TypeInstState::Rejected(ResolveRefusal::Unsupported);
-                Err(ResolveRefusal::Unsupported)
+        match &inst.state {
+            TypeInstState::Ready(_) => {
+                self.ready_inst_body(inst)?;
+                Ok(id)
             }
+            TypeInstState::Rejected(refusal) => Err(ResolveError::Refusal(*refusal)),
+            TypeInstState::Filling { .. } => Err(ResolveError::Invariant(
+                GenericInvariant::CacheState(GenericCacheInvariant::SettledRowStillFilling),
+            )),
         }
     }
 
@@ -1262,54 +1645,80 @@ impl TypeRegistry {
     /// The template index and concrete arguments a minted type instantiation came
     /// from, if `id` names one. Used by generic-function inference to unify a
     /// parameter type `Pair<T, U>` against an argument's instantiation.
-    pub(crate) fn instantiation_of(&self, id: TypeInstId) -> Option<(usize, Vec<GArg>)> {
-        self.generics
-            .borrow()
-            .type_insts
-            .iter()
-            .find(|inst| inst.id == id && matches!(inst.state, TypeInstState::Ready(_)))
-            .map(|inst| (inst.template, inst.args.clone()))
+    pub(crate) fn instantiation_of(
+        &self,
+        id: TypeInstId,
+    ) -> Result<Option<(usize, Vec<GArg>)>, GenericInvariant> {
+        let generics = self.generics.borrow();
+        let Some(inst) = generics.type_insts.iter().find(|inst| inst.id == id) else {
+            return Ok(None);
+        };
+        if self.ready_inst_body(inst)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((inst.template, inst.args.clone())))
     }
 
     /// The resolved member shape of a minted type instantiation, if `id` names one.
-    pub(crate) fn type_inst_body(&self, id: TypeInstId) -> Option<InstBody> {
-        self.generics.borrow().type_insts.iter().find_map(|inst| {
-            (inst.id == id)
-                .then_some(&inst.state)
-                .and_then(|state| match state {
-                    TypeInstState::Ready(body) => Some(body.clone()),
-                    TypeInstState::Filling { .. } | TypeInstState::Rejected(_) => None,
-                })
-        })
+    pub(crate) fn type_inst_body(
+        &self,
+        id: TypeInstId,
+    ) -> Result<Option<InstBody>, GenericInvariant> {
+        let generics = self.generics.borrow();
+        let Some(inst) = generics.type_insts.iter().find(|inst| inst.id == id) else {
+            return Ok(None);
+        };
+        Ok(self.ready_inst_body(inst)?.cloned())
     }
 
     /// The `Option<T>` argument an enum instantiation carries, if it is the reserved
     /// `Option` template's.
-    pub(crate) fn as_option(&self, id: EnumId) -> Option<GArg> {
+    pub(crate) fn as_option(&self, id: EnumId) -> Result<Option<GArg>, GenericInvariant> {
         let generics = self.generics.borrow();
-        let inst = generics.type_insts.iter().find(|inst| {
-            inst.id == TypeInstId::Enum(id) && matches!(inst.state, TypeInstState::Ready(_))
-        })?;
-        (self.type_templates[inst.template].reserved == Some(Reserved::Option))
-            .then(|| inst.args[0])
+        let Some(inst) = generics
+            .type_insts
+            .iter()
+            .find(|inst| inst.id == TypeInstId::Enum(id))
+        else {
+            return Ok(None);
+        };
+        if self.ready_inst_body(inst)?.is_none() {
+            return Ok(None);
+        }
+        Ok(
+            (self.type_templates[inst.template].reserved == Some(Reserved::Option))
+                .then(|| inst.args[0]),
+        )
     }
 
     /// The `Result<T, E>` arguments an enum instantiation carries, if it is the
     /// reserved `Result` template's.
-    pub(crate) fn as_result(&self, id: EnumId) -> Option<(GArg, GArg)> {
+    pub(crate) fn as_result(&self, id: EnumId) -> Result<Option<(GArg, GArg)>, GenericInvariant> {
         let generics = self.generics.borrow();
-        let inst = generics.type_insts.iter().find(|inst| {
-            inst.id == TypeInstId::Enum(id) && matches!(inst.state, TypeInstState::Ready(_))
-        })?;
-        (self.type_templates[inst.template].reserved == Some(Reserved::Result))
-            .then(|| (inst.args[0], inst.args[1]))
+        let Some(inst) = generics
+            .type_insts
+            .iter()
+            .find(|inst| inst.id == TypeInstId::Enum(id))
+        else {
+            return Ok(None);
+        };
+        if self.ready_inst_body(inst)?.is_none() {
+            return Ok(None);
+        }
+        Ok(
+            (self.type_templates[inst.template].reserved == Some(Reserved::Result))
+                .then(|| (inst.args[0], inst.args[1])),
+        )
     }
 
     /// The variants (name plus resolved payload types) of an enum value, whether a
     /// concrete user `enum` or a generic enum instantiation, for `match` lowering.
-    pub(crate) fn enum_variants(&self, id: EnumId) -> Option<Vec<(String, Vec<GArg>)>> {
+    pub(crate) fn enum_variants(
+        &self,
+        id: EnumId,
+    ) -> Result<Option<ResolvedEnumVariants>, GenericInvariant> {
         if let Some(info) = self.enum_by_id(id) {
-            return Some(
+            return Ok(Some(
                 info.variants
                     .iter()
                     .map(|variant| {
@@ -1323,21 +1732,35 @@ impl TypeRegistry {
                         )
                     })
                     .collect(),
-            );
+            ));
         }
-        match self.type_inst_body(TypeInstId::Enum(id))? {
-            InstBody::Enum(variants) => Some(
+        let generics = self.generics.borrow();
+        let Some(inst) = generics
+            .type_insts
+            .iter()
+            .find(|inst| inst.id == TypeInstId::Enum(id))
+        else {
+            return Ok(None);
+        };
+        let Some(body) = self.ready_inst_body(inst)? else {
+            return Ok(None);
+        };
+        match body {
+            InstBody::Enum(variants) => Ok(Some(
                 variants
-                    .into_iter()
+                    .iter()
                     .map(|variant| {
                         (
-                            variant.name,
-                            variant.payload.into_iter().map(|(_, arg)| arg).collect(),
+                            variant.name.clone(),
+                            variant.payload.iter().map(|(_, arg)| *arg).collect(),
                         )
                     })
                     .collect(),
-            ),
-            InstBody::Struct(_) => None,
+            )),
+            InstBody::Struct(_) => Err(GenericInvariant::TypeBodyKindMismatch {
+                id: TypeInstId::Enum(id),
+                body: TypeInstKind::Struct,
+            }),
         }
     }
 
@@ -1353,43 +1776,128 @@ impl TypeRegistry {
     /// family): the two never call each other, so changing a user-facing diagnostic
     /// delimiter can never move an opaque durable identity byte. The near-duplication
     /// is the isolation boundary, not accidental repetition.
-    pub(crate) fn enum_anchor_spelling(&self, id: EnumId) -> Option<String> {
+    pub(crate) fn enum_anchor_spelling(
+        &self,
+        id: EnumId,
+    ) -> Result<Option<String>, GenericInvariant> {
         if let Some(info) = self.enum_by_id(id) {
-            return Some(info.name.clone());
+            return Ok(Some(info.name.clone()));
         }
-        self.inst_anchor_spelling(TypeInstId::Enum(id))
+        let generics = self.generics.borrow();
+        let Some(inst) = generics
+            .type_insts
+            .iter()
+            .find(|inst| inst.id == TypeInstId::Enum(id))
+        else {
+            return Ok(None);
+        };
+        if self.ready_inst_body(inst)?.is_none() {
+            return Ok(None);
+        }
+        let name = self.type_templates[inst.template].name.clone();
+        let args = inst
+            .args
+            .iter()
+            .map(|arg| garg_anchor_spelling(self, *arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(format!("{name}[{}]", args.join(","))))
+    }
+
+    /// Validate compiler-owned enum readiness throughout one durable value before
+    /// the durable layer resolves any ledger identity. Ordinary unavailable shapes
+    /// remain contextual durable refusals; a Ready enum carrying a non-enum body is
+    /// a compiler invariant.
+    pub(crate) fn validate_durable_enum_shapes(&self, arg: GArg) -> Result<(), GenericInvariant> {
+        self.validate_durable_enum_shapes_at(arg, 0)
+    }
+
+    fn validate_durable_enum_shapes_at(
+        &self,
+        arg: GArg,
+        depth: usize,
+    ) -> Result<(), GenericInvariant> {
+        if depth > marrow_image::bounds::MAX_DURABLE_VALUE_DEPTH {
+            return Ok(());
+        }
+        match arg {
+            GArg::Struct(ty) => {
+                if let Some((_, args)) = self.instantiation_of(TypeInstId::Record(ty))? {
+                    for arg in args {
+                        self.validate_durable_enum_shapes_at(arg, depth + 1)?;
+                    }
+                }
+                if let Some(info) = self.struct_by_type(ty) {
+                    for field in &info.fields {
+                        self.validate_durable_enum_shapes_at(field.ty, depth + 1)?;
+                    }
+                } else if let Some(InstBody::Struct(fields)) =
+                    self.type_inst_body(TypeInstId::Record(ty))?
+                {
+                    for (_, field) in fields {
+                        self.validate_durable_enum_shapes_at(field, depth + 1)?;
+                    }
+                }
+            }
+            GArg::Enum(id) => {
+                if let Some((_, args)) = self.instantiation_of(TypeInstId::Enum(id))? {
+                    for arg in args {
+                        self.validate_durable_enum_shapes_at(arg, depth + 1)?;
+                    }
+                }
+                if let Some(variants) = self.enum_variants(id)? {
+                    for (_, payload) in variants {
+                        for field in payload {
+                            self.validate_durable_enum_shapes_at(field, depth + 1)?;
+                        }
+                    }
+                }
+            }
+            GArg::Collection(index) => match self.collection_spec(index) {
+                CollSpec::List { elem } => {
+                    self.validate_durable_enum_shapes_at(elem, depth + 1)?;
+                }
+                CollSpec::Map { key, value } => {
+                    self.validate_durable_enum_shapes_at(key, depth + 1)?;
+                    self.validate_durable_enum_shapes_at(value, depth + 1)?;
+                }
+            },
+            GArg::Scalar(_) | GArg::Nominal(_) | GArg::Group(_) | GArg::Param(_) => {}
+        }
+        Ok(())
     }
 
     /// The durable-anchor spelling of a generic instantiation, `Name[arg,arg]` with a
     /// space-free comma, or `None` if `id` names no instantiation. The opaque-ledger
     /// twin of [`inst_spelling`](Self::inst_spelling); it never calls the display
     /// family.
-    fn inst_anchor_spelling(&self, id: TypeInstId) -> Option<String> {
+    fn inst_anchor_spelling(&self, id: TypeInstId) -> Result<Option<String>, GenericInvariant> {
         let generics = self.generics.borrow();
-        let inst = generics
-            .type_insts
-            .iter()
-            .find(|inst| inst.id == id && matches!(inst.state, TypeInstState::Ready(_)))?;
+        let Some(inst) = generics.type_insts.iter().find(|inst| inst.id == id) else {
+            return Ok(None);
+        };
+        if self.ready_inst_body(inst)?.is_none() {
+            return Ok(None);
+        }
         let name = self.type_templates[inst.template].name.clone();
-        let args: Vec<String> = inst
+        let args = inst
             .args
             .iter()
             .map(|arg| garg_anchor_spelling(self, *arg))
-            .collect();
-        Some(format!("{name}[{}]", args.join(",")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(format!("{name}[{}]", args.join(","))))
     }
 
     /// The durable-anchor spelling of a collection instantiation, `List[..]` /
     /// `Map[..,..]` with a space-free comma. The opaque-ledger twin of
     /// [`collection_spelling`](Self::collection_spelling).
-    fn collection_anchor_spelling(&self, idx: u16) -> String {
+    fn collection_anchor_spelling(&self, idx: u16) -> Result<String, GenericInvariant> {
         match self.collection_spec(idx) {
-            CollSpec::List { elem } => format!("List[{}]", garg_anchor_spelling(self, elem)),
-            CollSpec::Map { key, value } => format!(
+            CollSpec::List { elem } => Ok(format!("List[{}]", garg_anchor_spelling(self, elem)?)),
+            CollSpec::Map { key, value } => Ok(format!(
                 "Map[{},{}]",
-                garg_anchor_spelling(self, key),
-                garg_anchor_spelling(self, value)
-            ),
+                garg_anchor_spelling(self, key)?,
+                garg_anchor_spelling(self, value)?
+            )),
         }
     }
 
@@ -1503,33 +2011,54 @@ impl TypeRegistry {
     /// use and reusing it thereafter. Dedup is by the *source* element type, so
     /// `List[Age]` and `List[int]` stay distinct rows even though both erase to
     /// `List[int]` in the image.
-    pub(crate) fn instantiate_list(&self, draft: &mut ImageDraft, elem: GArg) -> u16 {
-        let spec = CollSpec::List { elem };
-        if let Some(index) = self.collections.borrow().iter().position(|s| *s == spec) {
-            return index as u16;
-        }
-        let id = draft.add_collection_type(CollectionTypeDef::List { elem: elem.image() });
-        let mut collections = self.collections.borrow_mut();
-        debug_assert_eq!(id.index() as usize, collections.len());
-        collections.push(spec);
-        id.index()
+    pub(crate) fn instantiate_list(
+        &self,
+        draft: &mut ImageDraft,
+        elem: GArg,
+    ) -> Result<u16, ResolveError> {
+        self.instantiate_collection(draft, CollSpec::List { elem })
     }
 
     /// The image COLLTYPES index of `Map[key, value]`, minting it on first use and
     /// reusing it thereafter, deduped by source key/value types.
-    pub(crate) fn instantiate_map(&self, draft: &mut ImageDraft, key: GArg, value: GArg) -> u16 {
-        let spec = CollSpec::Map { key, value };
-        if let Some(index) = self.collections.borrow().iter().position(|s| *s == spec) {
-            return index as u16;
+    pub(crate) fn instantiate_map(
+        &self,
+        draft: &mut ImageDraft,
+        key: GArg,
+        value: GArg,
+    ) -> Result<u16, ResolveError> {
+        self.instantiate_collection(draft, CollSpec::Map { key, value })
+    }
+
+    fn instantiate_collection(
+        &self,
+        draft: &mut ImageDraft,
+        spec: CollSpec,
+    ) -> Result<u16, ResolveError> {
+        let kind = spec.kind();
+        let collections = self.collections.borrow();
+        let cache_index = collections.len();
+        let draft_index = draft.collection_type_count();
+        if cache_index != draft_index {
+            return Err(ResolveError::Invariant(
+                GenericInvariant::CollectionIndexMismatch {
+                    kind,
+                    cache_index,
+                    draft_index,
+                },
+            ));
         }
-        let id = draft.add_collection_type(CollectionTypeDef::Map {
-            key: key.image(),
-            value: value.image(),
-        });
+        if let Some(index) = collections.iter().position(|candidate| *candidate == spec) {
+            return Ok(index as u16);
+        }
+        drop(collections);
+
+        let id = draft.add_collection_type(spec.definition());
+        debug_assert_eq!(id.index() as usize, cache_index);
         let mut collections = self.collections.borrow_mut();
-        debug_assert_eq!(id.index() as usize, collections.len());
+        debug_assert_eq!(collections.len(), cache_index);
         collections.push(spec);
-        id.index()
+        Ok(id.index())
     }
 
     /// The source element/key/value spec of a minted collection instantiation.
@@ -1654,6 +2183,7 @@ impl TypeRegistry {
             type_templates: reserved_templates(),
             generics: RefCell::default(),
             collections: RefCell::default(),
+            build_invariant: None,
         };
         registry.nominals =
             build_nominals(&registry, nominals, resources, structs, enums, diagnostics);
@@ -1695,12 +2225,20 @@ impl TypeRegistry {
 
         // Pass two: resolve and fill each definition's members against the full
         // registry, monomorphizing any generic field type on first use.
-        fill_records(draft, &mut registry, &record_decls, diagnostics);
-        fill_structs(draft, &mut registry, &struct_decls, diagnostics);
-        fill_enums(draft, &mut registry, &enum_decls, diagnostics);
-
-        validate_alias_targets(&registry, aliases, diagnostics);
+        let result = fill_records(draft, &mut registry, &record_decls, diagnostics)
+            .and_then(|()| fill_structs(draft, &mut registry, &struct_decls, diagnostics));
+        match result {
+            Ok(()) => {
+                fill_enums(draft, &mut registry, &enum_decls, diagnostics);
+                validate_alias_targets(&registry, aliases, diagnostics);
+            }
+            Err(invariant) => registry.build_invariant = Some(invariant),
+        }
         registry
+    }
+
+    pub(crate) fn build_invariant(&self) -> Option<GenericInvariant> {
+        self.build_invariant
     }
 
     /// A stable semantic copy of this registry, including the collection and
@@ -1712,8 +2250,15 @@ impl TypeRegistry {
     /// type instantiation over abstract parameters lands only in the discarded clone.
     /// The clone starts a fresh diagnostic/fill owner, and the pass discards its
     /// emitted code, so nothing crosses back except the consumed diagnostic outcome.
-    pub(crate) fn clone_for_generic_check(&self) -> Result<Self, ResolveRefusal> {
-        let generics = self.generics.borrow();
+    pub(crate) fn clone_for_generic_check(&self) -> Result<Self, GenericInvariant> {
+        let generics = self
+            .generics
+            .try_borrow()
+            .map_err(|_| GenericInvariant::ProofClone(ProofCloneError::UnstableFillState))?;
+        let collections = self
+            .collections
+            .try_borrow()
+            .map_err(|_| GenericInvariant::ProofClone(ProofCloneError::UnstableFillState))?;
         let has_unstable_row = generics.type_insts.iter().any(|inst| {
             matches!(inst.state, TypeInstState::Filling { .. }) || !inst.dependents.is_empty()
         });
@@ -1722,9 +2267,19 @@ impl TypeRegistry {
             || !generics.fill_stack.is_empty()
             || !generics.fill_failures.is_empty()
             || has_unstable_row
-            || !matches!(generics.limit, LimitState::Open)
+            || self.build_invariant.is_some()
         {
-            return Err(ResolveRefusal::Limit);
+            return Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState,
+            ));
+        }
+        if !matches!(generics.limit, LimitState::Open) {
+            return Err(GenericInvariant::ProofClone(
+                ProofCloneError::LimitOwnerNotOpen,
+            ));
+        }
+        for inst in &generics.type_insts {
+            self.ready_inst_body(inst)?;
         }
         let clone = Self {
             aliases: self.aliases.clone(),
@@ -1745,7 +2300,8 @@ impl TypeRegistry {
                 limit: LimitState::Open,
                 collection_payloads: Vec::new(),
             }),
-            collections: RefCell::new(self.collections.borrow().clone()),
+            collections: RefCell::new(collections.clone()),
+            build_invariant: None,
         };
         Ok(clone)
     }
@@ -2455,10 +3011,10 @@ fn fill_structs(
     registry: &mut TypeRegistry,
     reserved: &[ReservedStruct<'_>],
     diagnostics: &mut Vec<SourceDiagnostic>,
-) {
+) -> Result<(), GenericInvariant> {
     let mut dropped: Vec<TypeId> = Vec::new();
     for item in reserved {
-        match struct_fields(draft, registry, &item.file, item.decl, diagnostics) {
+        match struct_fields(draft, registry, &item.file, item.decl, diagnostics)? {
             Some((fields, field_defs)) => {
                 draft.set_record_fields(item.type_id, field_defs);
                 if let Some(info) = registry
@@ -2475,18 +3031,21 @@ fn fill_structs(
     registry
         .structs
         .retain(|info| !dropped.contains(&info.type_id));
+    Ok(())
 }
 
 /// Resolve a struct's members to its required value fields and their image
 /// definitions, or `None` if any member is not the bare `name: Type` form over a
 /// value type.
+type ResolvedStructFields = (Vec<FieldInfo>, Vec<FieldDef>);
+
 fn struct_fields(
     draft: &mut ImageDraft,
     registry: &TypeRegistry,
     file: &str,
     decl: &StructDecl,
     diagnostics: &mut Vec<SourceDiagnostic>,
-) -> Option<(Vec<FieldInfo>, Vec<FieldDef>)> {
+) -> Result<Option<ResolvedStructFields>, GenericInvariant> {
     let mut fields = Vec::new();
     let mut field_defs = Vec::new();
     let mut ok = true;
@@ -2528,15 +3087,16 @@ fn struct_fields(
             },
         ) {
             Ok(ty) => ty,
-            Err(ResolveRefusal::Unsupported) => {
+            Err(ResolveError::Refusal(ResolveRefusal::Unsupported)) => {
                 diagnostics.push(unsupported(file, field.ty.span(), "this struct field type"));
                 ok = false;
                 continue;
             }
-            Err(ResolveRefusal::Limit) => {
+            Err(ResolveError::Refusal(ResolveRefusal::Limit)) => {
                 ok = false;
                 continue;
             }
+            Err(ResolveError::Invariant(invariant)) => return Err(invariant),
         };
         let field_name_id = draft.intern_string(&field.name);
         field_defs.push(FieldDef {
@@ -2550,7 +3110,7 @@ fn struct_fields(
             required: true,
         });
     }
-    ok.then_some((fields, field_defs))
+    Ok(ok.then_some((fields, field_defs)))
 }
 
 /// One enum reserved in pass one: the file it was declared in, its declaration,
@@ -2814,12 +3374,13 @@ fn fill_records(
     registry: &mut TypeRegistry,
     record_decls: &[(String, &ResourceDecl)],
     diagnostics: &mut Vec<SourceDiagnostic>,
-) {
+) -> Result<(), GenericInvariant> {
     // The survivors are in the same order as the reserved records, so record `index`
     // is the one this declaration reserved.
     for (index, (file, resource)) in record_decls.iter().enumerate() {
-        fill_record(draft, registry, index, file, resource, diagnostics);
+        fill_record(draft, registry, index, file, resource, diagnostics)?;
     }
+    Ok(())
 }
 
 /// Fill one reserved record (`registry.records[index]`) from its resource
@@ -2836,7 +3397,7 @@ fn fill_record(
     file: &str,
     resource: &ResourceDecl,
     diagnostics: &mut Vec<SourceDiagnostic>,
-) {
+) -> Result<(), GenericInvariant> {
     let type_id = registry.records[index].type_id;
     let mut fields = Vec::new();
     let mut field_defs = Vec::new();
@@ -2867,11 +3428,12 @@ fn fill_record(
                     Ok(
                         ty @ (GArg::Scalar(_) | GArg::Nominal(_) | GArg::Struct(_) | GArg::Enum(_)),
                     ) => ty,
-                    Ok(_) | Err(ResolveRefusal::Unsupported) => {
+                    Ok(_) | Err(ResolveError::Refusal(ResolveRefusal::Unsupported)) => {
                         diagnostics.push(unsupported(file, field.ty.span(), "this field type"));
                         continue;
                     }
-                    Err(ResolveRefusal::Limit) => continue,
+                    Err(ResolveError::Refusal(ResolveRefusal::Limit)) => continue,
+                    Err(ResolveError::Invariant(invariant)) => return Err(invariant),
                 };
                 let field_name_id = draft.intern_string(&field.name);
                 field_defs.push(FieldDef {
@@ -2891,7 +3453,7 @@ fn fill_record(
                 // required slot holding that record. Its durable identity is owned
                 // separately by `durable.rs`; this is the materialized-value side only.
                 let (leaf_fields, leaf_defs) =
-                    build_group_leaves(draft, registry, group, file, diagnostics);
+                    build_group_leaves(draft, registry, group, file, diagnostics)?;
                 let anchor = format!("{}.{}", resource.name, group.name);
                 let group_name_id = draft.intern_string(&anchor);
                 let group_type_id = draft.add_record_type(RecordTypeDef {
@@ -2929,6 +3491,7 @@ fn fill_record(
     let info = &mut registry.records[index];
     info.fields = fields;
     info.groups = groups;
+    Ok(())
 }
 
 /// The direct scalar/enum leaves of an unkeyed group, in declaration order,
@@ -2942,7 +3505,7 @@ fn build_group_leaves(
     group: &GroupDecl,
     file: &str,
     diagnostics: &mut Vec<SourceDiagnostic>,
-) -> (Vec<FieldInfo>, Vec<FieldDef>) {
+) -> Result<(Vec<FieldInfo>, Vec<FieldDef>), GenericInvariant> {
     let mut fields = Vec::new();
     let mut field_defs = Vec::new();
     for member in &group.members {
@@ -2971,11 +3534,12 @@ fn build_group_leaves(
             },
         ) {
             Ok(ty @ (GArg::Scalar(_) | GArg::Nominal(_) | GArg::Struct(_) | GArg::Enum(_))) => ty,
-            Ok(_) | Err(ResolveRefusal::Unsupported) => {
+            Ok(_) | Err(ResolveError::Refusal(ResolveRefusal::Unsupported)) => {
                 diagnostics.push(unsupported(file, field.ty.span(), "this group field type"));
                 continue;
             }
-            Err(ResolveRefusal::Limit) => continue,
+            Err(ResolveError::Refusal(ResolveRefusal::Limit)) => continue,
+            Err(ResolveError::Invariant(invariant)) => return Err(invariant),
         };
         let field_name_id = draft.intern_string(&field.name);
         field_defs.push(FieldDef {
@@ -2989,7 +3553,7 @@ fn build_group_leaves(
             required: field.required,
         });
     }
-    (fields, field_defs)
+    Ok((fields, field_defs))
 }
 
 /// Reject a cycle in the value-containment graph at check time: a struct, record,
@@ -3005,8 +3569,8 @@ pub(crate) fn reject_value_cycles(
     structs: &[(String, &StructDecl)],
     resources: &[(String, &ResourceDecl)],
     diagnostics: &mut Vec<SourceDiagnostic>,
-) {
-    let graph = ValueGraph::build(registry);
+) -> Result<(), GenericInvariant> {
+    let graph = ValueGraph::build(registry)?;
     for info in &registry.structs {
         if let Some(path) = graph.cycle_through(ValueNode::Record(info.type_id)) {
             let (file, span) = structs
@@ -3032,7 +3596,7 @@ pub(crate) fn reject_value_cycles(
     // template's declaration.
     let mut reported: Vec<usize> = Vec::new();
     for inst in &registry.generics.borrow().type_insts {
-        if !matches!(inst.state, TypeInstState::Ready(_)) {
+        if registry.ready_inst_body(inst)?.is_none() {
             continue;
         }
         let node = match inst.id {
@@ -3053,6 +3617,7 @@ pub(crate) fn reject_value_cycles(
             ));
         }
     }
+    Ok(())
 }
 
 fn value_cycle_diagnostic(
@@ -3090,26 +3655,36 @@ struct ValueGraph {
 }
 
 impl ValueGraph {
-    fn build(registry: &TypeRegistry) -> Self {
+    fn build(registry: &TypeRegistry) -> Result<Self, GenericInvariant> {
         let mut nodes: Vec<ValueNode> = Vec::new();
         let mut labels: Vec<String> = Vec::new();
-        let mut push = |node: ValueNode, label: String| {
+        let mut targets: Vec<Vec<GArg>> = Vec::new();
+        let mut push = |node: ValueNode, label: String, outgoing: Vec<GArg>| {
             nodes.push(node);
             labels.push(label);
+            targets.push(outgoing);
         };
         for record in &registry.records {
-            push(ValueNode::Record(record.type_id), record.name.clone());
+            push(
+                ValueNode::Record(record.type_id),
+                record.name.clone(),
+                record.fields.iter().map(|field| field.ty).collect(),
+            );
         }
         for info in &registry.structs {
-            push(ValueNode::Record(info.type_id), info.name.clone());
+            push(
+                ValueNode::Record(info.type_id),
+                info.name.clone(),
+                info.fields.iter().map(|field| field.ty).collect(),
+            );
         }
         for info in &registry.enums {
-            push(ValueNode::Enum(info.enum_id), info.name.clone());
+            push(ValueNode::Enum(info.enum_id), info.name.clone(), Vec::new());
         }
         for inst in &registry.generics.borrow().type_insts {
-            if !matches!(inst.state, TypeInstState::Ready(_)) {
+            let Some(body) = registry.ready_inst_body(inst)? else {
                 continue;
-            }
+            };
             let node = match inst.id {
                 TypeInstId::Record(ty) => ValueNode::Record(ty),
                 TypeInstId::Enum(id) => ValueNode::Enum(id),
@@ -3117,9 +3692,47 @@ impl ValueGraph {
             let label = registry
                 .inst_spelling(inst.id)
                 .unwrap_or_else(|| "instantiation".to_string());
-            push(node, label);
+            let outgoing = match body {
+                InstBody::Struct(fields) => fields.iter().map(|(_, arg)| *arg).collect(),
+                InstBody::Enum(variants) => variants
+                    .iter()
+                    .flat_map(|variant| variant.payload.iter().map(|(_, arg)| *arg))
+                    .collect(),
+            };
+            push(node, label, outgoing);
         }
-        let index_of = |target: ValueNode| nodes.iter().position(|node| *node == target);
+
+        // Image IDs are dense within their record and enum domains. Parallel dense
+        // maps keep edge construction O(V + E) without adding a second semantic
+        // classifier or a whole-cache lookup index.
+        let record_len = nodes
+            .iter()
+            .filter_map(|node| match node {
+                ValueNode::Record(id) => Some(id.index() as usize + 1),
+                ValueNode::Enum(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let enum_len = nodes
+            .iter()
+            .filter_map(|node| match node {
+                ValueNode::Enum(id) => Some(id.index() as usize + 1),
+                ValueNode::Record(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut record_index = vec![None; record_len];
+        let mut enum_index = vec![None; enum_len];
+        for (index, node) in nodes.iter().copied().enumerate() {
+            match node {
+                ValueNode::Record(id) => record_index[id.index() as usize] = Some(index),
+                ValueNode::Enum(id) => enum_index[id.index() as usize] = Some(index),
+            }
+        }
+        let index_of = |target: ValueNode| match target {
+            ValueNode::Record(id) => record_index.get(id.index() as usize).copied().flatten(),
+            ValueNode::Enum(id) => enum_index.get(id.index() as usize).copied().flatten(),
+        };
         let arg_target = |arg: GArg| match arg {
             GArg::Struct(ty) | GArg::Group(ty) => Some(ValueNode::Record(ty)),
             GArg::Enum(id) => Some(ValueNode::Enum(id)),
@@ -3130,57 +3743,9 @@ impl ValueGraph {
             // check runs only on concrete named types).
             GArg::Scalar(_) | GArg::Nominal(_) | GArg::Collection(_) | GArg::Param(_) => None,
         };
-        // The outgoing value-containment arguments of each minted instantiation,
-        // keyed by its image node: a struct's field types, an enum's payload leaves.
-        let inst_targets = |node: ValueNode| -> Option<Vec<GArg>> {
-            registry
-                .generics
-                .borrow()
-                .type_insts
-                .iter()
-                .find(|inst| match (node, inst.id) {
-                    (ValueNode::Record(a), TypeInstId::Record(b)) => a == b,
-                    (ValueNode::Enum(a), TypeInstId::Enum(b)) => a == b,
-                    _ => false,
-                })
-                .and_then(|inst| match &inst.state {
-                    TypeInstState::Ready(InstBody::Struct(fields)) => {
-                        Some(fields.iter().map(|(_, arg)| *arg).collect())
-                    }
-                    TypeInstState::Ready(InstBody::Enum(variants)) => Some(
-                        variants
-                            .iter()
-                            .flat_map(|variant| variant.payload.iter().map(|(_, arg)| *arg))
-                            .collect(),
-                    ),
-                    TypeInstState::Filling { .. } | TypeInstState::Rejected(_) => None,
-                })
-        };
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        for (from, node) in nodes.iter().enumerate() {
-            let targets: Vec<GArg> = match node {
-                ValueNode::Record(ty) => registry
-                    .records
-                    .iter()
-                    .find(|record| record.type_id == *ty)
-                    .map(|record| record.fields.iter().map(|field| field.ty).collect())
-                    .or_else(|| {
-                        registry
-                            .struct_by_type(*ty)
-                            .map(|info| info.fields.iter().map(|field| field.ty).collect())
-                    })
-                    .or_else(|| {
-                        registry
-                            .group_by_type(*ty)
-                            .map(|info| info.fields.iter().map(|field| field.ty).collect())
-                    })
-                    .or_else(|| inst_targets(*node))
-                    .unwrap_or_default(),
-                // A concrete user enum's payload leaves are bare scalars (no edges); a
-                // generic enum instantiation's payloads come from its resolved body.
-                ValueNode::Enum(_) => inst_targets(*node).unwrap_or_default(),
-            };
-            for arg in targets {
+        for (from, outgoing) in targets.iter().enumerate() {
+            for &arg in outgoing {
                 if let Some(target) = arg_target(arg)
                     && let Some(to) = index_of(target)
                 {
@@ -3188,11 +3753,11 @@ impl ValueGraph {
                 }
             }
         }
-        ValueGraph {
+        Ok(ValueGraph {
             nodes,
             labels,
             edges,
-        }
+        })
     }
 
     /// The label path of a cycle that passes through `node`, or `None` if `node` is
@@ -3272,12 +3837,12 @@ pub(crate) fn garg_spelling(registry: &TypeRegistry, arg: GArg) -> String {
 /// ledger bytes stay byte-stable and independent of diagnostic spelling. The
 /// deliberate near-duplication is the isolation boundary the durable identity relies
 /// on; do not merge the two behind a shared delimiter policy.
-fn garg_anchor_spelling(registry: &TypeRegistry, arg: GArg) -> String {
-    match arg {
+fn garg_anchor_spelling(registry: &TypeRegistry, arg: GArg) -> Result<String, GenericInvariant> {
+    Ok(match arg {
         GArg::Scalar(scalar) => scalar.spelling().to_string(),
         GArg::Nominal(id) => registry.nominal(id).name.clone(),
         GArg::Struct(ty) => registry
-            .inst_anchor_spelling(TypeInstId::Record(ty))
+            .inst_anchor_spelling(TypeInstId::Record(ty))?
             .or_else(|| registry.struct_by_type(ty).map(|info| info.name.clone()))
             .or_else(|| {
                 registry
@@ -3290,15 +3855,15 @@ fn garg_anchor_spelling(registry: &TypeRegistry, arg: GArg) -> String {
             .map(|group| group.name.clone())
             .unwrap_or_else(|| "group".to_string()),
         GArg::Enum(id) => registry
-            .inst_anchor_spelling(TypeInstId::Enum(id))
+            .inst_anchor_spelling(TypeInstId::Enum(id))?
             .or_else(|| registry.enum_by_id(id).map(|info| info.name.clone()))
             .unwrap_or_else(|| "enum".to_string()),
-        GArg::Collection(idx) => registry.collection_anchor_spelling(idx),
+        GArg::Collection(idx) => registry.collection_anchor_spelling(idx)?,
         // A `Param` never reaches a durable anchor: the real registry is fully
         // monomorphized before an enum's identity is resolved. The space-free token
         // preserves the no-spaces ledger-path invariant for the impossible case.
         GArg::Param(index) => format!("<typeparameter{index}>"),
-    }
+    })
 }
 
 fn scalar_of(ty: &TypeExpr) -> Option<ScalarType> {
@@ -3330,6 +3895,7 @@ fn unsupported(file: &str, span: SourceSpan, subject: &str) -> SourceDiagnostic 
 #[cfg(test)]
 mod instantiation_state_tests {
     use super::*;
+    use marrow_syntax::{Declaration, parse_source};
 
     fn name(text: &str) -> TypeExpr {
         TypeExpr::Name {
@@ -3389,6 +3955,7 @@ mod instantiation_state_tests {
             type_templates: templates,
             generics: RefCell::default(),
             collections: RefCell::default(),
+            build_invariant: None,
         }
     }
 
@@ -3470,6 +4037,7 @@ mod instantiation_state_tests {
         fill_failures: Vec<(usize, ResolveRefusal)>,
         limit: StableLimit,
         payloads: Vec<SourceDiagnostic>,
+        build_invariant: Option<GenericInvariant>,
     }
 
     fn stable_snapshot(registry: &TypeRegistry) -> StableSnapshot {
@@ -3532,7 +4100,186 @@ mod instantiation_state_tests {
             fill_failures: generics.fill_failures.clone(),
             limit,
             payloads: generics.collection_payloads.clone(),
+            build_invariant: registry.build_invariant,
         }
+    }
+
+    fn active_registry() -> TypeRegistry {
+        let registry = registry(vec![template("Active", vec![("value", name("T"))])]);
+        let mut draft = ImageDraft::new();
+        registry
+            .mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(1))
+            .expect("seed row mints ready");
+        let mut generics = registry.generics.borrow_mut();
+        let prior = std::mem::replace(
+            &mut generics.type_insts[0].state,
+            TypeInstState::Rejected(ResolveRefusal::Unsupported),
+        );
+        let TypeInstState::Ready(body) = prior else {
+            panic!("seed row is Ready")
+        };
+        generics.type_insts[0].state = TypeInstState::Filling { staged: Some(body) };
+        generics.fill_batch_start = Some(0);
+        let id = generics.type_insts[0].id;
+        generics.fill_rows.insert(id.into(), 0);
+        drop(generics);
+        registry
+    }
+
+    fn cache_invariant_name(cause: GenericCacheInvariant) -> &'static str {
+        match cause {
+            GenericCacheInvariant::ActiveBatchMissing => "active batch missing",
+            GenericCacheInvariant::ActiveBatchRange => "active batch range",
+            GenericCacheInvariant::ActiveRowCardinality => "active row cardinality",
+            GenericCacheInvariant::ActiveRowKeyMismatch => "active row key mismatch",
+            GenericCacheInvariant::ActiveFillStackNotEmpty => "active fill stack not empty",
+            GenericCacheInvariant::FailureIndexOutOfRange => "failure index out of range",
+            GenericCacheInvariant::DependentIndexOutOfRange => "dependent index out of range",
+            GenericCacheInvariant::StableRowInActiveBatch => "stable row in active batch",
+            GenericCacheInvariant::IncompleteRowWithoutRefusal => "incomplete row without refusal",
+            GenericCacheInvariant::FillingReuseOutsideBatch => "Filling reuse outside batch",
+            GenericCacheInvariant::SettledRowMissing => "settled row missing",
+            GenericCacheInvariant::SettledRowStillFilling => "settled row still Filling",
+            GenericCacheInvariant::FillStackMismatch => "fill stack mismatch",
+        }
+    }
+
+    #[test]
+    fn settlement_precommit_faults_are_exact_and_read_only() {
+        #[derive(Clone, Copy)]
+        enum Fault {
+            MissingBatch,
+            BatchRange,
+            NonemptyStack,
+            RowCardinality,
+            RowKey,
+            FailureRange,
+            StableRow,
+            DependentRange,
+            IncompleteRow,
+        }
+
+        let cases = [
+            (
+                Fault::MissingBatch,
+                GenericCacheInvariant::ActiveBatchMissing,
+            ),
+            (Fault::BatchRange, GenericCacheInvariant::ActiveBatchRange),
+            (
+                Fault::NonemptyStack,
+                GenericCacheInvariant::ActiveFillStackNotEmpty,
+            ),
+            (
+                Fault::RowCardinality,
+                GenericCacheInvariant::ActiveRowCardinality,
+            ),
+            (Fault::RowKey, GenericCacheInvariant::ActiveRowKeyMismatch),
+            (
+                Fault::FailureRange,
+                GenericCacheInvariant::FailureIndexOutOfRange,
+            ),
+            (
+                Fault::StableRow,
+                GenericCacheInvariant::StableRowInActiveBatch,
+            ),
+            (
+                Fault::DependentRange,
+                GenericCacheInvariant::DependentIndexOutOfRange,
+            ),
+            (
+                Fault::IncompleteRow,
+                GenericCacheInvariant::IncompleteRowWithoutRefusal,
+            ),
+        ];
+
+        for (fault, expected) in cases {
+            let registry = active_registry();
+            {
+                let mut generics = registry.generics.borrow_mut();
+                match fault {
+                    Fault::MissingBatch => generics.fill_batch_start = None,
+                    Fault::BatchRange => generics.fill_batch_start = Some(2),
+                    Fault::NonemptyStack => generics.fill_stack.push(0),
+                    Fault::RowCardinality => generics.fill_rows.clear(),
+                    Fault::RowKey => {
+                        let key = TypeInstKey::from(generics.type_insts[0].id);
+                        generics.fill_rows.insert(key, 1);
+                    }
+                    Fault::FailureRange => generics
+                        .fill_failures
+                        .push((1, ResolveRefusal::Unsupported)),
+                    Fault::StableRow => {
+                        let prior = std::mem::replace(
+                            &mut generics.type_insts[0].state,
+                            TypeInstState::Rejected(ResolveRefusal::Unsupported),
+                        );
+                        let TypeInstState::Filling { staged: Some(body) } = prior else {
+                            panic!("active row has a staged body")
+                        };
+                        generics.type_insts[0].state = TypeInstState::Ready(body);
+                    }
+                    Fault::DependentRange => generics.type_insts[0].dependents.push(1),
+                    Fault::IncompleteRow => {
+                        generics.type_insts[0].state = TypeInstState::Filling { staged: None };
+                    }
+                }
+            }
+            let before = stable_snapshot(&registry);
+            assert_eq!(
+                registry.settle_fill_batch(),
+                Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                    expected
+                ))),
+                "{}",
+                cache_invariant_name(expected)
+            );
+            assert_eq!(stable_snapshot(&registry), before);
+        }
+    }
+
+    #[test]
+    fn nonsettlement_cache_faults_are_exact_and_read_only() {
+        let registry = active_registry();
+        registry.generics.borrow_mut().fill_batch_start = None;
+        registry.generics.borrow_mut().fill_rows.clear();
+        let id = registry.generics.borrow().type_insts[0].id;
+        let before = stable_snapshot(&registry);
+        let mut draft = ImageDraft::new();
+        assert_eq!(
+            registry.mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(2),),
+            Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::FillingReuseOutsideBatch,
+            )))
+        );
+        assert_eq!(stable_snapshot(&registry), before);
+
+        let missing_before = stable_snapshot(&registry);
+        assert_eq!(
+            registry.settled_type_result(1, id),
+            Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::SettledRowMissing,
+            )))
+        );
+        assert_eq!(stable_snapshot(&registry), missing_before);
+
+        let filling_before = stable_snapshot(&registry);
+        assert_eq!(
+            registry.settled_type_result(0, id),
+            Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::SettledRowStillFilling,
+            )))
+        );
+        assert_eq!(stable_snapshot(&registry), filling_before);
+
+        registry.generics.borrow_mut().fill_stack.push(1);
+        let stack_before = stable_snapshot(&registry);
+        assert_eq!(
+            registry.finish_fill_stack(0),
+            Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::FillStackMismatch,
+            )))
+        );
+        assert_eq!(stable_snapshot(&registry), stack_before);
     }
 
     #[test]
@@ -3694,8 +4441,11 @@ mod instantiation_state_tests {
             assert!(generics.fill_rows.is_empty());
             assert!(generics.fill_stack.is_empty());
             assert!(generics.fill_failures.is_empty());
+            assert_eq!(generics.fill_failures.capacity(), 0);
             assert!(generics.type_insts.iter().all(|inst| {
-                !matches!(inst.state, TypeInstState::Filling { .. }) && inst.dependents.is_empty()
+                !matches!(inst.state, TypeInstState::Filling { .. })
+                    && inst.dependents.is_empty()
+                    && inst.dependents.capacity() == 0
             }));
         }
     }
@@ -3711,7 +4461,10 @@ mod instantiation_state_tests {
             registry.mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(10),),
             Err(ResolveError::Refusal(ResolveRefusal::Limit))
         );
-        let before = registry.generics.borrow().type_insts.len();
+        let (first_row_id, before) = {
+            let generics = registry.generics.borrow();
+            (generics.type_insts[0].id, generics.type_insts.len())
+        };
         assert!(
             registry
                 .generics
@@ -3729,7 +4482,10 @@ mod instantiation_state_tests {
             registry.mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(20),),
             Err(ResolveError::Refusal(ResolveRefusal::Limit))
         );
-        assert_eq!(registry.generics.borrow().type_insts.len(), before);
+        let generics = registry.generics.borrow();
+        assert_eq!(generics.type_insts.len(), before);
+        assert_eq!(generics.type_insts[0].id, first_row_id);
+        drop(generics);
         assert!(
             registry
                 .take_generic_diagnostics()
@@ -3754,12 +4510,13 @@ mod instantiation_state_tests {
             panic!("enum template reserves an enum id")
         };
         assert_eq!(registry.inst_spelling(id).as_deref(), Some("Bad<int>"));
-        assert!(registry.instantiation_of(id).is_none());
-        assert!(registry.type_inst_body(id).is_none());
-        assert!(registry.enum_variants(enum_id).is_none());
-        assert!(registry.enum_anchor_spelling(enum_id).is_none());
+        assert!(registry.instantiation_of(id).unwrap().is_none());
+        assert!(registry.type_inst_body(id).unwrap().is_none());
+        assert!(registry.enum_variants(enum_id).unwrap().is_none());
+        assert!(registry.enum_anchor_spelling(enum_id).unwrap().is_none());
         assert!(
             ValueGraph::build(&registry)
+                .unwrap()
                 .nodes
                 .iter()
                 .all(|node| *node != ValueNode::Enum(enum_id))
@@ -3768,13 +4525,15 @@ mod instantiation_state_tests {
         registry.generics.borrow_mut().type_insts[0].state =
             TypeInstState::Filling { staged: None };
         assert!(registry.inst_spelling(id).is_none());
-        assert!(registry.instantiation_of(id).is_none());
-        assert!(registry.type_inst_body(id).is_none());
-        assert!(registry.enum_variants(enum_id).is_none());
-        assert!(registry.enum_anchor_spelling(enum_id).is_none());
+        assert!(registry.instantiation_of(id).unwrap().is_none());
+        assert!(registry.type_inst_body(id).unwrap().is_none());
+        assert!(registry.enum_variants(enum_id).unwrap().is_none());
+        assert!(registry.enum_anchor_spelling(enum_id).unwrap().is_none());
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
     }
 
@@ -3932,17 +4691,31 @@ mod instantiation_state_tests {
 
     #[test]
     fn proof_clone_refuses_every_unstable_fill_or_diagnostic_owner_state() {
-        let registry = registry(vec![template("Good", vec![("value", name("T"))])]);
+        let mut registry = registry(vec![template("Good", vec![("value", name("T"))])]);
         let mut draft = ImageDraft::new();
         registry
             .mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(2))
             .expect("stable seed mints");
 
+        let id = registry.generics.borrow().type_insts[0].id;
+        registry.build_invariant = Some(GenericInvariant::ReadyBodyMissing(id));
+        let before = stable_snapshot(&registry);
+        assert!(matches!(
+            registry.clone_for_generic_check(),
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
+        ));
+        assert_eq!(stable_snapshot(&registry), before);
+        registry.build_invariant = None;
+
         registry.generics.borrow_mut().fill_batch_start = Some(0);
         let before = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), before);
         registry.generics.borrow_mut().fill_batch_start = None;
@@ -3952,7 +4725,9 @@ mod instantiation_state_tests {
         let before = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), before);
         registry.generics.borrow_mut().fill_rows.clear();
@@ -3961,7 +4736,9 @@ mod instantiation_state_tests {
         let before = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), before);
         registry.generics.borrow_mut().fill_stack.clear();
@@ -3974,7 +4751,9 @@ mod instantiation_state_tests {
         let before = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), before);
         registry.generics.borrow_mut().fill_failures.clear();
@@ -3985,7 +4764,9 @@ mod instantiation_state_tests {
         let before = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), before);
         registry.generics.borrow_mut().type_insts[0]
@@ -3996,14 +4777,18 @@ mod instantiation_state_tests {
         let pending = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::LimitOwnerNotOpen)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::LimitOwnerNotOpen
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), pending);
-        registry.take_generic_diagnostics();
+        let _ = registry.take_generic_diagnostics();
         let reported = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::LimitOwnerNotOpen)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::LimitOwnerNotOpen
+            ))
         ));
         assert!(matches!(pending.limit, StableLimit::Pending(_)));
         assert!(matches!(reported.limit, StableLimit::Reported));
@@ -4026,7 +4811,9 @@ mod instantiation_state_tests {
         let before = stable_snapshot(&registry);
         assert!(matches!(
             registry.clone_for_generic_check(),
-            Err(ProofCloneError::UnstableFillState)
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
         ));
         assert_eq!(stable_snapshot(&registry), before);
     }
@@ -4041,7 +4828,12 @@ mod instantiation_state_tests {
         let result = registry.clone_for_generic_check();
         drop(guard);
 
-        assert!(matches!(result, Err(ProofCloneError::UnstableFillState)));
+        assert!(matches!(
+            result,
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
+        ));
         assert_eq!(stable_snapshot(&registry), before);
     }
 
@@ -4055,7 +4847,12 @@ mod instantiation_state_tests {
         let result = registry.clone_for_generic_check();
         drop(guard);
 
-        assert!(matches!(result, Err(ProofCloneError::UnstableFillState)));
+        assert!(matches!(
+            result,
+            Err(GenericInvariant::ProofClone(
+                ProofCloneError::UnstableFillState
+            ))
+        ));
         assert_eq!(stable_snapshot(&registry), before);
     }
 
@@ -4086,18 +4883,18 @@ mod instantiation_state_tests {
 
         assert_eq!(
             registry.as_option(option),
-            Some(GArg::Scalar(ScalarType::Int))
+            Ok(Some(GArg::Scalar(ScalarType::Int)))
         );
         assert_eq!(
             registry.as_result(result),
-            Some((
+            Ok(Some((
                 GArg::Scalar(ScalarType::Text),
                 GArg::Scalar(ScalarType::Bool)
-            ))
+            )))
         );
         assert!(matches!(
             registry.type_inst_body(TypeInstId::Enum(option)),
-            Some(InstBody::Enum(ref variants))
+            Ok(Some(InstBody::Enum(ref variants)))
                 if variants.len() == 2
                     && variants[0].name == "none"
                     && variants[0].payload.is_empty()
@@ -4107,7 +4904,7 @@ mod instantiation_state_tests {
         ));
         assert!(matches!(
             registry.type_inst_body(TypeInstId::Enum(result)),
-            Some(InstBody::Enum(ref variants))
+            Ok(Some(InstBody::Enum(ref variants)))
                 if variants.len() == 2
                     && variants[0].name == "ok"
                     && variants[0].payload
@@ -4117,11 +4914,11 @@ mod instantiation_state_tests {
                         == vec![("value".to_string(), GArg::Scalar(ScalarType::Bool))]
         ));
         assert_eq!(
-            registry.enum_anchor_spelling(option).as_deref(),
+            registry.enum_anchor_spelling(option).unwrap().as_deref(),
             Some("Option[int]")
         );
         assert_eq!(
-            registry.enum_anchor_spelling(result).as_deref(),
+            registry.enum_anchor_spelling(result).unwrap().as_deref(),
             Some("Result[string,bool]")
         );
     }
@@ -4186,17 +4983,17 @@ mod instantiation_state_tests {
     }
 
     fn assert_reserved_rows_hidden(registry: &TypeRegistry, option: EnumId, result: EnumId) {
-        assert!(registry.as_option(option).is_none());
-        assert!(registry.as_result(result).is_none());
+        assert!(registry.as_option(option).unwrap().is_none());
+        assert!(registry.as_result(result).unwrap().is_none());
         for id in [option, result] {
             let id = TypeInstId::Enum(id);
-            assert!(registry.instantiation_of(id).is_none());
-            assert!(registry.type_inst_body(id).is_none());
+            assert!(registry.instantiation_of(id).unwrap().is_none());
+            assert!(registry.type_inst_body(id).unwrap().is_none());
         }
-        assert!(registry.enum_variants(option).is_none());
-        assert!(registry.enum_variants(result).is_none());
-        assert!(registry.enum_anchor_spelling(option).is_none());
-        assert!(registry.enum_anchor_spelling(result).is_none());
+        assert!(registry.enum_variants(option).unwrap().is_none());
+        assert!(registry.enum_variants(result).unwrap().is_none());
+        assert!(registry.enum_anchor_spelling(option).unwrap().is_none());
+        assert!(registry.enum_anchor_spelling(result).unwrap().is_none());
     }
 
     /// Absence of the reserved template is a typed owner failure, not
@@ -4251,6 +5048,70 @@ mod instantiation_state_tests {
         assert_eq!(stable_snapshot(&registry), registry_before);
         assert_eq!(draft_after.bytes, draft_before.bytes);
         assert_eq!(draft_after.image_id, draft_before.image_id);
+    }
+
+    #[test]
+    fn resolve_garg_reports_exact_missing_option_and_result_templates() {
+        for (reserved, head) in [(Reserved::Option, "Option"), (Reserved::Result, "Result")] {
+            let templates = reserved_templates()
+                .into_iter()
+                .filter(|template| template.reserved != Some(reserved))
+                .collect();
+            let registry = registry(templates);
+            let args = match reserved {
+                Reserved::Option => vec![name("int")],
+                Reserved::Result => vec![name("int"), name("string")],
+            };
+            let annotation = apply(head, args);
+            let mut draft = ImageDraft::new();
+            let before = stable_snapshot(&registry);
+            let draft_before = draft.encode().expect("empty draft encodes");
+            assert_eq!(
+                registry.resolve_garg(&mut draft, &annotation, site(2)),
+                Err(ResolveError::Invariant(
+                    GenericInvariant::ReservedTemplateMissing(reserved)
+                ))
+            );
+            assert_eq!(stable_snapshot(&registry), before);
+            let draft_after = draft.encode().expect("failed draft still encodes");
+            assert_eq!(draft_after.bytes, draft_before.bytes);
+            assert_eq!(draft_after.image_id, draft_before.image_id);
+        }
+    }
+
+    #[test]
+    fn resolve_garg_reports_exact_wrong_option_and_result_template_kinds() {
+        for (reserved, head) in [(Reserved::Option, "Option"), (Reserved::Result, "Result")] {
+            let mut templates = reserved_templates();
+            let template = templates
+                .iter()
+                .position(|candidate| candidate.reserved == Some(reserved))
+                .expect("reserved template exists");
+            templates[template].body = TemplateBody::Struct(Vec::new());
+            let registry = registry(templates);
+            let args = match reserved {
+                Reserved::Option => vec![name("int")],
+                Reserved::Result => vec![name("int"), name("string")],
+            };
+            let annotation = apply(head, args);
+            let expected = ResolveError::Invariant(GenericInvariant::TemplateKindMismatch {
+                template,
+                expected: TypeInstKind::Enum,
+                actual: TypeInstKind::Struct,
+            });
+
+            let mut draft = ImageDraft::new();
+            let before = stable_snapshot(&registry);
+            let draft_before = draft.encode().expect("empty draft encodes");
+            assert_eq!(
+                registry.resolve_garg(&mut draft, &annotation, site(2)),
+                Err(expected)
+            );
+            assert_eq!(stable_snapshot(&registry), before);
+            let draft_after = draft.encode().expect("failed draft still encodes");
+            assert_eq!(draft_after.bytes, draft_before.bytes);
+            assert_eq!(draft_after.image_id, draft_before.image_id);
+        }
     }
 
     /// A struct template paired with an enum image id fails
@@ -4450,5 +5311,332 @@ mod instantiation_state_tests {
             }
             Ok(_) => panic!("the incoherent generic state must fail closed"),
         }
+    }
+
+    #[test]
+    fn record_id_with_enum_body_fails_every_ready_boundary_exactly() {
+        let registry = registry(vec![template("Box", vec![("value", name("T"))])]);
+        let mut draft = ImageDraft::new();
+        let id = registry
+            .mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(2))
+            .expect("Box row mints ready");
+        let TypeInstId::Record(record_id) = id else {
+            panic!("Box is record-shaped")
+        };
+        registry.generics.borrow_mut().type_insts[0].state =
+            TypeInstState::Ready(InstBody::Enum(Vec::new()));
+        let expected = GenericInvariant::TypeBodyKindMismatch {
+            id,
+            body: TypeInstKind::Enum,
+        };
+        let before = stable_snapshot(&registry);
+
+        assert_eq!(
+            registry.mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(3),),
+            Err(ResolveError::Invariant(expected)),
+            "a cache hit validates Ready before reusing its ID"
+        );
+        assert_eq!(
+            registry.settled_type_result(0, id),
+            Err(ResolveError::Invariant(expected))
+        );
+        assert_eq!(registry.instantiation_of(id), Err(expected));
+        assert!(matches!(registry.type_inst_body(id), Err(found) if found == expected));
+        assert_eq!(registry.inst_anchor_spelling(id), Err(expected));
+        assert!(matches!(ValueGraph::build(&registry), Err(found) if found == expected));
+        assert!(matches!(
+            registry.clone_for_generic_check(),
+            Err(found) if found == expected
+        ));
+        assert_eq!(
+            registry.validate_durable_enum_shapes(GArg::Struct(record_id)),
+            Err(expected)
+        );
+        assert_eq!(stable_snapshot(&registry), before);
+    }
+
+    #[test]
+    fn enum_id_with_struct_body_fails_every_ready_boundary_exactly() {
+        let registry = registry(reserved_templates());
+        let mut draft = ImageDraft::new();
+        let enum_id = registry
+            .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
+            .expect("Option row mints ready");
+        let id = TypeInstId::Enum(enum_id);
+        registry.generics.borrow_mut().type_insts[0].state =
+            TypeInstState::Ready(InstBody::Struct(Vec::new()));
+        let expected = GenericInvariant::TypeBodyKindMismatch {
+            id,
+            body: TypeInstKind::Struct,
+        };
+        let before = stable_snapshot(&registry);
+
+        assert_eq!(
+            registry.instantiate_reserved_option(
+                &mut draft,
+                GArg::Scalar(ScalarType::Int),
+                site(3),
+            ),
+            Err(ResolveError::Invariant(expected))
+        );
+        assert_eq!(
+            registry.settled_type_result(0, id),
+            Err(ResolveError::Invariant(expected))
+        );
+        assert_eq!(registry.instantiation_of(id), Err(expected));
+        assert!(matches!(registry.type_inst_body(id), Err(found) if found == expected));
+        assert_eq!(registry.as_option(enum_id), Err(expected));
+        assert_eq!(registry.as_result(enum_id), Err(expected));
+        assert_eq!(registry.enum_variants(enum_id), Err(expected));
+        assert_eq!(registry.enum_anchor_spelling(enum_id), Err(expected));
+        assert_eq!(registry.inst_anchor_spelling(id), Err(expected));
+        assert_eq!(
+            garg_anchor_spelling(&registry, GArg::Enum(enum_id)),
+            Err(expected)
+        );
+        assert!(matches!(ValueGraph::build(&registry), Err(found) if found == expected));
+        assert!(matches!(
+            registry.clone_for_generic_check(),
+            Err(found) if found == expected
+        ));
+        assert_eq!(
+            registry.validate_durable_enum_shapes(GArg::Enum(enum_id)),
+            Err(expected)
+        );
+        assert_eq!(stable_snapshot(&registry), before);
+    }
+
+    #[test]
+    fn ready_template_id_mismatch_is_typed_after_body_id_validation() {
+        let mut registry = registry(reserved_templates());
+        let mut draft = ImageDraft::new();
+        let enum_id = registry
+            .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
+            .expect("Option row mints ready");
+        registry.type_templates[0].body = TemplateBody::Struct(Vec::new());
+        let expected = GenericInvariant::TemplateKindMismatch {
+            template: 0,
+            expected: TypeInstKind::Struct,
+            actual: TypeInstKind::Enum,
+        };
+        let before = stable_snapshot(&registry);
+
+        assert_eq!(registry.as_option(enum_id), Err(expected));
+        assert!(matches!(
+            registry.clone_for_generic_check(),
+            Err(found) if found == expected
+        ));
+        assert_eq!(stable_snapshot(&registry), before);
+    }
+
+    #[test]
+    fn commit_ready_state_hostile_branches_are_exact_and_read_only() {
+        let stable = active_registry();
+        {
+            let mut generics = stable.generics.borrow_mut();
+            let TypeInstState::Filling { staged } = &mut generics.type_insts[0].state else {
+                panic!("active helper produces a Filling row")
+            };
+            let body = staged.take().expect("active helper stages a body");
+            generics.type_insts[0].state = TypeInstState::Ready(body);
+        }
+        let before = stable_snapshot(&stable);
+        let result = {
+            let mut generics = stable.generics.borrow_mut();
+            stable.commit_ready_state(&mut generics.type_insts[0])
+        };
+        assert_eq!(
+            result,
+            Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::StableRowInActiveBatch,
+            )))
+        );
+        assert_eq!(stable_snapshot(&stable), before);
+
+        let missing = active_registry();
+        missing.generics.borrow_mut().type_insts[0].state = TypeInstState::Filling { staged: None };
+        let before = stable_snapshot(&missing);
+        let result = {
+            let mut generics = missing.generics.borrow_mut();
+            missing.commit_ready_state(&mut generics.type_insts[0])
+        };
+        assert_eq!(
+            result,
+            Err(ResolveError::Invariant(GenericInvariant::CacheState(
+                GenericCacheInvariant::IncompleteRowWithoutRefusal,
+            )))
+        );
+        assert_eq!(stable_snapshot(&missing), before);
+    }
+
+    #[test]
+    fn durable_prevalidation_reaches_nested_and_phantom_generic_arguments() {
+        for fields in [vec![("value", name("T"))], Vec::new()] {
+            let mut templates = reserved_templates();
+            templates.push(template("Outer", fields));
+            let registry = registry(templates);
+            let mut draft = ImageDraft::new();
+            let inner = registry
+                .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
+                .expect("inner Option mints ready");
+            let outer = registry
+                .mint_type_instance(&mut draft, 2, &[GArg::Enum(inner)], site(3))
+                .expect("outer generic mints ready");
+            let TypeInstId::Record(outer) = outer else {
+                panic!("Outer is record-shaped")
+            };
+            registry.generics.borrow_mut().type_insts[0].state =
+                TypeInstState::Ready(InstBody::Struct(Vec::new()));
+            let expected = GenericInvariant::TypeBodyKindMismatch {
+                id: TypeInstId::Enum(inner),
+                body: TypeInstKind::Struct,
+            };
+
+            assert_eq!(
+                registry.validate_durable_enum_shapes(GArg::Struct(outer)),
+                Err(expected),
+                "phantom arguments are prevalidated as well as body-reachable ones"
+            );
+            assert_eq!(
+                garg_anchor_spelling(&registry, GArg::Struct(outer)),
+                Err(expected),
+                "durable anchor recursion cannot launder the nested Ready invariant"
+            );
+        }
+    }
+
+    #[test]
+    fn durable_build_rejects_nested_and_phantom_ready_corruption_before_effects() {
+        for source in [
+            r#"struct Outer<T> {
+    value: T
+}
+
+resource Holder {
+    required value: Outer<Option<int>>
+}
+
+store ^holders[id: int]: Holder
+"#,
+            r#"struct Outer<T> {}
+
+resource Holder {
+    required value: Outer<Option<int>>
+}
+
+store ^holders[id: int]: Holder
+"#,
+        ] {
+            let parsed = parse_source(source);
+            assert!(parsed.diagnostics.is_empty());
+            let generic_struct = parsed
+                .file
+                .declarations
+                .iter()
+                .find_map(|declaration| match declaration {
+                    Declaration::Struct(declaration) => Some(declaration),
+                    _ => None,
+                })
+                .expect("generic struct parses");
+            let resource = parsed
+                .file
+                .declarations
+                .iter()
+                .find_map(|declaration| match declaration {
+                    Declaration::Resource(declaration) => Some(declaration),
+                    _ => None,
+                })
+                .expect("resource parses");
+            let store = parsed
+                .file
+                .declarations
+                .iter()
+                .find_map(|declaration| match declaration {
+                    Declaration::Store(declaration) => Some(declaration),
+                    _ => None,
+                })
+                .expect("store parses");
+            let structs = vec![("src/main.mw".to_string(), generic_struct)];
+            let resources = vec![("src/main.mw".to_string(), resource)];
+            let stores = vec![("src/main.mw".to_string(), store)];
+            let mut draft = ImageDraft::new();
+            let mut diagnostics = Vec::new();
+            let registry = TypeRegistry::build(
+                &mut draft,
+                &[],
+                &[],
+                &structs,
+                &[],
+                &resources,
+                &mut diagnostics,
+            );
+            assert!(diagnostics.is_empty());
+            let (option_index, option_id) = {
+                let generics = registry.generics.borrow();
+                generics
+                    .type_insts
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, inst)| {
+                        (registry.type_templates[inst.template].reserved == Some(Reserved::Option))
+                            .then_some((index, inst.id))
+                    })
+                    .expect("resource field mints Option")
+            };
+            let TypeInstId::Enum(option_id) = option_id else {
+                panic!("Option is enum-shaped")
+            };
+            registry.generics.borrow_mut().type_insts[option_index].state =
+                TypeInstState::Ready(InstBody::Struct(Vec::new()));
+            let expected = GenericInvariant::TypeBodyKindMismatch {
+                id: TypeInstId::Enum(option_id),
+                body: TypeInstKind::Struct,
+            };
+            let before = draft.encode().expect("seeded draft encodes");
+
+            assert!(matches!(
+                crate::durable::DurableRegistry::build(
+                    &mut draft,
+                    &registry,
+                    &resources,
+                    &stores,
+                    None,
+                    &mut diagnostics,
+                ),
+                Err(found) if found == expected
+            ));
+            assert!(diagnostics.is_empty());
+            let after = draft.encode().expect("rejected draft still encodes");
+            assert_eq!(after.bytes, before.bytes);
+            assert_eq!(after.image_id, before.image_id);
+        }
+    }
+
+    #[test]
+    fn value_cycle_invariant_precedes_and_preserves_source_diagnostics() {
+        let registry = registry(reserved_templates());
+        let mut draft = ImageDraft::new();
+        let enum_id = registry
+            .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
+            .expect("Option row mints ready");
+        registry.generics.borrow_mut().type_insts[0].state =
+            TypeInstState::Ready(InstBody::Struct(Vec::new()));
+        let expected = GenericInvariant::TypeBodyKindMismatch {
+            id: TypeInstId::Enum(enum_id),
+            body: TypeInstKind::Struct,
+        };
+        let mut diagnostics = vec![SourceDiagnostic::at(
+            Code::CheckType.as_str(),
+            "src/main.mw",
+            SourceSpan::default(),
+            "earlier source failure".to_string(),
+        )];
+        let before = diagnostics.clone();
+
+        assert_eq!(
+            reject_value_cycles(&registry, &[], &[], &mut diagnostics),
+            Err(expected)
+        );
+        assert_eq!(diagnostics, before);
     }
 }
