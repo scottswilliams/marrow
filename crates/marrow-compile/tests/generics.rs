@@ -2071,30 +2071,104 @@ pub fn driver(): int {
     );
 }
 
-/// A type parameter's declaration position is a distinct abstract identity at any
-/// admitted width: with 65,537 parameters in one admitted source file, the parameter
-/// at position 65,536 is not the parameter at position 0, so returning the first
-/// where the last is expected is the same `check.type` mismatch the two-parameter
-/// control below proves — never a silent alias of ordinal 0.
+/// A type parameter's declaration position is a distinct abstract identity at every
+/// width source can reach: the parameter at the last admitted position is not the
+/// parameter at position 0, so returning the first where the last is expected is a
+/// `check.type` mismatch — never a silent alias of ordinal 0.
+///
+/// The width this asserts at is now the public `maxGenericParams` bound rather than
+/// 65,537. The earlier pin drove the same invariant at 65,537 parameters, which the
+/// bound refuses at the declaration before any owner copies the list: a declaration
+/// that wide is surface-unrepresentable, and the arm below asserts that refusal in
+/// its place.
 #[test]
-fn a_type_parameter_past_the_u16_domain_does_not_alias_ordinal_zero() {
+fn a_type_parameter_at_the_widest_admitted_position_does_not_alias_ordinal_zero() {
     // The control: the shape at width two is a mismatch.
     let diagnostics =
         compile_err("module main\n\nfn wrap<A, B>(a: A, b: B): B {\n    return a\n}\n");
     assert!(has_code(&diagnostics, "check.type"), "{diagnostics:#?}");
 
-    // The same shape at width 65,537: the last parameter's position exceeds `u16`.
-    let mut source = String::from("module main\n\nfn wrap<");
-    for index in 0..=65_536u32 {
+    // The same shape at the widest admitted declaration: the last parameter's
+    // position is 63, and it is still not ordinal 0.
+    let diagnostics = compile_err(&over_wide_generic("wrap", 64, "T63"));
+    assert!(
+        has_code(&diagnostics, "check.type"),
+        "the position-63 parameter must not alias ordinal 0: {diagnostics:#?}",
+    );
+
+    // One parameter wider is refused at the declaration, so no owner copies a list
+    // the bound does not admit.
+    let diagnostics = compile_err(&over_wide_generic("wrap", 65, "T64"));
+    assert!(
+        has_code(&diagnostics, "check.generation_limit"),
+        "a declaration past the bound is refused at the declaration: {diagnostics:#?}",
+    );
+}
+
+/// A generic function declaring `width` type parameters, returning `ret` where its
+/// first parameter's type is expected — the shape whose refusal distinguishes a
+/// position from ordinal 0.
+fn over_wide_generic(name: &str, width: u32, ret: &str) -> String {
+    let mut source = format!("module main\n\nfn {name}<");
+    for index in 0..width {
         if index > 0 {
             source.push_str(", ");
         }
         write!(source, "T{index}").expect("write generated parameter");
     }
-    source.push_str(">(a: T0, b: T65536): T65536 {\n    return a\n}\n");
-    let diagnostics = compile_err(&source);
+    write!(source, ">(a: T0, b: {ret}): {ret} {{\n    return a\n}}\n")
+        .expect("write generated body");
+    source
+}
+
+/// The public `maxGenericParams` bound, driven at its exact boundary through the
+/// production compile: a declaration carrying the bound's own width is admitted, and
+/// one parameter wider is the located `check.generation_limit` at the declaration
+/// whose parameter list could not be paid for.
+#[test]
+fn a_declaration_at_the_generic_parameter_bound_is_admitted_and_one_wider_is_refused() {
+    let admitted = compile_err(&over_wide_generic("wrap", 64, "T63"));
     assert!(
-        has_code(&diagnostics, "check.type"),
-        "the position-65,536 parameter must not alias ordinal 0: {diagnostics:#?}",
+        !has_code(&admitted, "check.generation_limit"),
+        "exactly the bound is admitted: {admitted:#?}",
+    );
+
+    let refused = compile_err(&over_wide_generic("wrap", 65, "T64"));
+    let crossing = refused
+        .iter()
+        .find(|row| row.code() == "check.generation_limit")
+        .unwrap_or_else(|| panic!("one parameter past the bound refuses: {refused:#?}"));
+    assert_eq!(
+        (crossing.line(), crossing.column()),
+        (3, 4),
+        "the crossing is located at the declaration whose list could not be paid for: \
+         {refused:#?}",
+    );
+    assert!(
+        crossing.message().contains("64"),
+        "the message names the bound it crossed: {refused:#?}",
+    );
+}
+
+/// A generic function this project declared and the compiler refused is retained as
+/// a refused entry, so a call to it is steered to that cause rather than told the
+/// function was never declared.
+#[test]
+fn a_call_to_an_over_wide_generic_is_steered_to_its_refusal_and_never_reported_absent() {
+    let mut source = over_wide_generic("wrap", 65, "T64");
+    source.push_str("\npub fn driver(): int {\n    return wrap(1, 2)\n}\n");
+    let diagnostics = compile_err(&source);
+
+    assert!(
+        has_code(&diagnostics, "check.generation_limit"),
+        "the declaration still reports its own cause once: {diagnostics:#?}",
+    );
+    let absent = diagnostics
+        .iter()
+        .find(|row| row.message().contains("is not in scope"));
+    assert!(
+        absent.is_none(),
+        "a refused declaration is retained, so its call site is steered, never told \
+         the name was never declared: {diagnostics:#?}",
     );
 }

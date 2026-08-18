@@ -515,7 +515,15 @@ const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
         "analysis.rs",
         "u16::try_from(index).ok().map(Self)",
     ),
-    ("marrow-compile", "compile.rs", ".count() as u16"),
+    // The declaration-occurrence ordinal a body key carries. Admission bounds a
+    // module's source and every declaration consumes bytes of it, so a module cannot
+    // hold more declarations than the coordinate carries; the saturating narrowing is
+    // what keeps the key total without a fallible conversion at every occurrence.
+    (
+        "marrow-compile",
+        "compile.rs",
+        "u32::try_from(position).unwrap_or(u32::MAX)",
+    ),
     (
         "marrow-compile",
         "compile.rs",
@@ -560,11 +568,6 @@ const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
         "marrow-compile",
         "lower/mod.rs",
         "| Instr::IntRemChecked(t) => *t = target as u32,",
-    ),
-    (
-        "marrow-compile",
-        "lower/registry.rs",
-        "self.sigs.accepted_occurrences().count() as u16",
     ),
     ("marrow-compile", "lower/stmts.rs", "Some(value as u32)"),
     ("marrow-compile", "lower/stmts.rs", "field: field as u16,"),
@@ -618,22 +621,17 @@ const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
         "types/mod.rs",
         ".map(|index| (NominalId(index as u32), &self.nominals[index]))",
     ),
+    // The one narrowing owner for the whole image function-index family: five
+    // producers compute wide and this is where every one of them narrows.
+    (
+        "marrow-compile",
+        "types/function_index.rs",
+        "u16::try_from(wide).map_err(|_| GenericInvariant::FunctionIndexDomain)",
+    ),
     (
         "marrow-compile",
         "types/mod.rs",
         "Self(u32::try_from(position).expect( ))",
-    ),
-    (
-        "marrow-compile",
-        "types/mod.rs",
-        "let func = generics.fn_base + row as u16;",
-    ),
-    // The same line twice: the cast is one site and the addition over the narrowed
-    // carrier is a second, which is the arithmetic spelling this census had no reader for.
-    (
-        "marrow-compile",
-        "types/mod.rs",
-        "let func = generics.fn_base + row as u16;",
     ),
     (
         "marrow-compile",
@@ -711,27 +709,19 @@ const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
         "durable_id.rs",
         "u16::try_from(count).map_err(|_| DurableGraphTooLarge)",
     ),
+    // The code layout accumulates wide and narrows once per consuming boundary: each
+    // instruction offset as it is recorded, and the total as it is returned. Both
+    // reach `CodeTooLong`, which is the verdict `encode_functions` already gives the
+    // same total against `MAX_CODE_BYTES`, so the narrowing adds no new outcome.
     (
         "marrow-image",
         "encode.rs",
-        "code.iter().map(|instr| instr.encoded_len() as u32).sum()",
-    ),
-    // Twice: the cast to the narrow carrier, and the compound addition that folds it into
-    // the running total. The addition is a `u32` accumulation with no conversion to find it
-    // by, and it was invisible to this census until the compound forms were read as the
-    // arithmetic they are. Both occurrences are bounded by the same located check —
-    // `encode_functions` rechecks `total_len` against `MAX_CODE_BYTES` before the layout is
-    // used, and an instruction is at least one encoded byte, so reaching the carrier's
-    // domain would need a code vector orders of magnitude past the draft's own footprint.
-    (
-        "marrow-image",
-        "encode.rs",
-        "offset += instr.encoded_len() as u32;",
+        "offsets.push(u32::try_from(offset).map_err(|_| ImageBuildError::CodeTooLong)?);",
     ),
     (
         "marrow-image",
         "encode.rs",
-        "offset += instr.encoded_len() as u32;",
+        "let total_len = u32::try_from(offset).map_err(|_| ImageBuildError::CodeTooLong)?;",
     ),
     (
         "marrow-image",

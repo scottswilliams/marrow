@@ -126,6 +126,11 @@ pub enum DeclarationNamespace {
     /// parameter or return type keeps its name, so a call reuses that cause instead
     /// of reading the project's whole call table as withheld.
     Function,
+    /// One generic function template per `(module, name)`. A template refused for
+    /// carrying more type parameters than the generation bound admits keeps its
+    /// name, so a generic call to it is steered to that cause rather than told the
+    /// function was never declared.
+    GenericFunction,
     /// The project's importable modules, keyed by dotted path. A module is refused
     /// when its header disagrees with its path, and when the stage that produced its
     /// source refused it outright.

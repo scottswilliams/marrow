@@ -66,11 +66,11 @@ use crate::durable::{DurableRegistry, ProductBinding, RootBinding};
 use crate::konst::{ConstRegistry, ConstScalar};
 use crate::scalar::ScalarType;
 use crate::types::{
-    CollSpec, EnumVariantSelection, GArg, GenericDiagnostics, GenericInvariant as LowerInvariant,
-    GenericOwnerTxn, MintSite, NominalId, OPTION_NONE, OPTION_SOME, ProductFieldProjection,
-    RESULT_ERR, RESULT_OK, ReservedEnumArgs, ResolveError, ResolveRefusal, StaticNamedType,
-    StructFieldProjection, SupportSet, TypeConstraint, TypeInstId, TypeMetadataSession,
-    TypeParamIndex, TypeRegistry,
+    CollSpec, EnumVariantSelection, GArg, GenerationSite, GenericDiagnostics,
+    GenericInvariant as LowerInvariant, GenericOwnerTxn, MintSite, NominalId, OPTION_NONE,
+    OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs, ResolveError,
+    ResolveRefusal, StaticNamedType, StructFieldProjection, SupportSet, TypeConstraint, TypeInstId,
+    TypeMetadataSession, TypeParamIndex, TypeRegistry,
 };
 
 /// Whether control continues past a statement or block, leaves it (via `return`,
@@ -259,10 +259,11 @@ pub(super) fn refusal_summary<'r>(
         DeclarationNamespace::DurableRoot => durable.refusal(id),
         // A constant is looked up by its own name at its own use site, a resource
         // member by its owner and its own name, a module by its dotted path, and a
-        // function by its module and name, so none travels through type resolution
-        // and no handle of one reaches here.
+        // function or generic template by its module and name, so none travels
+        // through type resolution and no handle of one reaches here.
         DeclarationNamespace::Constant
         | DeclarationNamespace::Function
+        | DeclarationNamespace::GenericFunction
         | DeclarationNamespace::Module
         | DeclarationNamespace::ResourceMember => Err(DeclarationIndexDrift),
     }
@@ -917,6 +918,26 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
         if self.failed || self.terminal_rejection() {
             return Ok(BodyOutcome::Refused);
         }
+        // The function row and the two spellings it names are charged before any of
+        // them is minted, so a crossing here refuses the body whole rather than
+        // leaving an interned name with no function to carry it.
+        let site = GenerationSite {
+            file: self.file,
+            span: SourceSpan::default(),
+        };
+        let charged = self
+            .records
+            .generation()
+            .charge_spelling(name.len(), site)
+            .and_then(|()| {
+                self.records
+                    .generation()
+                    .charge_spelling(self.file.as_str().len(), site)
+            })
+            .and_then(|()| self.records.generation().charge_minted(1, site));
+        if charged.is_err() {
+            return Ok(BodyOutcome::Refused);
+        }
         let name_id = self.draft.intern_string(name)?;
         let source_id = self.draft.intern_string(self.file.as_str())?;
         let code = std::mem::take(&mut self.code);
@@ -952,6 +973,25 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     }
 
     fn push(&mut self, instr: Instr, span: SourceSpan) {
+        // One work unit per emitted instruction, in every pass — a template proof
+        // emits into a throwaway draft, but the work is real and is charged. The
+        // charge is checked before the instruction is emitted, so a crossing leaves
+        // no half-emitted instruction: the body's terminal is already set, `finish`
+        // refuses it, and the driver reports the located crossing.
+        if self
+            .records
+            .generation()
+            .charge_work(
+                1,
+                GenerationSite {
+                    file: self.file,
+                    span,
+                },
+            )
+            .is_err()
+        {
+            return;
+        }
         if self.txn_depth == 0 {
             match &instr {
                 Instr::Call(target) => self.unwrapped_calls.push((*target, span)),
@@ -1252,10 +1292,12 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     }
 
     /// Whether lowering must stop before any later handler, interning, patching, or
-    /// emission. The shared instantiation limit, the frame's first over-bound local
-    /// request, and the first private generic invariant are terminal for this body.
+    /// emission. The shared instantiation limit, a crossed public generation bound,
+    /// the frame's first over-bound local request, and the first private generic
+    /// invariant are terminal for this body.
     fn terminal_rejection(&self) -> bool {
         self.records.has_instantiation_limit()
+            || self.records.has_generation_limit()
             || self.local_limit_reached
             || self.invariant.is_some()
     }
@@ -1379,6 +1421,7 @@ mod generic_cache_boundary_tests {
             &[],
             &mut diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget")
     }
@@ -1414,6 +1457,7 @@ mod generic_cache_boundary_tests {
             &[],
             &mut diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         );
         assert!(diagnostics.is_empty());
         records.expect("the test registry stays within the ledger budget")

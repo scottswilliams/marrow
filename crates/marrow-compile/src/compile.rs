@@ -39,7 +39,10 @@ use crate::lower::{
     is_reserved_builtin_name, reserved_builtin_name,
 };
 use crate::types::BuildError;
-use crate::types::{GenericInvariant, GenericOwnerTxn, TypeRegistry};
+use crate::types::{
+    BodyKey, GenerationBudget, GenerationSite, GenericInvariant, GenericOwnerTxn, LowerPass,
+    TypeRegistry,
+};
 
 /// The armed transaction a fresh savepoint admits over `owner` — the one admission
 /// spelling for this crate's production batches and test fixtures alike.
@@ -748,6 +751,28 @@ impl AdmittedModules {
     }
 }
 
+/// One module's declaration-occurrence ordinal, as the generation budget keys a body
+/// pass by.
+///
+/// Admission bounds a module's source, and every declaration consumes source bytes, so
+/// a module cannot hold more declarations than the coordinate carries; a position past
+/// it would be a coordinate for a declaration that cannot exist, and saturating is what
+/// keeps the key total without a fallible conversion at every occurrence.
+fn declaration_ordinal(position: usize) -> u32 {
+    u32::try_from(position).unwrap_or(u32::MAX)
+}
+
+/// The span a whole-file charge is located at: the first byte of the file.
+///
+/// A parse charge is made before there is any declaration to name, so its crossing is
+/// located at the file it was refused for rather than at a construct inside it.
+const FILE_START: SourceSpan = SourceSpan {
+    start_byte: 0,
+    end_byte: 0,
+    line: 1,
+    column: 1,
+};
+
 /// The language server's owned-heap ceiling, which every retention and transient term in
 /// this layer is sized against. Set elsewhere; consumed here.
 const OWNED_HEAP_BYTES: usize = 640 * 1024 * 1024;
@@ -1110,6 +1135,11 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
     // The admission proof carries one coordinate per module, so every fact this pass
     // retains has a coordinate before the first one allocates.
     let admitted = DriveInputAdmission::check(project)?;
+    // The one public generation budget of this compilation. It is created here, ahead
+    // of the first parse, because parsing is the first generated work there is; the
+    // same handle reaches the type registry, so one set of counters answers for the
+    // whole drive.
+    let generation = GenerationBudget::default();
     let mut parse = DiagnosticCollector::new();
     let mut facts = AnalysisFactCollector::new(project);
     // Every project module an earlier stage refused whole, with the stage that
@@ -1154,8 +1184,28 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
     // complete payload is equivalent to the historical Error-severity filter:
     // every syntax producer constructs `Severity::Error` (the private syntax
     // constructor fixes it).
+    //
+    // Every parse is charged against the drive's one generation budget before it runs:
+    // parsing is generated work in exactly the sense the bound names, and charging it
+    // here is what keeps the later per-instance slice reparses on the same books as
+    // the admission parse rather than on a second, invisible one.
     let mut parsed: Vec<Module> = Vec::new();
     for (file, at, name, source) in decoded {
+        if generation
+            .charge_parse(
+                source.len(),
+                GenerationSite {
+                    file: &file,
+                    span: FILE_START,
+                },
+            )
+            .is_err()
+        {
+            if let Some(crossing) = generation.take_crossing() {
+                parse.push(crossing);
+            }
+            break;
+        }
         let result = parse_source(source);
         let broken = result.diagnostics.summary().count() != 0;
         parse.absorb_syntax(&file, result.diagnostics);
@@ -1216,7 +1266,7 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
     let mut structural = DiagnosticCollector::new();
     check_structural_resource_bounds(&clean, &mut structural);
 
-    let semantic = run_semantic(&clean, project, mode, &unparsed, &mut facts);
+    let semantic = run_semantic(&clean, project, mode, &unparsed, &mut facts, generation);
     // Release every remaining tree before the terminals seal, so the traversal's peak
     // does not overlap the retained set. A completion or active-call query re-parses the
     // one file it names from the snapshot's own retained bytes.
@@ -1241,6 +1291,7 @@ fn run_semantic(
     mode: TestMode,
     unparsed: &[UnparsedModule],
     facts: &mut AnalysisFactCollector,
+    generation: GenerationBudget,
 ) -> SemanticOutcome {
     /// A path's segments in the dotted spelling this crate identifies modules by. The
     /// source spells the same path with `::`; the two are different representations of
@@ -1382,18 +1433,24 @@ fn run_semantic(
     let functions: Vec<DeclaredFn<'_>> = parsed
         .iter()
         .flat_map(|module| {
-            module.ast.declarations.iter().filter_map(|decl| {
-                if let Declaration::Function(function) = decl {
-                    Some(DeclaredFn {
-                        file: module.file.clone(),
-                        at: module.at,
-                        module: module.name.clone(),
-                        decl: function,
-                    })
-                } else {
-                    None
-                }
-            })
+            module
+                .ast
+                .declarations
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, decl)| {
+                    if let Declaration::Function(function) = decl {
+                        Some(DeclaredFn {
+                            file: module.file.clone(),
+                            at: module.at,
+                            ordinal: declaration_ordinal(ordinal),
+                            module: module.name.clone(),
+                            decl: function,
+                        })
+                    } else {
+                        None
+                    }
+                })
         })
         .collect();
 
@@ -1474,6 +1531,7 @@ fn run_semantic(
             &resources,
             &mut diagnostics,
             budget.clone(),
+            generation.clone(),
         ) {
             Ok(records) => records,
             Err(error) => return error.into(),
@@ -1484,10 +1542,11 @@ fn run_semantic(
     if let Some(invariant) = records.build_invariant() {
         return SemanticOutcome::Invariant(InvariantCause::Generic(invariant));
     }
-    if records.has_instantiation_limit() {
+    if records.has_instantiation_limit() || records.has_generation_limit() {
         records
             .take_generic_diagnostics()
             .merge_into(&mut diagnostics);
+        records.merge_generation_crossing(&mut diagnostics);
         return SemanticOutcome::Diagnostics(diagnostics.finish(), CompileStage::TypeInstantiation);
     }
     // Each store carries its file in both representations: the owned identity a
@@ -1556,23 +1615,37 @@ fn run_semantic(
     let generic_functions: Vec<DeclaredFn<'_>> = parsed
         .iter()
         .flat_map(|module| {
-            module.ast.declarations.iter().filter_map(|decl| {
-                if let Declaration::Function(function) = decl
-                    && !function.type_params.is_empty()
-                {
-                    Some(DeclaredFn {
-                        file: module.file.clone(),
-                        at: module.at,
-                        module: module.name.clone(),
-                        decl: function,
-                    })
-                } else {
-                    None
-                }
-            })
+            module
+                .ast
+                .declarations
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, decl)| {
+                    if let Declaration::Function(function) = decl
+                        && !function.type_params.is_empty()
+                    {
+                        Some(DeclaredFn {
+                            file: module.file.clone(),
+                            at: module.at,
+                            ordinal: declaration_ordinal(ordinal),
+                            module: module.name.clone(),
+                            decl: function,
+                        })
+                    } else {
+                        None
+                    }
+                })
         })
         .collect();
-    let generics = GenericRegistry::build(&generic_functions);
+    let generics = match GenericRegistry::build(
+        &generic_functions,
+        &generation,
+        &mut diagnostics,
+        budget.clone(),
+    ) {
+        Ok(generics) => generics,
+        Err(error) => return error.into(),
+    };
 
     // Module-private constants, evaluated before body lowering so a reference folds
     // to its value.
@@ -1647,10 +1720,11 @@ fn run_semantic(
     // full set of concrete types and generic instantiations minted anywhere (a
     // monomorphized `Tree[int]` containing `Tree[int]` is an ordinary record cycle),
     // now that every field and body annotation has been resolved.
-    let stopped_on_limit = records.has_instantiation_limit();
+    let stopped_on_limit = records.has_instantiation_limit() || records.has_generation_limit();
     records
         .take_generic_diagnostics()
         .merge_into(&mut diagnostics);
+    records.merge_generation_crossing(&mut diagnostics);
     if stopped_on_limit {
         return SemanticOutcome::Diagnostics(diagnostics.finish(), CompileStage::BodyLowering);
     }
@@ -1820,6 +1894,13 @@ fn template_proof_phase(
     facts: &mut AnalysisFactCollector,
 ) -> Result<AcceptedQueuedTemplateProofs, PhaseStop> {
     for template in generics.templates() {
+        // One token per (body key, pass). A proof pass over a template that has
+        // already been proved is a driver coherence failure, refused before any of
+        // the rerun's work is charged or emitted.
+        let _pass = records
+            .generation()
+            .open_body_pass(template.body_key(), LowerPass::TemplateProof)
+            .map_err(|reopened| PhaseStop::Invariant(InvariantCause::Generic(reopened.into())))?;
         // The template's editor facts are the product this pass keeps — its image work is
         // thrown away — so they are staged against the scope the proof erases, exactly as
         // a lowered body's are staged against the batch it commits. A lowering invariant
@@ -1841,12 +1922,13 @@ fn template_proof_phase(
         }
         diagnostics.absorb(outcome.diagnostics);
         records.adopt_generic_diagnostics(outcome.generic);
-        if records.has_instantiation_limit() {
+        if records.has_instantiation_limit() || records.has_generation_limit() {
             break;
         }
     }
-    if records.has_instantiation_limit() {
+    if records.has_instantiation_limit() || records.has_generation_limit() {
         records.take_generic_diagnostics().merge_into(diagnostics);
+        records.merge_generation_crossing(diagnostics);
         return Err(PhaseStop::StageDiagnostics(CompileStage::TemplateProof));
     }
     // Reaching here is the artifact: the pass returned above on the one outcome that
@@ -1917,6 +1999,18 @@ fn registry_phases(
         // the work it did not do.
         while let Some((template_index, args, reserved)) = records.peek_fn_pending() {
             let template = &resolution.generics.templates()[template_index];
+            // One token per (body key, pass), keyed by the instance's own
+            // authoritative row rather than by the template it came from: two
+            // instances of one template are two bodies and two charges.
+            let _pass = records
+                .generation()
+                .open_body_pass(
+                    BodyKey::Instance(records.fn_instance_row(reserved)),
+                    LowerPass::Concrete,
+                )
+                .map_err(|reopened| {
+                    PhaseStop::Invariant(InvariantCause::Generic(reopened.into()))
+                })?;
             // One admitted generic-owner batch per drained instance body.
             let mut batch = GenericOwnerTxn::begin(records, draft)
                 .map_err(|invariant| PhaseStop::Invariant(InvariantCause::Generic(invariant)))?;
@@ -2018,7 +2112,7 @@ fn lower_declared_functions(
     // one.
     let mut signatures = resolution.signatures.declarations();
     for module in parsed {
-        for declaration in &module.ast.declarations {
+        for (ordinal, declaration) in module.ast.declarations.iter().enumerate() {
             let Declaration::Function(function) = declaration else {
                 // Constants are evaluated into the const registry before this pass;
                 // aliases, nominals, records, resources, and stores are handled by their
@@ -2045,6 +2139,18 @@ fn lower_declared_functions(
                     return Err(PhaseStop::Invariant(InvariantCause::Generic(drift.into())));
                 }
             }
+            // One token per (body key, pass), taken before the batch admits: a second
+            // concrete pass over one declaration occurrence is a driver coherence
+            // failure, not a second charge against the same semantic work.
+            let _pass = records
+                .generation()
+                .open_body_pass(
+                    BodyKey::Declaration(module.at, declaration_ordinal(ordinal)),
+                    LowerPass::Concrete,
+                )
+                .map_err(|reopened| {
+                    PhaseStop::Invariant(InvariantCause::Generic(reopened.into()))
+                })?;
             // One admitted generic-owner batch per lowered body: the body's interns,
             // site requests, function append, export row, and every registry row its
             // mints appended land as one unit; the guard mutates immediately and in
@@ -2194,7 +2300,7 @@ fn lower_declared_tests(
     }
     let mut exit = DeclarationExit::Exhausted;
     for module in parsed {
-        for declaration in &module.ast.declarations {
+        for (ordinal, declaration) in module.ast.declarations.iter().enumerate() {
             let Declaration::Test(test) = declaration else {
                 continue;
             };
@@ -2208,6 +2314,17 @@ fn lower_declared_tests(
                 exit = DeclarationExit::Refused;
                 continue;
             }
+            // One token per (body key, pass): a test occurrence is keyed by the same
+            // admission-owned coordinate a function occurrence is.
+            let _pass = records
+                .generation()
+                .open_body_pass(
+                    BodyKey::Declaration(module.at, declaration_ordinal(ordinal)),
+                    LowerPass::Concrete,
+                )
+                .map_err(|reopened| {
+                    PhaseStop::Invariant(InvariantCause::Generic(reopened.into()))
+                })?;
             // One admitted generic-owner batch per lowered test body, its test-entry
             // append included.
             let mut batch = GenericOwnerTxn::begin(records, draft)

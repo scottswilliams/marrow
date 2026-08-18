@@ -187,6 +187,7 @@ Static errors found while checking source.
             Code::CheckMatchNonexhaustive,
             Code::CheckMatchArm,
             Code::CheckInstantiationLimit,
+            Code::CheckGenerationLimit,
             Code::CheckResourceLimit,
             Code::CheckDurableIdentity,
         ]),

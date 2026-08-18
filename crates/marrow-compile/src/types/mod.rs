@@ -46,7 +46,9 @@ use crate::scalar::ScalarType;
 
 mod build;
 mod function_index;
+mod generation;
 pub(crate) use function_index::narrow_function_index;
+pub(crate) use generation::{BodyKey, GenerationBudget, GenerationSite, LowerPass};
 mod metadata;
 mod owner_txn;
 mod render;
@@ -552,6 +554,10 @@ pub(crate) enum GenericInvariant {
     DeclarationIndexDrift,
     /// A computed image function index does not fit the carrier the image spells.
     FunctionIndexDomain,
+    /// A driver asked to lower a body key and pass that had already been lowered.
+    /// No rerun of a completed key exists, so a second request is the asking
+    /// driver's coherence failure, reported before any of the rerun's work is done.
+    BodyPassReopened,
 }
 
 impl From<DeclarationIndexDrift> for GenericInvariant {
@@ -1347,6 +1353,12 @@ pub(crate) struct TypeRegistry {
     /// projection of the append-only owners, never a mint/dedup authority; a caller that
     /// mutates an already-classified row out of the append order must invalidate it.
     row_directory: RefCell<Option<RowDirectory>>,
+    /// The compilation's public generation budget.
+    ///
+    /// A shared handle, deliberately outside `generics`: the generic-owner inverse
+    /// restores every owner it names, and a spent generation charge is never
+    /// refunded by a rolled-back batch, an erased proof, or an unwind.
+    generation: GenerationBudget,
 }
 
 impl TypeRegistry {
@@ -1371,6 +1383,7 @@ impl TypeRegistry {
             collections: RefCell::default(),
             collection_index: RefCell::default(),
             row_directory: RefCell::default(),
+            generation: GenerationBudget::default(),
         }
     }
 }
@@ -1960,6 +1973,12 @@ impl TypeRegistry {
         site: MintSite<'_>,
     ) -> Result<GArg, ResolveError> {
         let template = self.application_template(head)?;
+        // The application's arguments are about to be copied into an exact-capacity
+        // vector; refusing a wider application first is what keeps an argument list
+        // no declaration may carry from costing its own width here.
+        self.generation
+            .check_generic_params(args.len(), site.into())
+            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
         let mut resolved = Vec::with_capacity(args.len());
         for arg in args {
             resolved.push(self.resolve_garg_expanded(draft, &self.expand(arg), subst, site)?);
@@ -2142,6 +2161,15 @@ impl TypeRegistry {
         // Reserve the image index and a provisional cache row before filling, so a
         // member that names this same instantiation finds its identity and the fill
         // terminates without making an unfinished body semantically readable.
+        //
+        // The instantiation's spelling and its type row are charged before either is
+        // minted: the spelling by its bytes, the row by the unit every persistent row
+        // costs. Neither charge is refunded if the fill below refuses.
+        let charge = self.generation.clone();
+        charge
+            .charge_spelling(template_info.name.len(), site.into())
+            .and_then(|()| charge.charge_minted(1, site.into()))
+            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
         let name_id = draft.intern_string(&template_info.name)?;
         let id = if template_info.is_enum() {
             let enum_id = draft.reserve_enum_type(name_id)?;
@@ -3414,6 +3442,7 @@ impl TypeRegistry {
         resources: &[(FileRef, FileIdentity, &ResourceDecl)],
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
+        generation: GenerationBudget,
     ) -> Result<Self, BuildError> {
         let mut named = DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone());
         let aliases_table =
@@ -3431,6 +3460,7 @@ impl TypeRegistry {
             collections: RefCell::default(),
             collection_index: RefCell::default(),
             row_directory: RefCell::default(),
+            generation,
         };
         registry.nominals = build_nominals(
             &mut registry,

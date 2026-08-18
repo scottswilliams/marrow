@@ -46,6 +46,7 @@ mod generic_enum_shape_tests {
             &[],
             &mut build_diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget");
         assert!(build_diagnostics.is_empty());
@@ -128,6 +129,7 @@ mod generic_enum_shape_tests {
             &[],
             &mut build_diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget");
         assert!(build_diagnostics.is_empty());
@@ -189,6 +191,7 @@ mod generic_enum_shape_tests {
             &[],
             &mut build_diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget");
         let option = records
@@ -262,6 +265,7 @@ store ^holders[id: int]: Holder
             &resources,
             &mut diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget");
         assert!(diagnostics.is_empty());
@@ -730,6 +734,7 @@ mod post_staging_custody_tests {
             &resources,
             &mut diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the corpus registry stays within the ledger budget");
         assert!(diagnostics.is_empty(), "the corpus types check clean");
