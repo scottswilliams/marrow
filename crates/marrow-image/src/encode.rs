@@ -96,12 +96,18 @@ impl ImageDraft {
     /// The canonical constant permutation (row law), ordered by each base row's
     /// `(tag, wire-byte)` sort key with text payloads resolved to final string indices.
     pub(crate) fn const_permutation(&self, str_map: &[u16]) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.consts().len()).collect();
-        order.sort_by(|&a, &b| {
-            self.consts()[a]
-                .sort_key(str_map)
-                .cmp(&self.consts()[b].sort_key(str_map))
-        });
+        // One key per row, not one per comparison. The comparator ran `sort_key`
+        // twice per comparison and each call built an owned payload, so a sort of
+        // `n` rows allocated on the order of `n log n` times for keys that never
+        // change. Precomputing follows the sibling `test_entry_permutation`, which
+        // already builds its keys once and sorts by them.
+        let keys: Vec<(u8, Vec<u8>)> = self
+            .consts()
+            .iter()
+            .map(|value| value.sort_key(str_map))
+            .collect();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
         order
     }
 
