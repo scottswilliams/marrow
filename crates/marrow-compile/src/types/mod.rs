@@ -1519,6 +1519,8 @@ impl DisplayScratch {
 mod test_probes;
 #[cfg(test)]
 pub(crate) use test_probes::*;
+#[cfg(test)]
+pub(crate) use test_probes::{bump_call_graph, capture_call_graph_counts};
 
 impl TypeRegistry {
     pub(crate) fn with_metadata_session<'registry, T, E>(

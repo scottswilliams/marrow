@@ -144,6 +144,54 @@ pub(crate) fn capture_scaling_counts<T>(run: impl FnOnce() -> T) -> (T, ScalingC
     (result, counts)
 }
 
+/// Deterministic work counts for the call-graph condensation and the monotone
+/// closures settled over it. Every field counts work one production owner performs
+/// during a single-threaded test journey; the counters observe work only and cannot
+/// change a component, a closure value, or a diagnostic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallGraphCounts {
+    /// Vertices pushed by the Tarjan pass. One per function, exactly once — the
+    /// per-start reachability search this replaced pushed a vertex once per start
+    /// that could reach it.
+    pub(crate) scc_vertex_visits: usize,
+    /// Edges taken by the Tarjan pass. One per call edge, exactly once.
+    pub(crate) scc_edge_visits: usize,
+    /// Function visits made while settling monotone closures over the condensation.
+    /// One per function per closure — the repeat-until-no-change sweeps this
+    /// replaced visited every function on every repetition.
+    pub(crate) propagation_visits: usize,
+    /// Edges examined while settling those closures.
+    pub(crate) propagation_edge_visits: usize,
+}
+
+thread_local! {
+    static CALL_GRAPH_COUNTS: Cell<CallGraphCounts> = const {
+        Cell::new(CallGraphCounts {
+            scc_vertex_visits: 0,
+            scc_edge_visits: 0,
+            propagation_visits: 0,
+            propagation_edge_visits: 0,
+        })
+    };
+}
+
+pub(crate) fn bump_call_graph(update: impl FnOnce(&mut CallGraphCounts)) {
+    CALL_GRAPH_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        update(&mut counts);
+        cell.set(counts);
+    });
+}
+
+/// Run `run` with a fresh call-graph window and restore the prior window after.
+pub(crate) fn capture_call_graph_counts<T>(run: impl FnOnce() -> T) -> (T, CallGraphCounts) {
+    let previous = CALL_GRAPH_COUNTS.with(|cell| cell.replace(CallGraphCounts::default()));
+    let result = run();
+    let counts = CALL_GRAPH_COUNTS.with(Cell::get);
+    CALL_GRAPH_COUNTS.with(|cell| cell.set(previous));
+    (result, counts)
+}
+
 /// Deterministic work counts for alias-cycle classification. These observe the
 /// real alias-table owner only in ordinary test builds and cannot affect graph
 /// state, diagnostics, or accepted programs.
