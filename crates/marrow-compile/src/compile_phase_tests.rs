@@ -418,7 +418,9 @@ fn an_empty_terminal_with_a_withheld_artifact_is_an_invariant() {
         function_bodies: Some(CompleteDeclaredFunctionBodies),
         test_bodies: Some(CompleteDeclaredTestBodies),
         lowered: Some(CompleteLoweredFunctionSet(Vec::new())),
-        call_graph: Some(AcyclicCallGraph),
+        call_graph: Some(AcyclicCallGraph {
+            condensation: crate::call_graph::condense(&[]),
+        }),
         transactions: Some(AmbientTransactionClosure),
     };
     assert!(

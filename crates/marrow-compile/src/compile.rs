@@ -991,7 +991,17 @@ impl CompleteLoweredFunctionSet {
 /// **The claim is over the MINTED lowered set**, exactly as
 /// [`CompleteLoweredFunctionSet`] defines it: acyclicity is established for the
 /// functions that took an image index, not for reserved-but-undrained instances.
-struct AcyclicCallGraph;
+struct AcyclicCallGraph {
+    /// The one condensation of the direct-call graph, computed while proving it
+    /// acyclic and reused by every closure settled over it.
+    condensation: crate::call_graph::CallGraphCondensation,
+}
+
+impl AcyclicCallGraph {
+    fn condensation(&self) -> &crate::call_graph::CallGraphCondensation {
+        &self.condensation
+    }
+}
 
 /// Every export entry that mutates durable state owns its transaction region, so the
 /// requires-ambient-transaction fixpoint converged with nothing to report.
@@ -1763,8 +1773,8 @@ fn run_semantic(
     // image (image.flow) as defense in depth. Run once the call graph is acyclic and no
     // requires-ambient-transaction report already stands, so the closures converge and a
     // single mutation cannot cascade into an ownership report.
-    if let (Some(set), Some(closure)) = (&lowered_set, &transactions) {
-        reject_transaction_ownership(set, closure, &mut diagnostics);
+    if let (Some(set), Some(acyclic), Some(closure)) = (&lowered_set, &call_graph, &transactions) {
+        reject_transaction_ownership(set, acyclic, closure, &mut diagnostics);
     }
 
     // A test body reaches durable data in one of two disjoint ways — directly, or by
@@ -2567,9 +2577,13 @@ fn reject_recursion(
             callees[function.index as usize] = &function.callees;
         }
     }
+    // One condensation answers cycle membership here and orders both transaction
+    // closures below, so the graph is walked once for the three of them rather than
+    // once per function here and once per repetition there.
+    let condensation = crate::call_graph::condense(&callees);
     let mut reported = false;
     for function in lowered {
-        if reaches_self(function.index, &callees) {
+        if condensation.on_cycle(function.index) {
             diagnostics.push(SourceDiagnostic::at(
                 Code::CheckRecursion.as_str(),
                 &function.file,
@@ -2579,29 +2593,9 @@ fn reject_recursion(
             reported = true;
         }
     }
-    (!reported).then_some(AcyclicCallGraph)
-}
-
-/// Whether `start` can reach itself by following direct calls.
-fn reaches_self(start: u16, callees: &[&[u16]]) -> bool {
-    let mut stack: Vec<u16> = callees
-        .get(start as usize)
-        .map(|targets| targets.to_vec())
-        .unwrap_or_default();
-    let mut visited = vec![false; callees.len()];
-    while let Some(node) = stack.pop() {
-        if node == start {
-            return true;
-        }
-        if (node as usize) >= visited.len() || visited[node as usize] {
-            continue;
-        }
-        visited[node as usize] = true;
-        if let Some(targets) = callees.get(node as usize) {
-            stack.extend_from_slice(targets);
-        }
-    }
-    false
+    // Report order is this walk over the lowered set in image-index order, not the
+    // order components were found: the condensation answers membership only.
+    (!reported).then_some(AcyclicCallGraph { condensation })
 }
 
 /// Report `check.requires_transaction` for every durable mutation or mutating call an
@@ -2615,11 +2609,12 @@ fn reaches_self(start: u16, callees: &[&[u16]]) -> bool {
 /// therefore reported only where a caller cannot satisfy it — at an export entry, at
 /// the specific unwrapped mutation or call-site span. A test entry receives its
 /// ambient transaction from the test harness and is likewise exempt.
-/// `_acyclic` is the prerequisite, not an unused argument: the monotone fixpoint
-/// below terminates only over an acyclic call graph.
+/// `acyclic` carries the condensation the closure is settled over, and is the
+/// prerequisite in its own right: the propagation is a least fixpoint whose one-walk
+/// settlement relies on the topological order that witness attests.
 fn reject_missing_transaction(
     lowered: &CompleteLoweredFunctionSet,
-    _acyclic: &AcyclicCallGraph,
+    acyclic: &AcyclicCallGraph,
     diagnostics: &mut DiagnosticCollector,
 ) -> Option<AmbientTransactionClosure> {
     let lowered = lowered.functions();
@@ -2635,30 +2630,21 @@ fn reject_missing_transaction(
     // case is a direct unwrapped mutation; the inductive case is an unwrapped call to a
     // function that itself requires one. Recursion is already rejected, so the boolean
     // fixpoint over the acyclic graph converges.
-    let mut requires: Vec<bool> = by_index
-        .iter()
-        .map(|entry| entry.is_some_and(|f| !f.unwrapped_mutations.is_empty()))
-        .collect();
-    loop {
-        let mut changed = false;
-        for (i, entry) in by_index.iter().enumerate() {
-            let Some(function) = entry else { continue };
-            if requires[i] {
-                continue;
+    let requires: Vec<bool> = acyclic.condensation().propagate(
+        |index| {
+            by_index
+                .get(index)
+                .and_then(|entry| *entry)
+                .is_some_and(|f| !f.unwrapped_mutations.is_empty())
+        },
+        |index, visit| {
+            if let Some(Some(function)) = by_index.get(index) {
+                for (callee, _) in &function.unwrapped_calls {
+                    visit(usize::from(*callee));
+                }
             }
-            if function
-                .unwrapped_calls
-                .iter()
-                .any(|(callee, _)| (*callee as usize) < count && requires[*callee as usize])
-            {
-                requires[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+        },
+    );
 
     // Report at export entries only. Deduplicate by source position so a single write
     // that lowers to several instructions (an upsert's replace and create arms share
@@ -2758,6 +2744,7 @@ fn instr_successors(code: &[Instr], index: usize) -> Vec<usize> {
 /// unwrapped mutation would cascade into a second ownership report.
 fn reject_transaction_ownership(
     lowered: &CompleteLoweredFunctionSet,
+    acyclic: &AcyclicCallGraph,
     _closure: &AmbientTransactionClosure,
     diagnostics: &mut DiagnosticCollector,
 ) {
@@ -2784,37 +2771,32 @@ fn reject_transaction_ownership(
     // each callee's closure. Recursion is already rejected, so the monotone boolean
     // fixpoint over the acyclic graph converges. These mirror the verifier's mutate and
     // non-empty-atom closures the lattice consumes.
-    let mut mutates: Vec<bool> = by_index
-        .iter()
-        .map(|entry| entry.is_some_and(|f| f.code.iter().any(is_mutation_instr)))
-        .collect();
-    let mut durable: Vec<bool> = by_index
-        .iter()
-        .map(|entry| entry.is_some_and(|f| f.code.iter().any(is_durable_place_op)))
-        .collect();
-    loop {
-        let mut changed = false;
-        for (i, entry) in by_index.iter().enumerate() {
-            let Some(function) = entry else { continue };
+    let callee_edges = |index: usize, visit: &mut dyn FnMut(usize)| {
+        if let Some(Some(function)) = by_index.get(index) {
             for &callee in &function.callees {
-                let c = callee as usize;
-                if c >= count {
-                    continue;
-                }
-                if mutates[c] && !mutates[i] {
-                    mutates[i] = true;
-                    changed = true;
-                }
-                if durable[c] && !durable[i] {
-                    durable[i] = true;
-                    changed = true;
-                }
+                visit(usize::from(callee));
             }
         }
-        if !changed {
-            break;
-        }
-    }
+    };
+    let condensation = acyclic.condensation();
+    let mutates: Vec<bool> = condensation.propagate(
+        |index| {
+            by_index
+                .get(index)
+                .and_then(|entry| *entry)
+                .is_some_and(|f| f.code.iter().any(is_mutation_instr))
+        },
+        callee_edges,
+    );
+    let durable: Vec<bool> = condensation.propagate(
+        |index| {
+            by_index
+                .get(index)
+                .and_then(|entry| *entry)
+                .is_some_and(|f| f.code.iter().any(is_durable_place_op))
+        },
+        callee_edges,
+    );
 
     for function in lowered {
         let i = function.index as usize;
