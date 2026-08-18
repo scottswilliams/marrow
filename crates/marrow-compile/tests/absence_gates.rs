@@ -947,11 +947,23 @@ fn every_covered_refusal_names_its_covering_report() {
     // instantiation limit, and the two declaration sites of that same limit, which
     // the monomorphization owner reports once for the whole pass rather than at each
     // struct field or resource member that hit it.
+    //
+    // Then the three public-generation-bound declaration sites — a generic function
+    // template, a generic struct template, and a generic enum template refused for
+    // carrying more type parameters than `maxGenericParams` admits. Each of these is
+    // the *second* arm of its refusal: the first declaration to cross the bound takes
+    // the budget's one located row and reports it through `refuse_row`, so a later
+    // crossing has no row of its own to push and names that first report instead.
+    // This is the same one-row-per-pass discipline the instantiation limit above
+    // uses, and it is why the covering report always exists.
     let allowed = [
         "decl.rs",
         "durable.rs",
         "durable.rs",
         "lower/registry.rs",
+        "lower/registry.rs",
+        "types/build.rs",
+        "types/build.rs",
         "types/build.rs",
         "types/build.rs",
     ];
