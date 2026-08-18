@@ -78,6 +78,7 @@ fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry {
         collections: RefCell::default(),
         collection_index: RefCell::default(),
         row_directory: RefCell::default(),
+        coordinates: DeclarationCoordinates::default(),
         generation: crate::types::GenerationBudget::default(),
     }
 }
@@ -1484,6 +1485,10 @@ fn invariant_family_tag(invariant: GenericInvariant) -> u8 {
         GenericInvariant::ReadyBodyShapeMismatch(id) => {
             let _ = id;
             15
+        }
+        GenericInvariant::DeclarationCoordinateMissing(type_id) => {
+            let _ = type_id;
+            23
         }
     }
 }

@@ -140,6 +140,7 @@ fn private_generic_cause_label(cause: GenericInvariant) -> &'static str {
         GenericInvariant::FunctionIndexDomain => "function index domain",
         GenericInvariant::BodyPassReopened => "body pass reopened",
         GenericInvariant::DurableConstructionRefused => "durable construction refused",
+        GenericInvariant::DeclarationCoordinateMissing(_) => "declaration coordinate missing",
     }
 }
 
