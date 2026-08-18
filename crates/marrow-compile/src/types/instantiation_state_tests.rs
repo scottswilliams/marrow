@@ -101,6 +101,7 @@ fn registry(templates: Vec<TypeTemplate>) -> TypeRegistry {
         collections: RefCell::default(),
         collection_index: RefCell::default(),
         row_directory: RefCell::default(),
+        generation: crate::types::GenerationBudget::default(),
     }
 }
 
@@ -3456,6 +3457,7 @@ store ^holders[id: int]: Holder
             &resources,
             &mut diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget");
         assert!(diagnostics.is_empty());
@@ -3600,6 +3602,7 @@ store ^beta[id: int]: Beta
             &resources,
             &mut diagnostics,
             DeclarationBudget::default(),
+            crate::types::GenerationBudget::default(),
         )
         .expect("the test registry stays within the ledger budget");
         assert!(diagnostics.is_empty());

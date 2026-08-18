@@ -1246,14 +1246,30 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
         // A same-module generic function is monomorphized at the call site (its type
         // arguments inferred from the arguments), resolved before the collection
         // fallbacks so a generic named `get`/`append`/... shadows them.
-        if let Some(template) = self.generics.same_module(self.module, name) {
-            self.record_generic_call(template, callee_span);
-            return self.lower_generic_call(template, args, span);
+        match self.generics.same_module(self.module, name) {
+            Ok(Some(template)) => {
+                self.record_generic_call(template, callee_span);
+                return self.lower_generic_call(template, args, span);
+            }
+            Ok(None) => {}
+            Err(drift) => return self.ledger_drift(drift),
         }
         // The procedural collection operations resolve last, so a same-module
         // function of the same common name shadows them.
         if let Some(result) = self.lower_collection_fallback(name, args, span) {
             return result;
+        }
+        // A generic function this project declared and the compiler refused is not
+        // an unknown callable either: the declaration reported the cause, and this
+        // call is steered to it rather than told the name does not exist.
+        match self.generics.refusal(self.module, name) {
+            Ok(Some(summary)) => {
+                let row = self.steer_row(summary, span);
+                self.settle_steer(row);
+                return None;
+            }
+            Ok(None) => {}
+            Err(drift) => return self.ledger_drift(drift),
         }
         // A construction of a type this project declared and refused is not an
         // unknown callable: the declaration reported the cause, and this site is
@@ -1349,8 +1365,15 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
                     Ok(module) => module,
                     Err(drift) => return self.ledger_drift(drift),
                 };
+                let qualified = match &resolved_module {
+                    Some(module) => match self.generics.in_module(module, item) {
+                        Ok(found) => found,
+                        Err(drift) => return self.ledger_drift(drift),
+                    },
+                    None => None,
+                };
                 if let Some(module) = resolved_module.clone()
-                    && let Some((template, public)) = self.generics.in_module(&module, item)
+                    && let Some((template, public)) = qualified
                 {
                     if !public && module != self.module {
                         self.fail(SourceDiagnostic::at(
@@ -1365,6 +1388,17 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
                     }
                     self.record_generic_call(template, callee_span);
                     return self.lower_generic_call(template, args, span);
+                }
+                if let Some(module) = resolved_module.clone() {
+                    match self.generics.refusal(&module, item) {
+                        Ok(Some(summary)) => {
+                            let row = self.steer_row(summary, span);
+                            self.settle_steer(row);
+                            return None;
+                        }
+                        Ok(None) => {}
+                        Err(drift) => return self.ledger_drift(drift),
+                    }
                 }
                 let path = prefix
                     .iter()

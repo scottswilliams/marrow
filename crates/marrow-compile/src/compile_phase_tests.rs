@@ -138,6 +138,7 @@ fn private_generic_cause_label(cause: GenericInvariant) -> &'static str {
         GenericInvariant::DurableResourceMissing(_) => "durable resource missing",
         GenericInvariant::DeclarationIndexDrift => "declaration index drift",
         GenericInvariant::FunctionIndexDomain => "function index domain",
+        GenericInvariant::BodyPassReopened => "body pass reopened",
         GenericInvariant::DurableConstructionRefused => "durable construction refused",
     }
 }
@@ -338,6 +339,7 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
         &[],
         &mut diagnostics,
         budget.clone(),
+        crate::types::GenerationBudget::default(),
     )
     .expect("the test registry stays within the ledger budget");
     draft.commit();
@@ -379,6 +381,7 @@ fn a_refusal_behind_an_accepted_duplicate_withholds_the_completeness_proof() {
         .iter()
         .filter_map(|decl| match decl {
             Declaration::Function(function) => Some(crate::lower::DeclaredFn {
+                ordinal: 0,
                 file: identity.clone(),
                 at: crate::analysis::FileRef::admitted(0),
                 module: "main".to_string(),

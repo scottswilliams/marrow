@@ -78,6 +78,7 @@ fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry {
         collections: RefCell::default(),
         collection_index: RefCell::default(),
         row_directory: RefCell::default(),
+        generation: crate::types::GenerationBudget::default(),
     }
 }
 
@@ -568,6 +569,7 @@ store ^second[id: int]: Second
         &resources,
         &mut diagnostics,
         DeclarationBudget::default(),
+        crate::types::GenerationBudget::default(),
     )
     .expect("the test registry stays within the ledger budget");
     assert!(diagnostics.is_empty());
@@ -659,6 +661,7 @@ fn invalid_ready_option_argument_stops_before_durable_anchor_resolution() {
         &resources,
         &mut diagnostics,
         DeclarationBudget::default(),
+        crate::types::GenerationBudget::default(),
     )
     .expect("the test registry stays within the ledger budget");
     assert!(diagnostics.is_empty());
@@ -727,6 +730,7 @@ fn reserved_registry() -> (TypeRegistry, DraftTxn<'static>) {
         &[],
         &mut diagnostics,
         DeclarationBudget::default(),
+        crate::types::GenerationBudget::default(),
     )
     .expect("the test registry stays within the ledger budget");
     assert!(diagnostics.is_empty());
@@ -1475,6 +1479,7 @@ fn invariant_family_tag(invariant: GenericInvariant) -> u8 {
         }
         GenericInvariant::DeclarationIndexDrift => 19,
         GenericInvariant::FunctionIndexDomain => 21,
+        GenericInvariant::BodyPassReopened => 22,
         GenericInvariant::DurableConstructionRefused => 20,
         GenericInvariant::ReadyBodyShapeMismatch(id) => {
             let _ = id;

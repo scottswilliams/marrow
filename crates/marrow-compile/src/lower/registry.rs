@@ -6,10 +6,10 @@ use marrow_image::SettlementAuthority;
 
 use crate::decl::{
     Binding, DeclarationBudget, DeclarationIndexDrift, DeclarationLedger, DeclarationNamespace,
-    DeclarationOccurrence, DeclarationRefusalSummary, DeclarationSite, ModuleScopedName,
-    refuse_covered, refuse_first,
+    DeclarationOccurrence, DeclarationRefusalSummary, DeclarationSite, DeclareError,
+    ModuleScopedName, refuse_covered, refuse_first, refuse_row,
 };
-use crate::types::{BuildError, narrow_function_index};
+use crate::types::{BodyKey, BuildError, GenerationBudget, GenerationSite, narrow_function_index};
 
 /// One declared function paired with where it was declared: the file identity its
 /// diagnostics point into, the snapshot coordinate its editor facts are retained
@@ -17,6 +17,9 @@ use crate::types::{BuildError, narrow_function_index};
 pub(crate) struct DeclaredFn<'p> {
     pub(crate) file: FileIdentity,
     pub(crate) at: FileRef,
+    /// This declaration's position in its module's admitted declaration list — the
+    /// admission-owned half of the body key the generation budget charges once.
+    pub(crate) ordinal: u32,
     pub(crate) module: String,
     pub(crate) decl: &'p FunctionDecl,
 }
@@ -454,6 +457,8 @@ pub(crate) struct GenericTemplate<'p> {
     pub(super) file: FileIdentity,
     /// The snapshot coordinate this template's editor facts are retained under.
     pub(super) at: FileRef,
+    /// This template's declaration-occurrence position in its module.
+    pub(super) ordinal: u32,
     pub(super) module: String,
     pub(super) public: bool,
     pub(super) decl: &'p FunctionDecl,
@@ -463,38 +468,126 @@ pub(crate) struct GenericTemplate<'p> {
 /// The project's generic function templates and the module scope a generic call
 /// resolves against — the same visibility rules the [`FunctionRegistry`] applies to
 /// monomorphic functions, but keyed to templates rather than image indices.
-#[derive(Default)]
 pub(crate) struct GenericRegistry<'p> {
     pub(super) templates: Vec<GenericTemplate<'p>>,
+    /// Every generic function declaration, accepted or refused, keyed by module and
+    /// name. An accepted entry names its position in `templates`; a refused one —
+    /// today, a declaration carrying more type parameters than the generation bound
+    /// admits — retains its cause, so a generic call to it is steered to that cause
+    /// instead of being told the function was never declared.
+    declarations: DeclarationLedger<FnKey, GenericTemplateSlot>,
+}
+
+/// The position in [`GenericRegistry::templates`] an accepted generic declaration
+/// took. The vector stays the authority for template identity and proof order; this
+/// is the ledger's binding for the same declaration.
+pub(crate) struct GenericTemplateSlot(pub(super) usize);
+
+/// A project with no generic function declared in it.
+///
+/// Production builds the registry through [`GenericRegistry::build`]; this exists
+/// for the lowering tests that need a scope holding no template.
+#[cfg(test)]
+impl Default for GenericRegistry<'_> {
+    fn default() -> Self {
+        Self {
+            templates: Vec::new(),
+            declarations: DeclarationLedger::new(
+                DeclarationNamespace::GenericFunction,
+                DeclarationBudget::default(),
+            ),
+        }
+    }
 }
 
 impl<'p> GenericRegistry<'p> {
     /// Collect every generic function (one carrying type parameters) as a template,
     /// paired with its source file and dotted module name.
-    pub(crate) fn build(functions: &[DeclaredFn<'p>]) -> Self {
-        let templates = functions
+    pub(crate) fn build(
+        functions: &[DeclaredFn<'p>],
+        generation: &GenerationBudget,
+        diagnostics: &mut DiagnosticCollector,
+        budget: DeclarationBudget,
+    ) -> Result<Self, DeclareError> {
+        let mut templates = Vec::new();
+        let mut declarations =
+            DeclarationLedger::new(DeclarationNamespace::GenericFunction, budget);
+        for declared in functions
             .iter()
             .filter(|declared| !declared.decl.type_params.is_empty())
-            .map(|declared| GenericTemplate {
-                file: declared.file.clone(),
+        {
+            let decl = declared.decl;
+            let at = DeclarationSite {
+                name: &decl.name,
+                file: &declared.file,
                 at: declared.at,
-                module: declared.module.clone(),
-                public: declared.decl.public,
-                decl: declared.decl,
-                type_params: declared
-                    .decl
-                    .type_params
-                    .iter()
-                    .map(|param| {
-                        (
-                            param.name.clone(),
-                            param.constraint.map(TypeConstraint::from_syntax),
-                        )
-                    })
-                    .collect(),
-            })
-            .collect();
-        Self { templates }
+                span: decl.name_span,
+            };
+            // The parameter list is copied into the template below; a declaration
+            // wider than the bound is refused before that copy exists, and is
+            // retained refused so its call sites steer rather than read as absent.
+            let occurrence = if generation
+                .check_generic_params(
+                    decl.type_params.len(),
+                    GenerationSite {
+                        file: &declared.file,
+                        span: decl.name_span,
+                    },
+                )
+                .is_err()
+            {
+                DeclarationOccurrence::Refused(match generation.take_crossing() {
+                    Some(row) => refuse_row(diagnostics, at, row),
+                    None => refuse_covered(at, Code::CheckGenerationLimit.as_str()),
+                })
+            } else {
+                templates.push(GenericTemplate {
+                    file: declared.file.clone(),
+                    at: declared.at,
+                    ordinal: declared.ordinal,
+                    module: declared.module.clone(),
+                    public: decl.public,
+                    decl,
+                    type_params: decl
+                        .type_params
+                        .iter()
+                        .map(|param| {
+                            (
+                                param.name.clone(),
+                                param.constraint.map(TypeConstraint::from_syntax),
+                            )
+                        })
+                        .collect(),
+                });
+                DeclarationOccurrence::Accepted(GenericTemplateSlot(templates.len() - 1))
+            };
+            declarations.declare(
+                ModuleScopedName::new(&declared.module, &decl.name),
+                occurrence,
+            )?;
+        }
+        Ok(Self {
+            templates,
+            declarations,
+        })
+    }
+
+    /// The retained refusal a generic call on `name` in `module` should be steered
+    /// to, if this project declared that template and the compiler refused it.
+    pub(super) fn refusal(
+        &self,
+        module: &str,
+        name: &str,
+    ) -> Result<Option<&DeclarationRefusalSummary>, DeclarationIndexDrift> {
+        Ok(
+            match self
+                .declarations
+                .lookup(&ModuleScopedName::new(module, name))?
+            {
+                Binding::Refused(_, summary) => Some(summary),
+                Binding::Accepted(_) | Binding::Absent => None,
+            },
+        )
     }
 
     /// The templates, for the once-checked template pass and instance draining.
@@ -502,20 +595,36 @@ impl<'p> GenericRegistry<'p> {
         &self.templates
     }
 
-    /// The template index of an unqualified generic call `name` from `module`.
-    pub(super) fn same_module(&self, module: &str, name: &str) -> Option<usize> {
-        self.templates
-            .iter()
-            .position(|template| template.decl.name == name && template.module == module)
+    /// The template index of an unqualified generic call `name` from `module`, read
+    /// out of the ledger that answers for every generic declaration this project
+    /// wrote — so a name the compiler refused resolves to its refusal rather than to
+    /// the absence a scan of the accepted templates alone would report.
+    pub(super) fn same_module(
+        &self,
+        module: &str,
+        name: &str,
+    ) -> Result<Option<usize>, DeclarationIndexDrift> {
+        Ok(
+            match self
+                .declarations
+                .lookup(&ModuleScopedName::new(module, name))?
+            {
+                Binding::Accepted(GenericTemplateSlot(index)) => Some(*index),
+                Binding::Refused(_, _) | Binding::Absent => None,
+            },
+        )
     }
 
     /// The template named `item` in `module`, with its `pub` flag, for a qualified
     /// generic call. The caller checks visibility against the calling module.
-    pub(super) fn in_module(&self, module: &str, item: &str) -> Option<(usize, bool)> {
-        self.templates
-            .iter()
-            .position(|template| template.decl.name == item && template.module == module)
-            .map(|index| (index, self.templates[index].public))
+    pub(super) fn in_module(
+        &self,
+        module: &str,
+        item: &str,
+    ) -> Result<Option<(usize, bool)>, DeclarationIndexDrift> {
+        Ok(self
+            .same_module(module, item)?
+            .map(|index| (index, self.templates[index].public)))
     }
 }
 
@@ -527,6 +636,11 @@ impl<'p> GenericTemplate<'p> {
     /// The snapshot coordinate this template's editor facts are retained under.
     pub(crate) fn at(&self) -> FileRef {
         self.at
+    }
+
+    /// The semantic key the generation budget charges this template's passes by.
+    pub(crate) fn body_key(&self) -> BodyKey {
+        BodyKey::Declaration(self.at, self.ordinal)
     }
 
     pub(crate) fn name(&self) -> &str {

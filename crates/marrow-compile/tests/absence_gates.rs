@@ -1029,10 +1029,12 @@ fn no_declaration_builder_pushes_a_row_and_drops_the_key() {
     // matching, and any reordering of a file would read as a change.
     let allowed: BTreeMap<(&str, &str), usize> = BTreeMap::from([
         (("compile.rs", "Code::CheckImport"), 3),
-        // The whole pass stops on the shared instantiation limit, merging the
-        // monomorphization owner's rows into the terminal and returning: no
-        // declaration is dropped because no declaration is reached.
-        (("compile.rs", "?"), 1),
+        // Two whole-pass stops, neither of which reaches a declaration to drop: the
+        // shared instantiation limit, which merges the monomorphization owner's rows
+        // into the terminal and returns, and the public generation budget, whose
+        // located crossing is reported at the parse it refused to charge — before
+        // any namespace exists to declare into.
+        (("compile.rs", "?"), 2),
         (("durable.rs", "Code::CheckType"), 1),
         (("konst.rs", "Code::CheckNameConflict"), 1),
         (("types/build.rs", "Code::CheckNameConflict"), 9),

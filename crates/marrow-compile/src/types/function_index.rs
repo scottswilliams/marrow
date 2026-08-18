@@ -46,8 +46,13 @@ impl TypeRegistry {
         args: Vec<GArg>,
         site: MintSite<'_>,
     ) -> Result<u16, ResolveError> {
+        // The reservation retains this argument vector and keys its dedup index on a
+        // clone of it, so the width bound is checked before either copy exists.
+        self.generation()
+            .check_generic_params(args.len(), site.into())
+            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
         self.validate_type_arguments(&args)?;
-        let mut generics = self.generics.borrow_mut();
+        let generics = self.generics.borrow();
         // Reservation-dedup reuse probe: a keyed lookup into the append-only secondary
         // index. The reserved image function index is read from the named row (the
         // authority), and a row that does not carry the looked-up key is drift.
@@ -73,6 +78,14 @@ impl TypeRegistry {
             );
             return Err(ResolveRefusal::Limit.into());
         }
+        // The reservation appends a persistent instance row and queues its body; the
+        // unit is charged before either append, and only on a dedup miss — a reused
+        // instance mints nothing and pays nothing.
+        drop(generics);
+        if self.generation().charge_minted(1, site.into()).is_err() {
+            return Err(ResolveError::Refusal(ResolveRefusal::Limit));
+        }
+        let generics = &mut *self.generics.borrow_mut();
         let row = generics.fn_insts.len();
         // Summed wide and narrowed here, where the instance takes it.
         let func = narrow_function_index(u64::from(generics.fn_base) + row as u64)?;
@@ -115,6 +128,15 @@ impl TypeRegistry {
             .fn_queue
             .front()
             .map(|inst| (inst.template, inst.args.clone(), inst.func))
+    }
+
+    /// The authoritative instance row a reserved image function index names.
+    ///
+    /// The reservation seats row `n` at `fn_base + n`, so the row is the index less
+    /// the base — the identity the generation budget keys an instance body's pass by,
+    /// stated here rather than recomputed by the driver that asks.
+    pub(crate) fn fn_instance_row(&self, reserved: u16) -> u32 {
+        u32::from(reserved).saturating_sub(u32::from(self.generics.borrow().fn_base))
     }
 
     /// Remove the entry [`Self::peek_fn_pending`] reported, after its batch settled.

@@ -332,6 +332,7 @@ fn built_registry_with_generic_struct() -> (TypeRegistry, DraftTxn<'static>, usi
         &[],
         &mut diagnostics,
         DeclarationBudget::default(),
+        crate::types::GenerationBudget::default(),
     )
     .expect("the test registry stays within the ledger budget");
     assert!(diagnostics.is_empty());
@@ -356,6 +357,7 @@ fn built_reserved_registry() -> (TypeRegistry, DraftTxn<'static>) {
         &[],
         &mut diagnostics,
         DeclarationBudget::default(),
+        crate::types::GenerationBudget::default(),
     )
     .expect("the test registry stays within the ledger budget");
     assert!(diagnostics.is_empty());

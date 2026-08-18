@@ -138,6 +138,31 @@ pub(super) fn register_type_templates(
             ));
             continue;
         }
+        // The parameter list is copied out of the declaration below, once into the
+        // template's own owned list and once per member the template retains, so a
+        // declaration wider than the bound is refused before any of those copies
+        // exists. It is refused and RETAINED, so a `Name<Args>` use is steered to
+        // this cause rather than told the name was never declared.
+        if registry
+            .generation()
+            .check_generic_params(
+                decl.type_params.len(),
+                GenerationSite {
+                    file,
+                    span: decl.name_span,
+                },
+            )
+            .is_err()
+        {
+            let refusal = match registry.generation().take_crossing() {
+                Some(row) => refuse_row(diagnostics, declared, row),
+                None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
+            };
+            registry
+                .named
+                .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            continue;
+        }
         let mut refusal = None;
         let fields = template_struct_fields(file, decl, diagnostics, declared, &mut refusal);
         if let Some(fields) = fields.as_ref() {
@@ -209,6 +234,31 @@ pub(super) fn register_type_templates(
                 decl.name_span,
                 format!("`{}` is already declared as a type", decl.name),
             ));
+            continue;
+        }
+        // The parameter list is copied out of the declaration below, once into the
+        // template's own owned list and once per member the template retains, so a
+        // declaration wider than the bound is refused before any of those copies
+        // exists. It is refused and RETAINED, so a `Name<Args>` use is steered to
+        // this cause rather than told the name was never declared.
+        if registry
+            .generation()
+            .check_generic_params(
+                decl.type_params.len(),
+                GenerationSite {
+                    file,
+                    span: decl.name_span,
+                },
+            )
+            .is_err()
+        {
+            let refusal = match registry.generation().take_crossing() {
+                Some(row) => refuse_row(diagnostics, declared, row),
+                None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
+            };
+            registry
+                .named
+                .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
             continue;
         }
         let mut refusal = None;
