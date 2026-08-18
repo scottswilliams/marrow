@@ -78,6 +78,8 @@
 //! the traversal owner (`value_dag.rs`); re-run it with `--ignored` when a
 //! representation widens, and re-gate through the persistent editor-capacity law.
 
+use std::collections::HashSet;
+
 use crate::bounds;
 use crate::digest::image_id;
 use crate::draft::{
@@ -1076,11 +1078,16 @@ fn exports_relations(draft: &ImageDraft) -> Result<(), ImageBuildError> {
     for export in rows {
         func_ref(draft, export.func(), "export target")?;
     }
-    for (index, export) in rows.iter().enumerate() {
-        for later in &rows[index + 1..] {
-            if export.func() == later.func() || export.id() == later.id() {
-                return Err(ImageBuildError::InvalidReference("export table"));
-            }
+    // Uniqueness is membership, so it is decided by keyed insertion rather than by
+    // comparing every row against every later row. The verdict is the same value the
+    // pair scan produced; only which of a colliding pair trips it moves, from the
+    // earlier row to the later one, and that is unobservable — this refusal carries
+    // no row identity, span, or count, just the one table name below.
+    let mut seen_funcs: HashSet<u16> = HashSet::with_capacity(rows.len());
+    let mut seen_ids: HashSet<&crate::export_id::ExportId> = HashSet::with_capacity(rows.len());
+    for export in rows {
+        if !seen_funcs.insert(export.func()) || !seen_ids.insert(export.id()) {
+            return Err(ImageBuildError::InvalidReference("export table"));
         }
     }
     Ok(())
@@ -1113,14 +1120,38 @@ fn test_entry_relations(draft: &ImageDraft) -> Result<(), ImageBuildError> {
     for entry in entries {
         func_ref(draft, entry.func(), "test target")?;
     }
-    for (index, entry) in entries.iter().enumerate() {
-        for later in &entries[index + 1..] {
-            if entry.name() == later.name() || entry.func() == later.func() {
-                return Err(ImageBuildError::InvalidReference("test table"));
-            }
+    // Keyed uniqueness, as for exports. The name key is a `StrId`, which is `Hash`
+    // but deliberately not `Ord` — membership needs no ordering, and adding one to a
+    // string handle would invite ordering a table by it.
+    let mut seen_names: HashSet<crate::draft::StrId> = HashSet::with_capacity(entries.len());
+    let mut seen_funcs: HashSet<u16> = HashSet::with_capacity(entries.len());
+    for entry in entries {
+        if !seen_names.insert(entry.name()) || !seen_funcs.insert(entry.func()) {
+            return Err(ImageBuildError::InvalidReference("test table"));
         }
     }
-    let is_test_entry = |func: u16| entries.iter().any(|entry| entry.func() == func);
+    // Test-entry membership is asked once per function and once per call
+    // instruction, so it is answered from a dense flag vector built once rather than
+    // by scanning the entry table at each question. Function indices are dense over
+    // the function table, which is what makes the vector exact rather than a cache.
+    let mut test_entry_flags = vec![false; draft.functions().len()];
+    for entry in entries {
+        if let Some(flag) = test_entry_flags.get_mut(entry.func() as usize) {
+            *flag = true;
+        }
+    }
+    let is_test_entry = |func: u16| {
+        test_entry_flags
+            .get(func as usize)
+            .copied()
+            .unwrap_or(false)
+    };
+    // Export membership is likewise asked once per entry.
+    let export_funcs: HashSet<u16> = draft
+        .export_rows()
+        .iter()
+        .map(|export| export.func())
+        .collect();
     for (index, function) in draft.functions().iter().enumerate() {
         let has_assert = function
             .code
@@ -1132,11 +1163,7 @@ fn test_entry_relations(draft: &ImageDraft) -> Result<(), ImageBuildError> {
     }
     for entry in entries {
         let function = &draft.functions()[entry.func() as usize];
-        if draft
-            .export_rows()
-            .iter()
-            .any(|export| export.func() == entry.func())
-        {
+        if export_funcs.contains(&entry.func()) {
             return Err(ImageBuildError::InvalidReference("test table"));
         }
         if !function.params.is_empty() {
