@@ -308,6 +308,7 @@ impl<'a> KeyOwner<'a> {
 /// order the identity suffix law and the image key tuple both read.
 pub(super) struct KeyRow<'a> {
     pub(super) name: &'a str,
+    pub(super) name_span: SourceSpan,
     pub(super) ty: &'a TypeExpr,
 }
 
@@ -323,6 +324,7 @@ impl<'a> KeyTable<'a> {
             .iter()
             .map(|key| KeyRow {
                 name: &key.name,
+                name_span: key.name_span,
                 ty: &key.ty,
             })
             .collect();
@@ -350,6 +352,30 @@ impl<'a> KeyTable<'a> {
                 self.rows.len(),
                 bounds::MAX_KEY_COLUMNS
             )
+        })
+    }
+
+    /// The first column repeating a name an earlier column already took, and the
+    /// span to report it at.
+    ///
+    /// Two columns of one name join to one anchor in `identity_path`, so a repeat
+    /// does not address a second column: it re-anchors durable identity onto the
+    /// first. The tuple is refused before any anchor is assembled from it.
+    pub(super) fn repeated_column(&self) -> Option<(SourceSpan, String)> {
+        self.rows.iter().enumerate().find_map(|(index, row)| {
+            self.rows[..index]
+                .iter()
+                .any(|prior| prior.name == row.name)
+                .then(|| {
+                    (
+                        row.name_span,
+                        format!(
+                            "{} repeats the key column `{}`",
+                            self.owner.subject(),
+                            row.name
+                        ),
+                    )
+                })
         })
     }
 

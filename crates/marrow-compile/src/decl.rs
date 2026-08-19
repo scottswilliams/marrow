@@ -321,6 +321,32 @@ pub(crate) fn refuse_first(
     }
 }
 
+/// The row refusing a template type parameter repeating a name an earlier position
+/// already took, or `None` when every parameter name is distinct.
+///
+/// A template's parameter list is a member namespace with one owner here, because
+/// three declaring sites copy it — generic structs, generic enums, and generic
+/// functions — and substitution resolves a use of the name to the first matching
+/// position, so a repeat binds one spelling to two arguments with no diagnostic.
+pub(crate) fn repeated_type_param(
+    file: &FileIdentity,
+    params: &[marrow_syntax::TypeParamDecl],
+) -> Option<SourceDiagnostic> {
+    params.iter().enumerate().find_map(|(index, param)| {
+        params[..index]
+            .iter()
+            .any(|prior| prior.name == param.name)
+            .then(|| {
+                SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    param.name_span,
+                    format!("type parameter `{}` is already declared", param.name),
+                )
+            })
+    })
+}
+
 /// The same coupling for a refusal whose report is made by a *different* pass or a
 /// *different* occurrence, named by the caller.
 ///

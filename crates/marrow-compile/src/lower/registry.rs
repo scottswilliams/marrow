@@ -7,7 +7,7 @@ use marrow_image::SettlementAuthority;
 use crate::decl::{
     Binding, DeclarationBudget, DeclarationIndexDrift, DeclarationLedger, DeclarationNamespace,
     DeclarationOccurrence, DeclarationRefusalSummary, DeclarationSite, DeclareError,
-    ModuleScopedName, refuse_covered, refuse_first, refuse_row,
+    ModuleScopedName, refuse_covered, refuse_first, refuse_row, repeated_type_param,
 };
 use crate::types::{BodyKey, BuildError, GenerationBudget, GenerationSite, narrow_function_index};
 
@@ -540,6 +540,8 @@ impl<'p> GenericRegistry<'p> {
                     Some(row) => refuse_row(diagnostics, at, row),
                     None => refuse_covered(at, Code::CheckGenerationLimit.as_str()),
                 })
+            } else if let Some(row) = repeated_type_param(&declared.file, &decl.type_params) {
+                DeclarationOccurrence::Refused(refuse_row(diagnostics, at, row))
             } else {
                 templates.push(GenericTemplate {
                     file: declared.file.clone(),

@@ -155,6 +155,13 @@ pub(super) fn register_type_templates(
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
             continue;
         }
+        if let Some(row) = repeated_type_param(file, &decl.type_params) {
+            let refusal = refuse_row(diagnostics, declared, row);
+            registry
+                .named
+                .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            continue;
+        }
         let mut refusal = None;
         let fields = template_struct_fields(file, decl, diagnostics, declared, &mut refusal);
         if let Some(fields) = fields.as_ref() {
@@ -242,6 +249,13 @@ pub(super) fn register_type_templates(
                 Some(row) => refuse_row(diagnostics, declared, row),
                 None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
             };
+            registry
+                .named
+                .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            continue;
+        }
+        if let Some(row) = repeated_type_param(file, &decl.type_params) {
+            let refusal = refuse_row(diagnostics, declared, row);
             registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
@@ -368,6 +382,7 @@ fn template_struct_fields(
     refusal: &mut Option<DeclarationRefusalSummary>,
 ) -> Option<Vec<(String, TypeExpr)>> {
     let mut fields = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
     for member in &decl.members {
         let ResourceMember::Field(field) = member else {
@@ -414,6 +429,22 @@ fn template_struct_fields(
             ok = false;
             continue;
         }
+        if seen.contains(&field.name) {
+            refuse_first(
+                refusal,
+                diagnostics,
+                declared,
+                SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    field.name_span,
+                    format!("struct field `{}` is already declared", field.name),
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        seen.push(field.name.clone());
         fields.push((field.name.clone(), field.ty.clone()));
     }
     ok.then_some(fields)
@@ -430,6 +461,7 @@ fn template_enum_variants(
     refusal: &mut Option<DeclarationRefusalSummary>,
 ) -> Option<Vec<TemplateVariant>> {
     let mut variants = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
     for member in &decl.members {
         if member.category || !member.members.is_empty() {
@@ -446,16 +478,49 @@ fn template_enum_variants(
             ok = false;
             continue;
         }
+        if seen.contains(&member.name) {
+            refuse_first(
+                refusal,
+                diagnostics,
+                declared,
+                SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    member.name_span,
+                    format!("enum member `{}` is already declared", member.name),
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        seen.push(member.name.clone());
+        let mut seen_payload: Vec<String> = Vec::new();
+        let mut payload = Vec::new();
+        for field in &member.payload {
+            if seen_payload.contains(&field.name) {
+                refuse_first(
+                    refusal,
+                    diagnostics,
+                    declared,
+                    SourceDiagnostic::at(
+                        Code::CheckNameConflict.as_str(),
+                        file,
+                        field.name_span,
+                        format!("enum payload field `{}` is already declared", field.name),
+                    ),
+                );
+                ok = false;
+                continue;
+            }
+            seen_payload.push(field.name.clone());
+            payload.push(TemplatePayload {
+                name: field.name.clone(),
+                ty: field.ty.clone(),
+            });
+        }
         variants.push(TemplateVariant {
             name: member.name.clone(),
-            payload: member
-                .payload
-                .iter()
-                .map(|field| TemplatePayload {
-                    name: field.name.clone(),
-                    ty: field.ty.clone(),
-                })
-                .collect(),
+            payload,
         });
     }
     ok.then_some(variants)
@@ -1170,6 +1235,7 @@ fn struct_fields(
     let file = declared.file;
     let mut fields = Vec::new();
     let mut field_defs = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut refusal = None;
     let mut limited = false;
     for member in &decl.members {
@@ -1213,6 +1279,21 @@ fn struct_fields(
             );
             continue;
         }
+        if seen.contains(&field.name) {
+            refuse_first(
+                &mut refusal,
+                diagnostics,
+                declared,
+                SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    field.name_span,
+                    format!("struct field `{}` is already declared", field.name),
+                ),
+            );
+            continue;
+        }
+        seen.push(field.name.clone());
         let field_ty = match registry.resolve_garg(
             draft,
             &field.ty,
@@ -1523,6 +1604,7 @@ fn enum_payload(
     }
     let mut payload = Vec::new();
     let mut scalars = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
     for field in &member.payload {
         if matches!(registry.expand(&field.ty), TypeExpr::Optional { .. }) {
@@ -1535,6 +1617,22 @@ fn enum_payload(
             ok = false;
             continue;
         }
+        if seen.contains(&field.name) {
+            refuse_first(
+                refusal,
+                diagnostics,
+                declared,
+                SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    field.name_span,
+                    format!("enum payload field `{}` is already declared", field.name),
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        seen.push(field.name.clone());
         let Some(scalar) = scalar_of(&registry.expand(&field.ty)) else {
             // A payload naming a declaration this project refused is steered to
             // that cause; only a genuinely unknown or unadmitted spelling is
@@ -1667,6 +1765,13 @@ fn fill_record(
     let type_id = registry.records[index].type_id;
     let mut groups = Vec::new();
     let mut group_slot_defs = Vec::new();
+    // An unkeyed group contributes one trailing slot to the same record the fields
+    // fill, but it is not a member-ledger entry: the ledger's accepted set is read
+    // back as the record's leading field slots, and admitting a group there would
+    // move it out of the trailing group block the verifier ties to a `Group` member.
+    // So the group half of the slot namespace is carried here and consulted from
+    // both arms, keeping one namespace across both member kinds.
+    let mut group_slots: Vec<&str> = Vec::new();
     for member in &resource.members {
         match member {
             ResourceMember::Field(field) => {
@@ -1676,9 +1781,10 @@ fn fill_record(
                     at: declared.at,
                     span: field.span,
                 };
-                let occurrence = if registry
-                    .members
-                    .declared(&MemberKey::field(&resource.name, &field.name))
+                let occurrence = if group_slots.contains(&field.name.as_str())
+                    || registry
+                        .members
+                        .declared(&MemberKey::field(&resource.name, &field.name))
                 {
                     // Two members of one name have no unambiguous slot in the
                     // record; the first declaration stands and the repeat is a
@@ -1705,6 +1811,24 @@ fn fill_record(
                     .declare(MemberKey::field(&resource.name, &field.name), occurrence)?;
             }
             ResourceMember::Group(group) if group.keys.is_empty() => {
+                if group_slots.contains(&group.name.as_str())
+                    || registry
+                        .members
+                        .declared(&MemberKey::field(&resource.name, &group.name))
+                {
+                    refuse_row(
+                        diagnostics,
+                        DeclarationSite {
+                            name: &group.name,
+                            file,
+                            at: declared.at,
+                            span: group.name_span,
+                        },
+                        member_conflict(file, group.name_span, &resource.name, &group.name),
+                    );
+                    continue;
+                }
+                group_slots.push(&group.name);
                 // An unkeyed `group` is a nested sub-record value: its scalar/enum
                 // leaves become a group record type, and the containing value gains one
                 // required slot holding that record. Its durable identity is owned

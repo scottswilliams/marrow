@@ -785,6 +785,19 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
             if is_reserved_builtin_name(&param.name) {
                 lowerer.fail(reserved_builtin_name(file, function.span, &param.name));
             }
+            // A repeat binds one name to two slots, and every use in the body
+            // resolves to whichever slot the scope search reaches first, so the
+            // signature the reader wrote and the one the image carries disagree.
+            if lowerer.locals.iter().any(|local| local.name == param.name)
+                || lowerer.poisoned_bindings.contains(&param.name)
+            {
+                lowerer.fail(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    param.name_span,
+                    format!("parameter `{}` is already declared", param.name),
+                ));
+            }
             let Some(ty) = lowerer.param_type(&param.ty) else {
                 if lowerer.terminal_rejection() {
                     return lowerer.finish(&function.name, Vec::new(), ImageType::Unit);

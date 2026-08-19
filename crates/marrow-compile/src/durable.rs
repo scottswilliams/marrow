@@ -1178,6 +1178,9 @@ fn build_one(
     if let Some(message) = keys.over_wide() {
         return refuse(diagnostics, resource_limit(file, keys.span(), message));
     }
+    if let Some((span, message)) = keys.repeated_column() {
+        return refuse(diagnostics, key_column_conflict(file, span, message));
+    }
     // Resolve each root key column's scalar in declared tuple order. A singleton
     // root has no columns.
     let key_scalars = match resolve_key_scalars(file, keys, records) {
@@ -2085,6 +2088,11 @@ impl<'a> IdentityResolver<'a> {
             self.reject_resource_limit(keys.span(), message);
             return Vec::new();
         }
+        if let Some((span, message)) = keys.repeated_column() {
+            let row = key_column_conflict(self.file, span, message);
+            self.refuse(DurableRefusal::Admission { row });
+            return Vec::new();
+        }
         let scalars = match resolve_key_scalars(self.file, &keys, records) {
             Ok(scalars) => scalars,
             Err(row) => {
@@ -2888,6 +2896,12 @@ fn unsupported(file: &FileIdentity, span: SourceSpan, subject: &str) -> SourceDi
 /// the source, not a fabricated location, carries the diagnostic.
 fn resource_limit(file: &FileIdentity, span: SourceSpan, message: String) -> SourceDiagnostic {
     SourceDiagnostic::at(Code::CheckResourceLimit.as_str(), file, span, message)
+}
+
+/// The row refusing a key tuple that names one column twice, reported at the
+/// repeat's own name.
+fn key_column_conflict(file: &FileIdentity, span: SourceSpan, message: String) -> SourceDiagnostic {
+    SourceDiagnostic::at(Code::CheckNameConflict.as_str(), file, span, message)
 }
 
 /// Where the durable member walk is: the ordinal of the node whose members are being

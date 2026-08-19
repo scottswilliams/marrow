@@ -999,3 +999,145 @@ fn the_alias_cycle_corpus_splits_every_cycle_across_two_modules() {
          that refused every alias cannot pass",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Corpus I — member-namespace duplicates.
+// ---------------------------------------------------------------------------
+
+/// Every member namespace the compiler admits, each repeating one name once, with
+/// an admitted sibling member beside every repeat.
+///
+/// A member namespace is one rule over many owners, and the owners are spread across
+/// four files — `types/build.rs` for the type members, `durable/rows.rs` for the key
+/// tuple, and `lower/mod.rs` for the parameter list — so a guard added to one and not
+/// to the others is the defect this corpus exists to make conspicuous. Each repeat is
+/// the *last* member of its namespace with an admitted member between the two
+/// occurrences, so a coordinate recovered from the first occurrence rather than from
+/// the repeat reports a different line.
+const MEMBER_DUPLICATE_MAIN: &str = r#"module main
+
+struct Twice {
+    v: int
+    kept: string
+    v: int
+}
+
+enum Tone {
+    calm
+    loud
+    calm
+}
+
+enum Payload {
+    m(a: int, b: int, a: int)
+}
+
+struct Tmpl<T, U, T> {
+    v: T
+}
+
+resource Widget {
+    required name: string
+    required name: string
+    notes {
+        required body: string
+    }
+    notes {
+        required text: string
+    }
+}
+
+resource Clean {
+    required label: string
+}
+
+store ^items[id: int, tag: string, id: int]: Clean
+
+pub fn f(a: int, b: int, a: int): int {
+    return b
+}
+
+struct GenTwice<T> {
+    v: T
+    kept: T
+    v: T
+}
+
+enum GenTone<T> {
+    a(x: T, y: T, x: T)
+    b(z: T)
+    a(w: T)
+}
+"#;
+
+/// Each member namespace reports its repeat exactly once, at the repeat's own name.
+///
+/// The one row not at a name is the resource field's, which reports at the whole
+/// member span its owner has always used; it is pinned as it stands rather than
+/// moved alongside the others.
+const MEMBER_DUPLICATE_ARTIFACT: &str = "src/main.mw:19:19 check.name_conflict type parameter `T` is already declared\n\
+     src/main.mw:47:5 check.name_conflict struct field `v` is already declared\n\
+     src/main.mw:51:19 check.name_conflict enum payload field `x` is already declared\n\
+     src/main.mw:53:5 check.name_conflict enum member `a` is already declared\n\
+     src/main.mw:25:1 check.name_conflict `Widget` already declares a member `name`\n\
+     src/main.mw:29:5 check.name_conflict `Widget` already declares a member `notes`\n\
+     src/main.mw:6:5 check.name_conflict struct field `v` is already declared\n\
+     src/main.mw:12:5 check.name_conflict enum member `calm` is already declared\n\
+     src/main.mw:16:23 check.name_conflict enum payload field `a` is already declared\n\
+     src/main.mw:38:36 check.name_conflict a store root key tuple repeats the key column `id`\n\
+     src/main.mw:40:26 check.name_conflict parameter `a` is already declared";
+
+#[test]
+fn the_member_duplicate_corpus_reports_its_exact_ordered_artifact() {
+    let project = ids::minted(|ledger| {
+        project_capture::project_with_ids(&[("src/main.mw", MEMBER_DUPLICATE_MAIN)], ledger)
+    });
+    let diagnostics = refused(&project);
+
+    assert_eq!(
+        artifact(&diagnostics),
+        MEMBER_DUPLICATE_ARTIFACT,
+        "the member-duplicate artifact moved",
+    );
+}
+
+/// The corpus earns its name: every member namespace is reached, each at the
+/// repeat's own coordinate, and the admitted members beside them are not reported.
+///
+/// A corpus that had quietly lost one namespace would keep passing a tree in which
+/// that namespace answers by search rather than by admitted row, which is exactly
+/// the state seven of these eight were in.
+#[test]
+fn the_member_duplicate_corpus_reaches_every_member_namespace() {
+    for row in [
+        // The concrete member namespaces.
+        "src/main.mw:6:5 check.name_conflict struct field `v` is already declared",
+        "src/main.mw:12:5 check.name_conflict enum member `calm` is already declared",
+        "src/main.mw:16:23 check.name_conflict enum payload field `a` is already declared",
+        "src/main.mw:25:1 check.name_conflict `Widget` already declares a member `name`",
+        "src/main.mw:29:5 check.name_conflict `Widget` already declares a member `notes`",
+        // The template copies of the struct and enum member namespaces, which are
+        // read before any instantiation exists and so are separate owners.
+        "src/main.mw:47:5 check.name_conflict struct field `v` is already declared",
+        "src/main.mw:51:19 check.name_conflict enum payload field `x` is already declared",
+        "src/main.mw:53:5 check.name_conflict enum member `a` is already declared",
+        // The namespaces owned outside `types/build.rs`.
+        "src/main.mw:19:19 check.name_conflict type parameter `T` is already declared",
+        "src/main.mw:38:36 check.name_conflict a store root key tuple repeats the key column `id`",
+        "src/main.mw:40:26 check.name_conflict parameter `a` is already declared",
+    ] {
+        assert!(
+            MEMBER_DUPLICATE_ARTIFACT.contains(row),
+            "the corpus no longer reaches this member namespace at this coordinate: {row}",
+        );
+    }
+    for admitted in [
+        "`kept`", "`loud`", "`U`", "`b`", "`tag`", "`label`", "`Clean`", "`y`", "`z`", "`w`",
+    ] {
+        assert!(
+            !MEMBER_DUPLICATE_ARTIFACT.contains(admitted),
+            "the corpus must keep an admitted member beside every repeat, so an owner \
+             that refused every member cannot pass: {admitted}",
+        );
+    }
+}

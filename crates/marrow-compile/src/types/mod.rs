@@ -39,7 +39,7 @@ use crate::decl::{
     Binding, DeclarationBudget, DeclarationIndexDrift, DeclarationLedger, DeclarationLedgerFull,
     DeclarationNamespace, DeclarationOccurrence, DeclarationRefusalId, DeclarationRefusalSummary,
     DeclarationSite, DeclareError, declaration_refused, refuse, refuse_covered, refuse_first,
-    refuse_row,
+    refuse_row, repeated_type_param,
 };
 use crate::diag::{BoundedDiagnostics, DiagnosticCollector, SourceDiagnostic};
 use crate::scalar::ScalarType;
