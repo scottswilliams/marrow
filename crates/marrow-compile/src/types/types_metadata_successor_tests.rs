@@ -1,3 +1,4 @@
+use super::spelling::fixture;
 use super::*;
 
 use marrow_image::ImageDraft;
@@ -21,18 +22,23 @@ fn name(text: &str) -> TypeExpr {
 
 fn struct_template(template_name: &str, params: &[&str]) -> TypeTemplate {
     TypeTemplate {
-        name: template_name.to_string(),
+        name: fixture::spelling_id(template_name),
         file: Some(crate::test_file_identity("src/main.mw")),
         name_span: SourceSpan::default(),
         reserved: None,
         type_params: params
             .iter()
-            .map(|param| ((*param).to_string(), None))
+            .map(|param| (fixture::spelling_id(param), None))
             .collect(),
         body: TemplateBody::Struct(
             params
                 .iter()
-                .map(|param| (param.to_ascii_lowercase(), name(param)))
+                .map(|param| {
+                    (
+                        fixture::spelling_id(&param.to_ascii_lowercase()),
+                        name(param),
+                    )
+                })
                 .collect(),
         ),
     }
@@ -40,16 +46,16 @@ fn struct_template(template_name: &str, params: &[&str]) -> TypeTemplate {
 
 fn enum_template(template_name: &str, param: &str) -> TypeTemplate {
     TypeTemplate {
-        name: template_name.to_string(),
+        name: fixture::spelling_id(template_name),
         file: Some(crate::test_file_identity("src/main.mw")),
         name_span: SourceSpan::default(),
         reserved: None,
-        type_params: vec![(param.to_string(), None)],
+        type_params: vec![(fixture::spelling_id(param), None)],
         body: TemplateBody::Enum(
             vec![TemplateVariant {
-                name: "item".to_string(),
+                name: fixture::spelling_id("item"),
                 payload: vec![TemplatePayload {
-                    name: "value".to_string(),
+                    name: CompilerSpellingId::VALUE,
                     ty: name(param),
                 }],
             }]
@@ -58,8 +64,9 @@ fn enum_template(template_name: &str, param: &str) -> TypeTemplate {
     }
 }
 
-fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry {
+fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
     TypeRegistry {
+        spellings: fixture::table(),
         named: DeclarationLedger::new(
             DeclarationNamespace::NamedType,
             DeclarationBudget::default(),
@@ -563,6 +570,7 @@ store ^second[id: int]: Second
     let mut diagnostics = DiagnosticCollector::new();
     let records = TypeRegistry::build(
         &mut draft,
+        Vec::new(),
         &[],
         &[],
         &[],
@@ -655,6 +663,7 @@ fn invalid_ready_option_argument_stops_before_durable_anchor_resolution() {
     let mut diagnostics = DiagnosticCollector::new();
     let registry = TypeRegistry::build(
         &mut draft,
+        Vec::new(),
         &[],
         &[],
         &[],
@@ -718,12 +727,13 @@ fn invalid_ready_option_argument_stops_before_durable_anchor_resolution() {
     assert!(diagnostics.is_empty());
 }
 
-fn reserved_registry() -> (TypeRegistry, DraftTxn<'static>) {
+fn reserved_registry() -> (TypeRegistry<'static>, DraftTxn<'static>) {
     let draft_owner: &'static mut ImageDraft = Box::leak(Box::new(ImageDraft::new()));
     let mut draft = admitted(draft_owner);
     let mut diagnostics = DiagnosticCollector::new();
     let registry = TypeRegistry::build(
         &mut draft,
+        Vec::new(),
         &[],
         &[],
         &[],
@@ -959,7 +969,7 @@ fn missing_collection_target_is_rejected_before_table_indexing() {
     assert_eq!(draft_fingerprint(&draft), draft_before);
 }
 
-fn resource_target_fixture() -> (TypeRegistry, DraftTxn<'static>, TypeId, TypeId) {
+fn resource_target_fixture() -> (TypeRegistry<'static>, DraftTxn<'static>, TypeId, TypeId) {
     let draft_owner: &'static mut ImageDraft = Box::leak(Box::new(ImageDraft::new()));
     let mut draft = admitted(draft_owner);
     let group_name = draft

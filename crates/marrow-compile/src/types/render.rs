@@ -257,7 +257,7 @@ fn render_best_effort_display(
                             body,
                         )?;
                     }
-                    output.push_str(&template.name);
+                    output.push_str(&registry.spellings().spelling(template.name).render());
                     output.push('<');
                     frames.push(BestEffortDisplayFrame::LeaveRow(row));
                     frames.push(BestEffortDisplayFrame::Text(">"));
@@ -565,7 +565,7 @@ pub(super) fn render_validated_display_arg(
                         .type_templates
                         .get(inst.template)
                         .ok_or(GenericInvariant::TypeTemplateMissing(inst.template))?;
-                    output.push_str(&template.name);
+                    output.push_str(&registry.spellings().spelling(template.name).render());
                     output.push('<');
                     frames.push(ValidatedDisplayFrame::Leave(node));
                     frames.push(ValidatedDisplayFrame::Text(">"));
@@ -761,7 +761,7 @@ pub(super) fn render_validated_anchor_arg(
                         .type_templates
                         .get(inst.template)
                         .ok_or(GenericInvariant::TypeTemplateMissing(inst.template))?;
-                    output.push_str(&template.name);
+                    output.push_str(&registry.spellings().spelling(template.name).render());
                     output.push('[');
                     frames.push(ValidatedAnchorFrame::Leave(node));
                     frames.push(ValidatedAnchorFrame::Text("]"));

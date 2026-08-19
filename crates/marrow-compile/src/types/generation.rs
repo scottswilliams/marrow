@@ -242,6 +242,13 @@ impl GenerationBudget {
         )
     }
 
+    /// The minted units spent so far, for a gate that must observe what an owner
+    /// charged rather than infer it.
+    #[cfg(test)]
+    pub(crate) fn minted_units(&self) -> u64 {
+        self.0.minted.get()
+    }
+
     /// Charge `units` of persistent minting, before the rows they pay for.
     pub(crate) fn charge_minted(
         &self,
@@ -362,7 +369,7 @@ impl GenerationBudget {
     }
 }
 
-impl super::TypeRegistry {
+impl super::TypeRegistry<'_> {
     /// The compilation's generation budget, for the emission and mint charges every
     /// owner that reaches the registry makes.
     pub(crate) fn generation(&self) -> &GenerationBudget {

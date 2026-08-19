@@ -24,7 +24,7 @@ fn function(source: &str) -> FunctionDecl {
         .expect("probe function exists")
 }
 
-fn cache_ahead_registry() -> TypeRegistry {
+fn cache_ahead_registry() -> TypeRegistry<'static> {
     let mut registry = TypeRegistry::empty(DeclarationBudget::default());
     let mut donor_owner = ImageDraft::new();
     let mut donor = admitted(&mut donor_owner);
@@ -47,16 +47,16 @@ fn expected_ints(values: &[i64]) -> (Vec<u8>, marrow_image::ImageId) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lowerer<'a, 'd>(
+fn lowerer<'a, 'd, 's>(
     draft: &'a mut DraftTxn<'d>,
-    records: &'a mut TypeRegistry,
+    records: &'a mut TypeRegistry<'s>,
     durable: &'a DurableRegistry,
     functions: &'a FunctionRegistry,
     generics: &'a GenericRegistry<'a>,
     consts: &'a ConstRegistry,
     diagnostics: &'a mut DiagnosticCollector,
     facts: FactSink<'a>,
-) -> FnLowerer<'a, 'd> {
+) -> FnLowerer<'a, 'd, 's> {
     FnLowerer::new(
         draft,
         records,
@@ -301,8 +301,9 @@ fn collection_mismatch_in_first_block_statement_stops_later_mint_and_finish() {
     assert_eq!(draft_fingerprint(&draft), expected_ints(&[1]));
 }
 
-fn built_registry_with_generic_struct() -> (TypeRegistry, DraftTxn<'static>, usize) {
-    let parsed = parse_source("struct Box<T> {\n    value: T\n}\n");
+fn built_registry_with_generic_struct() -> (TypeRegistry<'static>, DraftTxn<'static>, usize) {
+    const SOURCE: &str = "struct Box<T> {\n    value: T\n}\n";
+    let parsed = parse_source(SOURCE);
     assert!(!parsed.has_errors());
     let declaration = parsed
         .file
@@ -325,6 +326,7 @@ fn built_registry_with_generic_struct() -> (TypeRegistry, DraftTxn<'static>, usi
     let mut diagnostics = DiagnosticCollector::new();
     let registry = TypeRegistry::build(
         &mut draft,
+        crate::test_spelling_sources(SOURCE),
         &[],
         &[],
         &structs,
@@ -342,7 +344,7 @@ fn built_registry_with_generic_struct() -> (TypeRegistry, DraftTxn<'static>, usi
     (registry, draft, template)
 }
 
-fn built_reserved_registry() -> (TypeRegistry, DraftTxn<'static>) {
+fn built_reserved_registry() -> (TypeRegistry<'static>, DraftTxn<'static>) {
     let draft_owner: &'static mut ImageDraft = Box::leak(Box::new(ImageDraft::new()));
     let mut draft = draft_owner
         .begin_transaction(draft_owner.savepoint())
@@ -350,6 +352,7 @@ fn built_reserved_registry() -> (TypeRegistry, DraftTxn<'static>) {
     let mut diagnostics = DiagnosticCollector::new();
     let registry = TypeRegistry::build(
         &mut draft,
+        Vec::new(),
         &[],
         &[],
         &[],

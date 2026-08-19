@@ -638,6 +638,29 @@ const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
         "types/mod.rs",
         "let variant_index = u16::try_from(selection.index).map_err(|_| {",
     ),
+    // The compiler spelling and span tables' three row-domain conversions. All three
+    // are checked and all three refuse rather than narrow: the span row and the
+    // dynamic id answer `None` when the domain is exhausted, and the index row
+    // refuses with the table's own typed `Coordinate` refusal. Every caller treats
+    // that refusal as a coherence failure of the compiler, not a property of the
+    // program, which is the closed builder-domain class this census already admits.
+    // A row is unreachable in practice besides — the minted-unit ceiling refuses long
+    // before the u32 row domain does — so these are the belt beside that brace.
+    (
+        "marrow-compile",
+        "types/spelling.rs",
+        "let row = u32::try_from(row).ok()?;",
+    ),
+    (
+        "marrow-compile",
+        "types/spelling.rs",
+        "let row = u32::try_from(self.rows.len()).ok()?;",
+    ),
+    (
+        "marrow-compile",
+        "types/spelling.rs",
+        ".push(u32::try_from(row).map_err(|_| SpellingRefusal::Coordinate)?);",
+    ),
     (
         "marrow-image",
         "demand.rs",

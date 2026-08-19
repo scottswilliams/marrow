@@ -4,7 +4,7 @@
 
 use super::*;
 
-impl<'a, 'd> FnLowerer<'a, 'd> {
+impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     /// Emit a folded module constant as a constant load of its scalar value.
     pub(super) fn lower_const_value(&mut self, value: &ConstScalar, span: SourceSpan) -> LTy {
         let (scalar, minted) = match value {

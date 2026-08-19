@@ -173,7 +173,7 @@ fn a_template_proof_preserves_prepopulated_function_owners_on_exit_error_and_unw
 
         /// Everything a proof pass appends: isolated instantiations against the
         /// abstract domain plus a throwaway image function.
-        fn prove(scope: &mut GenericOwnerTxn<'_, '_>, scalar: GArg) {
+        fn prove(scope: &mut GenericOwnerTxn<'_, '_, '_>, scalar: GArg) {
             let (registry, txn) = scope.parts();
             let text = GArg::Scalar(ScalarType::Text);
             registry
@@ -259,7 +259,7 @@ fn each_enumerated_generic_owner_failure_point_restores_every_owner() {
         owner: &'static str,
         /// Reach the owner inside the armed batch. Returns nothing: the snapshot
         /// comparison below is the whole assertion.
-        touch: fn(&mut GenericOwnerTxn<'_, '_>),
+        touch: fn(&mut GenericOwnerTxn<'_, '_, '_>),
     }
     let failures = [
         Failure {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a, 'd> FnLowerer<'a, 'd> {
+impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     // --- statements ---
 
     pub(super) fn lower_block(&mut self, block: &Block) -> Flow {

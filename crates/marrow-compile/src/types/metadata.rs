@@ -726,10 +726,11 @@ impl TypeMetadataView<'_> {
     ) -> Result<(), GenericInvariant> {
         let template = self.registry.template_for_args(inst.template, &inst.args)?;
         let mismatch = || GenericInvariant::ReadyBodyShapeMismatch(inst.id);
-        let mut param_indices = HashMap::with_capacity(template.type_params.len());
-        for (index, (name, _)) in template.type_params.iter().enumerate() {
-            param_indices.entry(name.as_str()).or_insert(index);
-        }
+        // The parameter positions, in declaration order. A lookup scans them, so a
+        // repeated parameter name still binds the first position exactly as the
+        // keyed map it replaces did.
+        let param_indices: Vec<CompilerSpellingId> =
+            template.type_params.iter().map(|(name, _)| *name).collect();
         match (&template.body, body) {
             (TemplateBody::Struct(expected), InstBody::Struct(actual)) => {
                 if expected.len() != actual.len() {
@@ -738,7 +739,10 @@ impl TypeMetadataView<'_> {
                 for ((expected_name, expected_ty), (actual_name, actual_arg)) in
                     expected.iter().zip(actual)
                 {
-                    if expected_name != actual_name
+                    if !self
+                        .registry
+                        .spellings()
+                        .matches(*expected_name, actual_name)
                         || !self.ready_body_arg_matches(
                             expected_ty,
                             *actual_arg,
@@ -756,7 +760,10 @@ impl TypeMetadataView<'_> {
                     return Err(mismatch());
                 }
                 for (expected_variant, actual_variant) in expected.iter().zip(actual) {
-                    if expected_variant.name != actual_variant.name
+                    if !self
+                        .registry
+                        .spellings()
+                        .matches(expected_variant.name, &actual_variant.name)
                         || expected_variant.payload.len() != actual_variant.payload.len()
                     {
                         return Err(mismatch());
@@ -764,7 +771,10 @@ impl TypeMetadataView<'_> {
                     for (expected_field, (actual_name, actual_arg)) in
                         expected_variant.payload.iter().zip(&actual_variant.payload)
                     {
-                        if expected_field.name != *actual_name
+                        if !self
+                            .registry
+                            .spellings()
+                            .matches(expected_field.name, actual_name)
                             || !self.ready_body_arg_matches(
                                 &expected_field.ty,
                                 *actual_arg,
@@ -789,7 +799,7 @@ impl TypeMetadataView<'_> {
         expected: &'a TypeExpr,
         actual: GArg,
         args: &[GArg],
-        param_indices: &HashMap<&str, usize>,
+        param_indices: &[CompilerSpellingId],
         scratch: &MetadataScratch,
     ) -> Result<bool, GenericInvariant> {
         let mut pending: Vec<(&TypeExpr, GArg)> = vec![(expected, actual)];
@@ -802,7 +812,10 @@ impl TypeMetadataView<'_> {
                         pending.push((expanded, actual));
                         continue;
                     }
-                    if let Some(&index) = param_indices.get(text.as_str()) {
+                    if let Some(index) = param_indices
+                        .iter()
+                        .position(|name| self.registry.spellings().matches(*name, text))
+                    {
                         if args.get(index).copied() != Some(actual) {
                             return Ok(false);
                         }
@@ -895,7 +908,10 @@ impl TypeMetadataView<'_> {
                             actual: expected_kind,
                         });
                     }
-                    if nested_template.name.as_str() != head.as_str()
+                    if !self
+                        .registry
+                        .spellings()
+                        .matches(nested_template.name, head.as_str())
                         || nested.len() != nested_inst.args.len()
                     {
                         return Ok(false);
@@ -1641,7 +1657,7 @@ impl RowDirectory {
 /// A borrowed row directory. On drop it is returned to the registry cache so the next
 /// mint probe extends it rather than rebuilding over every prior row.
 pub(super) struct RowDirectoryGuard<'r> {
-    registry: &'r TypeRegistry,
+    registry: &'r TypeRegistry<'r>,
     directory: Option<RowDirectory>,
 }
 

@@ -28,7 +28,7 @@ pub(crate) fn narrow_function_index(wide: u64) -> Result<u16, GenericInvariant> 
     u16::try_from(wide).map_err(|_| GenericInvariant::FunctionIndexDomain)
 }
 
-impl TypeRegistry {
+impl TypeRegistry<'_> {
     /// Set the base image function index for generic function instantiations, once
     /// every monomorphic function and test has consumed its index. The caller sums
     /// the two counts wide; this is the boundary that narrows the sum.

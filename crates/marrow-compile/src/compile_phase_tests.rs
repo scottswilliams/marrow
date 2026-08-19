@@ -332,6 +332,7 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
     let mut diagnostics = DiagnosticCollector::new();
     let mut records = crate::types::TypeRegistry::build(
         &mut draft,
+        Vec::new(),
         &[],
         &[],
         &[],

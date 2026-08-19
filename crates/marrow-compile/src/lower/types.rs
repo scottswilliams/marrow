@@ -681,7 +681,7 @@ pub(crate) fn parse_int(text: &str) -> Option<i64> {
     text.replace('_', "").parse().ok()
 }
 
-impl<'a, 'd> FnLowerer<'a, 'd> {
+impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     // --- type resolution ---
 
     pub(super) fn resolve(&mut self, annotation: &TypeExpr) -> Result<LTy, ResolveError> {

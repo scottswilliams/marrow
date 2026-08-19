@@ -10,6 +10,11 @@ use super::*;
 /// leaves reference the templates' own type parameters, so instantiation
 /// monomorphizes them exactly like a user generic enum, and the lowerer recovers
 /// their reserved constructor/`try`/spelling behavior from the minting template.
+/// Every name slot below holds a reserved spelling id. The reserved prefix is
+/// fixed at compile time, so these templates allocate no spelling row, charge no
+/// minted unit, and carry no file, span, or anchor — there is no source to point
+/// at, and a fabricated coordinate would let a diagnostic name a place that does
+/// not exist.
 pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
     let param = |name: &str| TypeExpr::Name {
         text: name.to_string(),
@@ -17,24 +22,24 @@ pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
         span: SourceSpan::default(),
     };
     let payload = |ty: TypeExpr| TemplatePayload {
-        name: "value".to_string(),
+        name: CompilerSpellingId::VALUE,
         ty,
     };
     vec![
         TypeTemplate {
-            name: "Option".to_string(),
+            name: CompilerSpellingId::OPTION,
             file: None,
             name_span: SourceSpan::default(),
             reserved: Some(Reserved::Option),
-            type_params: vec![("T".to_string(), None)],
+            type_params: vec![(CompilerSpellingId::T, None)],
             body: TemplateBody::Enum(
                 vec![
                     TemplateVariant {
-                        name: "none".to_string(),
+                        name: CompilerSpellingId::NONE,
                         payload: Vec::new(),
                     },
                     TemplateVariant {
-                        name: "some".to_string(),
+                        name: CompilerSpellingId::SOME,
                         payload: vec![payload(param("T"))],
                     },
                 ]
@@ -42,19 +47,19 @@ pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
             ),
         },
         TypeTemplate {
-            name: "Result".to_string(),
+            name: CompilerSpellingId::RESULT,
             file: None,
             name_span: SourceSpan::default(),
             reserved: Some(Reserved::Result),
-            type_params: vec![("T".to_string(), None), ("E".to_string(), None)],
+            type_params: vec![(CompilerSpellingId::T, None), (CompilerSpellingId::E, None)],
             body: TemplateBody::Enum(
                 vec![
                     TemplateVariant {
-                        name: "ok".to_string(),
+                        name: CompilerSpellingId::OK,
                         payload: vec![payload(param("T"))],
                     },
                     TemplateVariant {
-                        name: "err".to_string(),
+                        name: CompilerSpellingId::ERR,
                         payload: vec![payload(param("E"))],
                     },
                 ]
@@ -78,19 +83,7 @@ pub(super) fn register_type_templates(
     declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<(), DeclareError> {
-    let type_param_names =
-        |params: &[marrow_syntax::TypeParamDecl]| -> Vec<(String, Option<TypeConstraint>)> {
-            params
-                .iter()
-                .map(|param| {
-                    (
-                        param.name.clone(),
-                        param.constraint.map(TypeConstraint::from_syntax),
-                    )
-                })
-                .collect()
-        };
-    let name_taken = |registry: &TypeRegistry, name: &str| -> bool {
+    let name_taken = |registry: &TypeRegistry<'_>, name: &str| -> bool {
         ScalarType::from_spelling(name).is_some()
             || registry.aliases.contains_key(name)
             || registry.nominal_by_name(name).is_some()
@@ -98,7 +91,7 @@ pub(super) fn register_type_templates(
             || registry
                 .type_templates
                 .iter()
-                .any(|template| template.name == name)
+                .any(|template| registry.spellings().matches(template.name, name))
     };
     for (at, file, decl) in structs {
         if decl.type_params.is_empty() {
@@ -163,7 +156,31 @@ pub(super) fn register_type_templates(
             continue;
         }
         let mut refusal = None;
-        let fields = template_struct_fields(file, decl, diagnostics, declared, &mut refusal);
+        let type_params = template_type_param_names(
+            registry,
+            *at,
+            &decl.type_params,
+            diagnostics,
+            declared,
+            &mut refusal,
+        );
+        let name_id = intern_declared_name(
+            registry,
+            *at,
+            decl.name_span,
+            diagnostics,
+            declared,
+            &mut refusal,
+        );
+        let fields = template_struct_fields(
+            registry,
+            *at,
+            file,
+            decl,
+            diagnostics,
+            declared,
+            &mut refusal,
+        );
         if let Some(fields) = fields.as_ref() {
             for (_, ty) in fields {
                 if let Some(row) =
@@ -173,29 +190,31 @@ pub(super) fn register_type_templates(
                 }
             }
         }
-        let fields = match (fields, refusal) {
-            (Some(fields), None) => fields,
+        let (fields, type_params, name_id) = match (fields, type_params, name_id, refusal) {
+            (Some(fields), Some(type_params), Some(name_id), None) => {
+                (fields, type_params, name_id)
+            }
             // Every arm that drops the members, and every member type that names
             // nothing declared, reported through the accumulator, so a refused
             // template always carries the cause a use is steered to.
-            (_, Some(refusal)) => {
+            (_, _, _, Some(refusal)) => {
                 registry
                     .named
                     .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
                 continue;
             }
-            (None, None) => continue,
+            _ => continue,
         };
         registry.named.declare(
             decl.name.clone(),
             DeclarationOccurrence::Accepted(NamedTypeKind::Template),
         )?;
         registry.type_templates.push(TypeTemplate {
-            name: decl.name.clone(),
+            name: name_id,
             file: Some(file.clone()),
             name_span: decl.name_span,
             reserved: None,
-            type_params: type_param_names(&decl.type_params),
+            type_params,
             body: TemplateBody::Struct(fields.into()),
         });
     }
@@ -262,7 +281,31 @@ pub(super) fn register_type_templates(
             continue;
         }
         let mut refusal = None;
-        let variants = template_enum_variants(file, decl, diagnostics, declared, &mut refusal);
+        let type_params = template_type_param_names(
+            registry,
+            *at,
+            &decl.type_params,
+            diagnostics,
+            declared,
+            &mut refusal,
+        );
+        let name_id = intern_declared_name(
+            registry,
+            *at,
+            decl.name_span,
+            diagnostics,
+            declared,
+            &mut refusal,
+        );
+        let variants = template_enum_variants(
+            registry,
+            *at,
+            file,
+            decl,
+            diagnostics,
+            declared,
+            &mut refusal,
+        );
         if let Some(variants) = variants.as_ref() {
             for variant in variants {
                 for payload in &variant.payload {
@@ -278,29 +321,31 @@ pub(super) fn register_type_templates(
                 }
             }
         }
-        let variants = match (variants, refusal) {
-            (Some(variants), None) => variants,
+        let (variants, type_params, name_id) = match (variants, type_params, name_id, refusal) {
+            (Some(variants), Some(type_params), Some(name_id), None) => {
+                (variants, type_params, name_id)
+            }
             // Every arm that drops the members, and every member type that names
             // nothing declared, reported through the accumulator, so a refused
             // template always carries the cause a use is steered to.
-            (_, Some(refusal)) => {
+            (_, _, _, Some(refusal)) => {
                 registry
                     .named
                     .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
                 continue;
             }
-            (None, None) => continue,
+            _ => continue,
         };
         registry.named.declare(
             decl.name.clone(),
             DeclarationOccurrence::Accepted(NamedTypeKind::Template),
         )?;
         registry.type_templates.push(TypeTemplate {
-            name: decl.name.clone(),
+            name: name_id,
             file: Some(file.clone()),
             name_span: decl.name_span,
             reserved: None,
-            type_params: type_param_names(&decl.type_params),
+            type_params,
             body: TemplateBody::Enum(variants.into()),
         });
     }
@@ -332,7 +377,7 @@ fn unknown_template_member(
             || registry
                 .type_templates
                 .iter()
-                .any(|template| template.name == name)
+                .any(|template| registry.spellings().matches(template.name, name))
             || matches!(name, "List" | "Map")
     };
     match ty {
@@ -371,16 +416,76 @@ fn unknown_template_member(
     }
 }
 
+/// Intern one declared name, refusing the declaration whole when no fresh spelling
+/// row can be minted.
+///
+/// A refusal here is a budget crossing, not a property of the name: the declaration
+/// is refused and RETAINED, so a use is steered to the crossing rather than told the
+/// name was never written.
+fn intern_declared_name(
+    registry: &mut TypeRegistry<'_>,
+    at: FileRef,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticCollector,
+    declared: DeclarationSite<'_>,
+    refusal: &mut Option<DeclarationRefusalSummary>,
+) -> Option<CompilerSpellingId> {
+    match registry.intern_name(at, span) {
+        Ok(id) => Some(id),
+        Err(_) => {
+            match registry.generation().take_crossing() {
+                Some(row) => refuse_first(refusal, diagnostics, declared, row),
+                None => {
+                    if refusal.is_none() {
+                        *refusal = Some(refuse_covered(
+                            declared,
+                            Code::CheckGenerationLimit.as_str(),
+                        ));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// The interned type-parameter names and constraints of a generic template, or
+/// `None` when a name could not be interned.
+fn template_type_param_names(
+    registry: &mut TypeRegistry<'_>,
+    at: FileRef,
+    params: &[marrow_syntax::TypeParamDecl],
+    diagnostics: &mut DiagnosticCollector,
+    declared: DeclarationSite<'_>,
+    refusal: &mut Option<DeclarationRefusalSummary>,
+) -> Option<Vec<(CompilerSpellingId, Option<TypeConstraint>)>> {
+    let mut interned = Vec::with_capacity(params.len());
+    for param in params {
+        let name = intern_declared_name(
+            registry,
+            at,
+            param.name_span,
+            diagnostics,
+            declared,
+            refusal,
+        )?;
+        interned.push((name, param.constraint.map(TypeConstraint::from_syntax)));
+    }
+    Some(interned)
+}
+
 /// The named field-type expressions of a generic struct template, or `None` if any
 /// member is not the bare `name: Type` form (matching the concrete-struct rule; the
 /// field types themselves are resolved per instantiation).
 fn template_struct_fields(
+    registry: &mut TypeRegistry<'_>,
+    at: FileRef,
     file: &FileIdentity,
     decl: &StructDecl,
     diagnostics: &mut DiagnosticCollector,
     declared: DeclarationSite<'_>,
     refusal: &mut Option<DeclarationRefusalSummary>,
-) -> Option<Vec<(String, TypeExpr)>> {
+) -> Option<Vec<(CompilerSpellingId, TypeExpr)>> {
     let mut fields = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
@@ -445,7 +550,18 @@ fn template_struct_fields(
             continue;
         }
         seen.push(field.name.clone());
-        fields.push((field.name.clone(), field.ty.clone()));
+        let Some(name) = intern_declared_name(
+            registry,
+            at,
+            field.name_span,
+            diagnostics,
+            declared,
+            refusal,
+        ) else {
+            ok = false;
+            continue;
+        };
+        fields.push((name, field.ty.clone()));
     }
     ok.then_some(fields)
 }
@@ -454,6 +570,8 @@ fn template_struct_fields(
 /// `None` if any member is a `category` or a nested member (a generic enum is flat;
 /// its payload field types are resolved per instantiation).
 fn template_enum_variants(
+    registry: &mut TypeRegistry<'_>,
+    at: FileRef,
     file: &FileIdentity,
     decl: &EnumDecl,
     diagnostics: &mut DiagnosticCollector,
@@ -513,15 +631,34 @@ fn template_enum_variants(
                 continue;
             }
             seen_payload.push(field.name.clone());
+            let Some(name) = intern_declared_name(
+                registry,
+                at,
+                field.name_span,
+                diagnostics,
+                declared,
+                refusal,
+            ) else {
+                ok = false;
+                continue;
+            };
             payload.push(TemplatePayload {
-                name: field.name.clone(),
+                name,
                 ty: field.ty.clone(),
             });
         }
-        variants.push(TemplateVariant {
-            name: member.name.clone(),
-            payload,
-        });
+        let Some(name) = intern_declared_name(
+            registry,
+            at,
+            member.name_span,
+            diagnostics,
+            declared,
+            refusal,
+        ) else {
+            ok = false;
+            continue;
+        };
+        variants.push(TemplateVariant { name, payload });
     }
     ok.then_some(variants)
 }

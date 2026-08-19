@@ -1,3 +1,4 @@
+use super::spelling::fixture;
 use super::*;
 
 use marrow_image::ImageDraft;
@@ -38,15 +39,15 @@ fn apply(head: &str, args: Vec<TypeExpr>) -> TypeExpr {
 
 fn template(name: &str, fields: Vec<(&str, TypeExpr)>) -> TypeTemplate {
     TypeTemplate {
-        name: name.to_string(),
+        name: fixture::spelling_id(name),
         file: Some(crate::test_file_identity("src/main.mw")),
         name_span: SourceSpan::default(),
         reserved: None,
-        type_params: vec![("T".to_string(), None)],
+        type_params: vec![(CompilerSpellingId::T, None)],
         body: TemplateBody::Struct(
             fields
                 .into_iter()
-                .map(|(field, ty)| (field.to_string(), ty))
+                .map(|(field, ty)| (fixture::spelling_id(field), ty))
                 .collect(),
         ),
     }
@@ -54,16 +55,16 @@ fn template(name: &str, fields: Vec<(&str, TypeExpr)>) -> TypeTemplate {
 
 fn enum_template(name: &str, payload: TypeExpr) -> TypeTemplate {
     TypeTemplate {
-        name: name.to_string(),
+        name: fixture::spelling_id(name),
         file: Some(crate::test_file_identity("src/main.mw")),
         name_span: SourceSpan::default(),
         reserved: None,
-        type_params: vec![("T".to_string(), None)],
+        type_params: vec![(CompilerSpellingId::T, None)],
         body: TemplateBody::Enum(
             vec![TemplateVariant {
-                name: "value".to_string(),
+                name: CompilerSpellingId::VALUE,
                 payload: vec![TemplatePayload {
-                    name: "item".to_string(),
+                    name: fixture::spelling_id("item"),
                     ty: payload,
                 }],
             }]
@@ -81,8 +82,9 @@ fn ordered(outcome: GenericDiagnostics) -> Vec<SourceDiagnostic> {
     collector.finish().expect_complete()
 }
 
-fn registry(templates: Vec<TypeTemplate>) -> TypeRegistry {
+fn registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
     TypeRegistry {
+        spellings: fixture::table(),
         named: DeclarationLedger::new(
             DeclarationNamespace::NamedType,
             DeclarationBudget::default(),
@@ -122,7 +124,11 @@ fn row<'a>(registry: &'a TypeRegistry, name: &str) -> std::cell::Ref<'a, TypeIns
         generics
             .type_insts
             .iter()
-            .find(|inst| registry.type_templates[inst.template].name == name)
+            .find(|inst| {
+                registry
+                    .spellings()
+                    .matches(registry.type_templates[inst.template].name, name)
+            })
             .expect("named row exists")
     })
 }
@@ -402,7 +408,7 @@ fn assert_metadata_unchanged(
     assert_eq!(&draft_snapshot(draft), image);
 }
 
-fn active_registry() -> TypeRegistry {
+fn active_registry() -> TypeRegistry<'static> {
     let mut registry = registry(vec![template("Active", vec![("value", name("T"))])]);
     let mut draft = fresh_draft();
     registry
@@ -1589,7 +1595,10 @@ fn metadata_rejects_cyclic_ready_arguments_before_display_or_durable_use() {
 #[test]
 fn generic_predecessor_order_survives_collection_expansion() {
     let mut root_template = template("Root", Vec::new());
-    root_template.type_params = vec![("T".to_string(), None), ("U".to_string(), None)];
+    root_template.type_params = vec![
+        (CompilerSpellingId::T, None),
+        (fixture::spelling_id("U"), None),
+    ];
     let mut registry = registry(vec![
         template("Inner", vec![("value", name("T"))]),
         template("Outer", vec![("value", name("T"))]),
@@ -1782,7 +1791,7 @@ fn collection_predecessor_validation_preserves_missing_target_precedence() {
 #[test]
 fn collection_predecessor_validation_preserves_source_order_on_first_visit_and_revisit() {
     struct Rows {
-        registry: TypeRegistry,
+        registry: TypeRegistry<'static>,
         draft: DraftTxn<'static>,
         owner: TypeInstId,
         forward: TypeInstId,
@@ -2210,7 +2219,7 @@ fn reserved_readers_require_the_fixed_member_contract_not_only_template_agreemen
         };
         variants.to_vec()
     };
-    template_variants[OPTION_NONE as usize].name = "nil".to_string();
+    template_variants[OPTION_NONE as usize].name = fixture::spelling_id("nil");
     registry.type_templates[option_template].body = TemplateBody::Enum(template_variants.into());
     let mut generics = registry.generics.borrow_mut();
     let TypeInstState::Ready(InstBody::Enum(variants)) = &mut generics.type_insts[option_row].state
@@ -2616,7 +2625,7 @@ fn missing_reserved_template_fails_without_unwinding() {
 fn reserved_option_wrong_kind_fails_without_unwinding() {
     let mut registry = registry(reserved_templates());
     registry.type_templates[0].body =
-        TemplateBody::Struct(vec![("value".to_string(), name("T"))].into());
+        TemplateBody::Struct(vec![(CompilerSpellingId::VALUE, name("T"))].into());
     let mut draft = fresh_draft();
     let registry_before = stable_snapshot(&registry);
     let draft_before = draft.encode().expect("empty draft encodes");
@@ -2742,7 +2751,7 @@ fn map_key_resolution_validates_metadata_before_semantic_refusal() {
             _ => unreachable!("the hostile family table is closed"),
         };
         let expected = GenericInvariant::TypeArgumentTargetMissing(arg);
-        let subst = vec![("K".to_string(), arg)];
+        let subst = vec![(fixture::spelling_id("K"), arg)];
         let owner_before = stable_snapshot(&registry);
         let draft_before = draft_snapshot(&draft);
 
@@ -2780,7 +2789,7 @@ fn map_key_resolution_validates_metadata_before_semantic_refusal() {
         "Plain",
         Vec::new(),
     );
-    let subst = vec![("K".to_string(), GArg::Struct(declared))];
+    let subst = vec![(fixture::spelling_id("K"), GArg::Struct(declared))];
     let owner_before = stable_snapshot(&declared_registry);
     let draft_before = draft_snapshot(&declared_draft);
     let (refused, builds) = count_metadata_directory_builds(|| {
@@ -2808,7 +2817,7 @@ fn missing_nominal_map_key_stops_before_resolving_a_fresh_value() {
     let make_registry = registry;
     let annotation = apply("Map", vec![name("K"), apply("List", vec![name("int")])]);
     let missing = GArg::Nominal(NominalId(0));
-    let subst = vec![("K".to_string(), missing)];
+    let subst = vec![(fixture::spelling_id("K"), missing)];
     let mut registry = make_registry(Vec::new());
     let mut draft = fresh_draft();
     let owner_before = stable_snapshot(&registry);
@@ -2855,7 +2864,7 @@ fn missing_nominal_map_key_stops_before_resolving_a_fresh_value() {
         declared.resolve_garg_env(
             &mut declared_draft,
             &annotation,
-            &[("K".to_string(), GArg::Nominal(NominalId(0)))],
+            &[(fixture::spelling_id("K"), GArg::Nominal(NominalId(0)))],
             site(6),
         ),
         Ok(GArg::Collection(coll(1))),
@@ -3451,6 +3460,7 @@ store ^holders[id: int]: Holder
         let mut diagnostics = DiagnosticCollector::new();
         let registry = TypeRegistry::build(
             &mut draft,
+            crate::test_spelling_sources(source),
             &[],
             &[],
             &structs,
@@ -3596,6 +3606,7 @@ store ^beta[id: int]: Beta
         let mut diagnostics = DiagnosticCollector::new();
         let registry = TypeRegistry::build(
             &mut draft,
+            crate::test_spelling_sources(SOURCE),
             &[],
             &[],
             &structs,

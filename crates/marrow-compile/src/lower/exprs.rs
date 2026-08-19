@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a, 'd> FnLowerer<'a, 'd> {
+impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     // --- expressions ---
 
     /// Lower `expr`, emitting code that pushes its value, then coerce that value to
@@ -2216,6 +2216,27 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
         })
     }
 
+    /// The template's declared type-parameter names, resolved to bytes, with their
+    /// constraints. Inference and its diagnostics compare and render these against
+    /// spellings written in the expression being lowered, so the resolution happens
+    /// once at this boundary rather than at each use.
+    fn template_param_names(&self, template: usize) -> Vec<(String, Option<TypeConstraint>)> {
+        self.records
+            .template_type_params(template)
+            .iter()
+            .map(|(name, constraint)| {
+                (
+                    self.records
+                        .spellings()
+                        .spelling(*name)
+                        .render()
+                        .into_owned(),
+                    *constraint,
+                )
+            })
+            .collect()
+    }
+
     /// Lower a generic struct construction `Pair(first: v, second: w)`: infer each
     /// type parameter from the field values (there is no explicit `Pair<int, string>`
     /// construction syntax), monomorphize the instantiation, and construct the record.
@@ -2230,8 +2251,23 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
             return None;
         }
         let name = self.records.template_name(template).to_string();
+        // The template's name slots hold compiler spelling ids; inference below
+        // compares them against argument spellings written in this expression, so
+        // they are resolved to bytes once here rather than at each comparison.
         let fields = match self.records.template_struct_fields(template) {
-            Ok(fields) => fields,
+            Ok(fields) => fields
+                .into_iter()
+                .map(|(name, ty)| {
+                    (
+                        self.records
+                            .spellings()
+                            .spelling(name)
+                            .render()
+                            .into_owned(),
+                        ty,
+                    )
+                })
+                .collect::<Vec<_>>(),
             Err(invariant) => {
                 self.reject_resolution(
                     ResolveError::Invariant(invariant),
@@ -2249,7 +2285,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
         ) {
             return None;
         }
-        let params = self.records.template_type_params(template).to_vec();
+        let params = self.template_param_names(template);
         let mut subst: Vec<Option<GArg>> = vec![None; params.len()];
         for (field_name, field_ty) in &fields {
             let Some(argument) = args
@@ -2320,7 +2356,22 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
             .records
             .template_variant_payload(template, variant_name)
         {
-            Ok(Some(payload)) => payload,
+            Ok(Some((ordinal, payload))) => (
+                ordinal,
+                payload
+                    .into_iter()
+                    .map(|(name, ty)| {
+                        (
+                            self.records
+                                .spellings()
+                                .spelling(name)
+                                .render()
+                                .into_owned(),
+                            ty,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             Ok(None) => {
                 self.fail(SourceDiagnostic::at(
                     Code::CheckType.as_str(),
@@ -2347,7 +2398,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
         ) {
             return None;
         }
-        let params = self.records.template_type_params(template).to_vec();
+        let params = self.template_param_names(template);
         let mut subst: Vec<Option<GArg>> = vec![None; params.len()];
         for (field_name, field_ty) in &payload {
             let Some(argument) = args
@@ -2468,11 +2519,8 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
         concrete: &[GArg],
         span: SourceSpan,
     ) -> bool {
-        for ((param_name, constraint), arg) in self
-            .records
-            .template_type_params(template)
-            .iter()
-            .zip(concrete)
+        for ((param_name, constraint), arg) in
+            self.template_param_names(template).iter().zip(concrete)
         {
             if let Some(constraint) = constraint
                 && !arg.satisfies(*constraint)

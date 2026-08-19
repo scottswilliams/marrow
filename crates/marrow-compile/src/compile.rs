@@ -1295,6 +1295,25 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
 /// with the stage that produced it. Editor hover facts from each monomorphic function and
 /// test body are admitted to the fact ledger as it is lowered, and each generic
 /// template body's facts once at its template proof.
+/// The decoded module sources the compiler spelling table addresses, in
+/// [`FileRef`] order.
+///
+/// The bytes are the project snapshot's and are never copied: a spelling row is a
+/// coordinate into them. A module that did not decode holds no source and can never
+/// be a row's subject — a row is minted from a declaration, and an undecoded module
+/// was never parsed.
+fn spelling_sources(project: &ProjectInput) -> Vec<Option<(&FileIdentity, &str)>> {
+    project
+        .modules()
+        .iter()
+        .map(|module| {
+            std::str::from_utf8(module.source())
+                .ok()
+                .map(|source| (module.identity(), source))
+        })
+        .collect()
+}
+
 fn run_semantic(
     parsed: &[Module],
     project: &ProjectInput,
@@ -1534,6 +1553,7 @@ fn run_semantic(
         let mut txn = admitted(&mut draft);
         let records = match TypeRegistry::build(
             &mut txn,
+            spelling_sources(project),
             &aliases,
             &nominals,
             &structs,

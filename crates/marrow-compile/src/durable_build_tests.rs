@@ -39,6 +39,7 @@ mod generic_enum_shape_tests {
         let mut build_diagnostics = DiagnosticCollector::new();
         let mut records = TypeRegistry::build(
             &mut draft,
+            Vec::new(),
             &[],
             &[],
             &[],
@@ -122,6 +123,7 @@ mod generic_enum_shape_tests {
         let mut build_diagnostics = DiagnosticCollector::new();
         let records = TypeRegistry::build(
             &mut draft,
+            Vec::new(),
             &[],
             &[],
             &[],
@@ -184,6 +186,7 @@ mod generic_enum_shape_tests {
         let mut build_diagnostics = DiagnosticCollector::new();
         let mut records = TypeRegistry::build(
             &mut draft,
+            Vec::new(),
             &[],
             &[],
             &[],
@@ -258,6 +261,7 @@ store ^holders[id: int]: Holder
         let mut diagnostics = DiagnosticCollector::new();
         let records = TypeRegistry::build(
             &mut draft,
+            Vec::new(),
             &[],
             &[],
             &[],
@@ -727,6 +731,7 @@ mod post_staging_custody_tests {
         let mut diagnostics = DiagnosticCollector::new();
         let records = TypeRegistry::build(
             &mut draft,
+            Vec::new(),
             &[],
             &[],
             &[],

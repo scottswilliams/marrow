@@ -54,6 +54,8 @@ pub(crate) use generation::{BodyKey, GenerationBudget, GenerationSite, LowerPass
 mod metadata;
 mod owner_txn;
 mod render;
+mod spelling;
+pub(crate) use spelling::{CompilerSpellingId, CompilerSpellings, Spelling, SpellingRefusal};
 
 use build::{
     build_alias_table, build_nominals, declare_enums, declare_records, declare_structs, fill_enums,
@@ -661,18 +663,18 @@ pub(crate) enum StructFieldProjection {
 /// type expression it carries (over the template's type parameters).
 #[derive(Clone)]
 struct TemplatePayload {
-    name: String,
+    name: CompilerSpellingId,
     ty: TypeExpr,
 }
 
 /// One variant of a generic enum template: its name and named payload fields.
 #[derive(Clone)]
 struct TemplateVariant {
-    name: String,
+    name: CompilerSpellingId,
     payload: Vec<TemplatePayload>,
 }
 
-type TemplateVariantPayload = (usize, Vec<(String, TypeExpr)>);
+type TemplateVariantPayload = (usize, Vec<(CompilerSpellingId, TypeExpr)>);
 pub(crate) type ResolvedEnumVariants = Vec<(String, Vec<GArg>)>;
 
 /// The member shape of a generic type template: a `struct`'s named fields or an
@@ -686,7 +688,7 @@ pub(crate) type ResolvedEnumVariants = Vec<(String, Vec<GArg>)>;
 /// per-instantiation cost of reaching a body is a refcount, not a body.
 #[derive(Clone)]
 enum TemplateBody {
-    Struct(Rc<[(String, TypeExpr)]>),
+    Struct(Rc<[(CompilerSpellingId, TypeExpr)]>),
     Enum(Rc<[TemplateVariant]>),
 }
 
@@ -705,7 +707,7 @@ impl TemplateBody {
 /// through the shared instantiation owner.
 #[derive(Clone)]
 struct TypeTemplate {
-    name: String,
+    name: CompilerSpellingId,
     /// The captured file this template was declared in, or `None` for a reserved
     /// toolchain generic (`Option`, `Result`) that has no source file. A template
     /// with a source file always carries a real identity; the absence is
@@ -713,7 +715,7 @@ struct TypeTemplate {
     file: Option<FileIdentity>,
     name_span: SourceSpan,
     reserved: Option<Reserved>,
-    type_params: Vec<(String, Option<TypeConstraint>)>,
+    type_params: Vec<(CompilerSpellingId, Option<TypeConstraint>)>,
     body: TemplateBody,
 }
 
@@ -1305,7 +1307,14 @@ pub(crate) enum NamedTypeKind {
 
 /// The project named-type registry: the transparent aliases, the nominal int
 /// types, the dense struct value types, and the durable-capable record types.
-pub(crate) struct TypeRegistry {
+pub(crate) struct TypeRegistry<'src> {
+    /// The compilation's compiler spellings: the fixed reserved vocabulary and the
+    /// source-coordinate rows every template name slot below holds an id into.
+    ///
+    /// The lifetime is the project snapshot's, not the parse trees': a spelling row
+    /// is a coordinate into source the compiler never copied, and the snapshot
+    /// outlives every tree.
+    spellings: CompilerSpellings<'src>,
     /// Every declared type name in one namespace, accepted or refused.
     ///
     /// The kind-specific tables below stay the authority for what an *accepted*
@@ -1375,7 +1384,7 @@ pub(crate) struct TypeRegistry {
     generation: GenerationBudget,
 }
 
-impl TypeRegistry {
+impl<'src> TypeRegistry<'src> {
     /// A registry with no declared type, charging its retentions against the pass's
     /// `budget`. There is no `Default`: a ledger that retains off the pass's books
     /// would let the declared ceiling be crossed without reporting it.
@@ -1385,6 +1394,7 @@ impl TypeRegistry {
     #[cfg(test)]
     pub(crate) fn empty(budget: DeclarationBudget) -> Self {
         Self {
+            spellings: CompilerSpellings::new(Vec::new(), GenerationBudget::default()),
             named: DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone()),
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
             aliases: BTreeMap::new(),
@@ -1407,7 +1417,7 @@ impl TypeRegistry {
 /// validation walk. Keeping both `Ref`s here prevents recursive reborrowing and
 /// guarantees they are dropped before any cache or image mutation.
 struct TypeMetadataView<'a> {
-    registry: &'a TypeRegistry,
+    registry: &'a TypeRegistry<'a>,
     generics: Ref<'a, Monomorph>,
     collections: Ref<'a, Vec<CollSpec>>,
 }
@@ -1537,7 +1547,7 @@ pub(crate) use test_probes::*;
 #[cfg(test)]
 pub(crate) use test_probes::{bump_call_graph, capture_call_graph_counts};
 
-impl TypeRegistry {
+impl<'src> TypeRegistry<'src> {
     pub(crate) fn with_metadata_session<'registry, T, E>(
         &'registry self,
         use_session: impl FnOnce(&mut TypeMetadataSession<'registry>) -> Result<T, E>,
@@ -1796,9 +1806,29 @@ impl TypeRegistry {
     /// The template index of a generic value type named `head` (a reserved
     /// `Option`/`Result` or a user `struct`/`enum` template), if one exists.
     pub(crate) fn type_template_by_name(&self, head: &str) -> Option<usize> {
+        let spellings = &self.spellings;
         self.type_templates
             .iter()
-            .position(|template| template.name == head)
+            .position(|template| spellings.matches(template.name, head))
+    }
+
+    /// The compilation's compiler spellings, for a caller that must render or
+    /// compare a name slot it holds an id into.
+    pub(crate) fn spellings(&self) -> &CompilerSpellings<'src> {
+        &self.spellings
+    }
+
+    /// Intern the name written at `span` in the module at `at`.
+    ///
+    /// The one door onto the table for a declaration pass: content equal to a
+    /// reserved spelling answers the static id without a row, so a user template
+    /// named `Option` and the toolchain's own carry one spelling, not two.
+    pub(super) fn intern_name(
+        &mut self,
+        at: FileRef,
+        span: SourceSpan,
+    ) -> Result<CompilerSpellingId, SpellingRefusal> {
+        self.spellings.intern(at, span)
     }
 
     /// Whether a generic type template's head names an enum (versus a struct).
@@ -1810,13 +1840,13 @@ impl TypeRegistry {
     pub(crate) fn template_type_params(
         &self,
         template: usize,
-    ) -> &[(String, Option<TypeConstraint>)] {
+    ) -> &[(CompilerSpellingId, Option<TypeConstraint>)] {
         &self.type_templates[template].type_params
     }
 
-    /// The source name of a generic type template.
-    pub(crate) fn template_name(&self, template: usize) -> &str {
-        &self.type_templates[template].name
+    /// The source name of a generic type template, through the one normalized view.
+    pub(crate) fn template_name(&self, template: usize) -> Spelling<'_> {
+        self.spellings.spelling(self.type_templates[template].name)
     }
 
     /// The declared field names and type expressions (over the template's type
@@ -1825,7 +1855,7 @@ impl TypeRegistry {
     pub(crate) fn template_struct_fields(
         &self,
         template: usize,
-    ) -> Result<Vec<(String, TypeExpr)>, GenericInvariant> {
+    ) -> Result<Vec<(CompilerSpellingId, TypeExpr)>, GenericInvariant> {
         let template_info = self
             .type_templates
             .get(template)
@@ -1858,14 +1888,14 @@ impl TypeRegistry {
             TemplateBody::Enum(variants) => Ok(variants
                 .iter()
                 .enumerate()
-                .find(|(_, candidate)| candidate.name == variant)
+                .find(|(_, candidate)| self.spellings.matches(candidate.name, variant))
                 .map(|(index, candidate)| {
                     (
                         index,
                         candidate
                             .payload
                             .iter()
-                            .map(|field| (field.name.clone(), field.ty.clone()))
+                            .map(|field| (field.name, field.ty.clone()))
                             .collect(),
                     )
                 })),
@@ -1898,7 +1928,7 @@ impl TypeRegistry {
         &mut self,
         draft: &mut DraftTxn<'_>,
         ty: &TypeExpr,
-        subst: &[(String, GArg)],
+        subst: &[(CompilerSpellingId, GArg)],
         site: MintSite<'_>,
     ) -> Result<GArg, ResolveError> {
         self.resolve_garg_expanded(draft, &self.expand(ty), subst, site)
@@ -1908,7 +1938,7 @@ impl TypeRegistry {
         &mut self,
         draft: &mut DraftTxn<'_>,
         ty: &TypeExpr,
-        subst: &[(String, GArg)],
+        subst: &[(CompilerSpellingId, GArg)],
         site: MintSite<'_>,
     ) -> Result<GArg, ResolveError> {
         match ty {
@@ -1929,9 +1959,12 @@ impl TypeRegistry {
     fn resolve_garg_name(
         &self,
         text: &str,
-        subst: &[(String, GArg)],
+        subst: &[(CompilerSpellingId, GArg)],
     ) -> Result<GArg, ResolveError> {
-        if let Some((_, arg)) = subst.iter().find(|(name, _)| name == text) {
+        if let Some((_, arg)) = subst
+            .iter()
+            .find(|(name, _)| self.spellings.matches(*name, text))
+        {
             Ok(*arg)
         } else if let Some(scalar) = ScalarType::from_spelling(text) {
             Ok(GArg::Scalar(scalar))
@@ -1955,7 +1988,7 @@ impl TypeRegistry {
         &mut self,
         draft: &mut DraftTxn<'_>,
         args: &[TypeExpr],
-        subst: &[(String, GArg)],
+        subst: &[(CompilerSpellingId, GArg)],
         site: MintSite<'_>,
     ) -> Result<GArg, ResolveError> {
         let [elem] = args else {
@@ -1969,7 +2002,7 @@ impl TypeRegistry {
         &mut self,
         draft: &mut DraftTxn<'_>,
         args: &[TypeExpr],
-        subst: &[(String, GArg)],
+        subst: &[(CompilerSpellingId, GArg)],
         site: MintSite<'_>,
     ) -> Result<GArg, ResolveError> {
         let [key, value] = args else {
@@ -1986,7 +2019,7 @@ impl TypeRegistry {
         draft: &mut DraftTxn<'_>,
         head: &str,
         args: &[TypeExpr],
-        subst: &[(String, GArg)],
+        subst: &[(CompilerSpellingId, GArg)],
         site: MintSite<'_>,
     ) -> Result<GArg, ResolveError> {
         let template = self.application_template(head)?;
@@ -2182,12 +2215,18 @@ impl TypeRegistry {
         // The instantiation's spelling and its type row are charged before either is
         // minted: the spelling by its bytes, the row by the unit every persistent row
         // costs. Neither charge is refunded if the fill below refuses.
+        //
+        // The compiler spelling reaches the image as bytes and only as bytes: it is
+        // resolved here, charged by those bytes at the existing rate, and interned
+        // through the existing call. A compiler id is never handed to the image as a
+        // string id — the two domains name different things.
+        let template_name = self.spellings.spelling(template_info.name).render();
         let charge = self.generation.clone();
         charge
-            .charge_spelling(template_info.name.len(), site.into())
+            .charge_spelling(template_name.len(), site.into())
             .and_then(|()| charge.charge_minted(1, site.into()))
             .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
-        let name_id = draft.intern_string(&template_info.name)?;
+        let name_id = draft.intern_string(&template_name)?;
         let id = if template_info.is_enum() {
             let enum_id = draft.reserve_enum_type(name_id)?;
             TypeInstId::Enum(enum_id)
@@ -2397,10 +2436,10 @@ impl TypeRegistry {
     ) -> Result<InstBody, ResolveError> {
         let (subst, fields) = {
             let template_info = self.template_for_args(template, args)?;
-            let subst: Vec<(String, GArg)> = template_info
+            let subst: Vec<(CompilerSpellingId, GArg)> = template_info
                 .type_params
                 .iter()
-                .map(|(name, _)| name.clone())
+                .map(|(name, _)| *name)
                 .zip(args.iter().copied())
                 .collect();
             let TemplateBody::Struct(fields) = &template_info.body else {
@@ -2418,19 +2457,20 @@ impl TypeRegistry {
             // the 4096-wide count. `a_fill_copies_no_template_body_entries` pins it.
             let fields = Rc::clone(fields);
             #[cfg(test)]
-            count_template_body_copy(&fields, <[(String, TypeExpr)]>::len);
+            count_template_body_copy(&fields, <[(CompilerSpellingId, TypeExpr)]>::len);
             (subst, fields)
         };
         let mut resolved = Vec::with_capacity(fields.len());
         let mut defs = Vec::with_capacity(fields.len());
         for (fname, fty) in fields.iter() {
             let arg = self.resolve_garg_env(draft, fty, &subst, site)?;
+            let fname = self.spellings.spelling(*fname).render();
             defs.push(FieldDef {
-                name: draft.intern_string(fname)?,
+                name: draft.intern_string(&fname)?,
                 ty: arg.image(),
                 required: true,
             });
-            resolved.push((fname.clone(), arg));
+            resolved.push((fname.into_owned(), arg));
         }
         let TypeInstId::Record(ty) = id else {
             return Err(GenericInvariant::TypeBodyKindMismatch {
@@ -2459,10 +2499,10 @@ impl TypeRegistry {
     ) -> Result<InstBody, ResolveError> {
         let (subst, variants, enum_name) = {
             let template_info = self.template_for_args(template, args)?;
-            let subst: Vec<(String, GArg)> = template_info
+            let subst: Vec<(CompilerSpellingId, GArg)> = template_info
                 .type_params
                 .iter()
-                .map(|(name, _)| name.clone())
+                .map(|(name, _)| *name)
                 .zip(args.iter().copied())
                 .collect();
             let TemplateBody::Enum(variants) = &template_info.body else {
@@ -2478,8 +2518,12 @@ impl TypeRegistry {
             let variants = Rc::clone(variants);
             #[cfg(test)]
             count_template_body_copy(&variants, variant_entries);
-            (subst, variants, template_info.name.clone())
+            (subst, variants, template_info.name)
         };
+        // Resolved once for the whole fill: the diagnostic below and the image
+        // interning read the same bytes, so a rejection cannot name the enum
+        // differently from the row it rejects.
+        let enum_name = self.spellings.spelling(enum_name).render().into_owned();
         let enum_name = enum_name.as_str();
         let mut reported = false;
         let mut resolved = Vec::with_capacity(variants.len());
@@ -2496,19 +2540,24 @@ impl TypeRegistry {
                 if let GArg::Collection(coll) = arg
                     && !reported
                 {
-                    self.record_collection_payload_rejection(site, enum_name, &variant.name, coll);
+                    let variant_name = self.spellings.spelling(variant.name).render().into_owned();
+                    self.record_collection_payload_rejection(site, enum_name, &variant_name, coll);
                     reported = true;
                 }
                 leaves.push(arg.image());
-                payload.push((field.name.clone(), arg));
+                payload.push((
+                    self.spellings.spelling(field.name).render().into_owned(),
+                    arg,
+                ));
             }
+            let variant_name = self.spellings.spelling(variant.name).render();
             defs.push(VariantDef {
-                name: draft.intern_string(&variant.name)?,
+                name: draft.intern_string(&variant_name)?,
                 category: false,
                 payload: leaves,
             });
             resolved.push(InstVariant {
-                name: variant.name.clone(),
+                name: variant_name.into_owned(),
                 payload,
             });
         }
@@ -3452,6 +3501,7 @@ impl TypeRegistry {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         draft: &mut DraftTxn<'_>,
+        sources: Vec<Option<(&'src FileIdentity, &'src str)>>,
         aliases: &[(FileRef, FileIdentity, &AliasDecl)],
         nominals: &[(FileRef, FileIdentity, &NominalDecl)],
         structs: &[(FileRef, FileIdentity, &StructDecl)],
@@ -3468,6 +3518,7 @@ impl TypeRegistry {
         let mut named = DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone());
         let aliases_table = build_alias_table(&mut named, aliases, &declared, diagnostics)?;
         let mut registry = Self {
+            spellings: CompilerSpellings::new(sources, generation.clone()),
             named,
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
             aliases: aliases_table,
@@ -3830,6 +3881,7 @@ pub(crate) fn reject_value_cycles(
         if let Some(path) = graph.cycle_through(node) {
             reported.push(inst.template);
             let template = &registry.type_templates[inst.template];
+            let spellings = registry.spellings();
             // A reserved toolchain generic (`Option`, `Result`) is payloaded by a
             // type parameter and never defines a value cycle itself: any cycle it
             // sits on closes through a user type (`struct A { me: Option<A> }`
@@ -3843,7 +3895,7 @@ pub(crate) fn reject_value_cycles(
             diagnostics.push(value_cycle_diagnostic(
                 file,
                 template.name_span,
-                &template.name,
+                &spellings.spelling(template.name).render(),
                 &path,
             ));
         }

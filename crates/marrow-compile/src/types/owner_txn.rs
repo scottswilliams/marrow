@@ -84,20 +84,20 @@ pub(super) struct ProofIsolation {
 /// invariant, or an unwind — registry inverse first, then the still-armed draft guard,
 /// exactly once. [`Self::commit`] is the only path that keeps a batch's effects; a
 /// template proof is throwaway and never takes it.
-pub(crate) struct GenericOwnerTxn<'r, 'd> {
-    registry: &'r mut TypeRegistry,
+pub(crate) struct GenericOwnerTxn<'r, 'd, 's> {
+    registry: &'r mut TypeRegistry<'s>,
     inverse: Option<RegistryInverse>,
     /// The armed draft transaction. Dropping it is the whole draft restoration; the
     /// guard's own `Drop` body restores the registry inverse before taking it.
     draft: Option<DraftTxn<'d>>,
 }
 
-impl<'r, 'd> GenericOwnerTxn<'r, 'd> {
+impl<'r, 'd, 's> GenericOwnerTxn<'r, 'd, 's> {
     /// Admit an ordinary generic-owner batch: every type, collection, and function
     /// instantiation the batch mints becomes one failure-atomic unit with the draft
     /// rows it reserves. An unsettled registry refuses with both owners untouched.
     pub(crate) fn begin(
-        registry: &'r mut TypeRegistry,
+        registry: &'r mut TypeRegistry<'s>,
         draft: &'d mut ImageDraft,
     ) -> Result<Self, GenericInvariant> {
         let inverse =
@@ -108,7 +108,7 @@ impl<'r, 'd> GenericOwnerTxn<'r, 'd> {
     /// Admit an isolated template proof on a settled registry, taking the proof's
     /// swapped owners on top of the ordinary batch inverse.
     pub(crate) fn enter_proof(
-        registry: &'r mut TypeRegistry,
+        registry: &'r mut TypeRegistry<'s>,
         draft: &'d mut ImageDraft,
     ) -> Result<Self, GenericInvariant> {
         let inverse =
@@ -117,7 +117,7 @@ impl<'r, 'd> GenericOwnerTxn<'r, 'd> {
     }
 
     fn armed(
-        registry: &'r mut TypeRegistry,
+        registry: &'r mut TypeRegistry<'s>,
         draft: &'d mut ImageDraft,
         inverse: RegistryInverse,
     ) -> Self {
@@ -137,7 +137,7 @@ impl<'r, 'd> GenericOwnerTxn<'r, 'd> {
 
     /// The batch body's split borrows: the registry and the armed draft transaction,
     /// reborrowed from disjoint guard fields, both exclusive.
-    pub(crate) fn parts(&mut self) -> (&mut TypeRegistry, &mut DraftTxn<'d>) {
+    pub(crate) fn parts(&mut self) -> (&mut TypeRegistry<'s>, &mut DraftTxn<'d>) {
         #[expect(
             clippy::expect_used,
             reason = "guard law: the armed transaction is taken exactly once, by commit or Drop"
@@ -151,7 +151,7 @@ impl<'r, 'd> GenericOwnerTxn<'r, 'd> {
     }
 
     /// The registry, for reads that must precede the guard's drop.
-    pub(crate) fn registry(&self) -> &TypeRegistry {
+    pub(crate) fn registry(&self) -> &TypeRegistry<'s> {
         &*self.registry
     }
 
@@ -188,7 +188,7 @@ impl<'r, 'd> GenericOwnerTxn<'r, 'd> {
     }
 }
 
-impl Drop for GenericOwnerTxn<'_, '_> {
+impl Drop for GenericOwnerTxn<'_, '_, '_> {
     /// Restore the compiler registry's inverse first, then take and drop the
     /// still-armed draft guard exactly once — the drop-order law.
     fn drop(&mut self) {

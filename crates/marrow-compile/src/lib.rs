@@ -83,6 +83,17 @@ pub(crate) fn test_main_file_identity() -> &'static marrow_project::FileIdentity
     ID.get_or_init(|| test_file_identity("src/main.mw"))
 }
 
+/// The single-module spelling source list a fixture passes to
+/// [`TypeRegistry::build`](crate::types::TypeRegistry::build), so the spelling rows
+/// it mints address the fixture's own bytes exactly as production's address the
+/// project snapshot's.
+#[cfg(test)]
+pub(crate) fn test_spelling_sources(
+    source: &str,
+) -> Vec<Option<(&marrow_project::FileIdentity, &str)>> {
+    vec![Some((test_main_file_identity(), source))]
+}
+
 #[cfg(doctest)]
 pub mod source_diagnostic_privacy_doctests {
     //! `SourceDiagnostic` is opaque: consumers read the frozen accessor set and

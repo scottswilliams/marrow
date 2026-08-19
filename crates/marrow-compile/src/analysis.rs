@@ -134,7 +134,7 @@ impl FileRef {
         u16::try_from(index).ok().map(Self)
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
 

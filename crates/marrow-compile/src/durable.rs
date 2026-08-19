@@ -977,7 +977,7 @@ struct BuiltRoot {
 /// Durable construction passes them together so no store can silently open a
 /// second metadata directory while the registry remains unchanged.
 struct DurableTypeMetadata<'registry, 'session> {
-    records: &'registry TypeRegistry,
+    records: &'registry TypeRegistry<'registry>,
     metadata: &'session mut TypeMetadataSession<'registry>,
 }
 

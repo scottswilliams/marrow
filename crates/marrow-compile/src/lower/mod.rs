@@ -318,9 +318,9 @@ pub(super) fn annotation_refusal_row(
     })
 }
 
-pub(crate) struct FnLowerer<'a, 'd> {
+pub(crate) struct FnLowerer<'a, 'd, 's> {
     draft: &'a mut DraftTxn<'d>,
-    records: &'a mut TypeRegistry,
+    records: &'a mut TypeRegistry<'s>,
     durable: &'a DurableRegistry,
     functions: &'a FunctionRegistry,
     /// The generic function templates, for resolving a generic call target.
@@ -422,7 +422,7 @@ pub(crate) use self::registry::{
 };
 pub(crate) use self::types::parse_int;
 
-impl<'a, 'd> FnLowerer<'a, 'd> {
+impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     /// Run one checked draft mint. A carrier-domain refusal is unreachable under
     /// the admitted source envelope, so it is remembered as the lowering invariant —
     /// the body aborts at the invariant boundary — and the current path stops with
@@ -447,7 +447,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         draft: &'a mut DraftTxn<'d>,
-        records: &'a mut TypeRegistry,
+        records: &'a mut TypeRegistry<'s>,
         durable: &'a DurableRegistry,
         functions: &'a FunctionRegistry,
         generics: &'a GenericRegistry<'a>,
@@ -544,7 +544,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower(
         draft: &'a mut DraftTxn<'d>,
-        records: &'a mut TypeRegistry,
+        records: &'a mut TypeRegistry<'s>,
         durable: &'a DurableRegistry,
         functions: &'a FunctionRegistry,
         generics: &'a GenericRegistry<'a>,
@@ -580,7 +580,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_instance(
         draft: &'a mut DraftTxn<'d>,
-        records: &'a mut TypeRegistry,
+        records: &'a mut TypeRegistry<'s>,
         durable: &'a DurableRegistry,
         functions: &'a FunctionRegistry,
         generics: &'a GenericRegistry<'a>,
@@ -706,7 +706,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     #[allow(clippy::too_many_arguments)]
     fn lower_with_env(
         draft: &'a mut DraftTxn<'d>,
-        records: &'a mut TypeRegistry,
+        records: &'a mut TypeRegistry<'s>,
         durable: &'a DurableRegistry,
         functions: &'a FunctionRegistry,
         generics: &'a GenericRegistry<'a>,
@@ -885,7 +885,7 @@ impl<'a, 'd> FnLowerer<'a, 'd> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_test(
         draft: &'a mut DraftTxn<'d>,
-        records: &'a mut TypeRegistry,
+        records: &'a mut TypeRegistry<'s>,
         durable: &'a DurableRegistry,
         functions: &'a FunctionRegistry,
         generics: &'a GenericRegistry<'a>,
@@ -1423,10 +1423,11 @@ mod generic_cache_boundary_tests {
         }
     }
 
-    fn generic_enum_registry(draft: &mut DraftTxn<'_>) -> TypeRegistry {
+    fn generic_enum_registry(draft: &mut DraftTxn<'_>) -> TypeRegistry<'static> {
         let mut diagnostics = DiagnosticCollector::new();
         TypeRegistry::build(
             draft,
+            Vec::new(),
             &[],
             &[],
             &[],
@@ -1439,13 +1440,12 @@ mod generic_cache_boundary_tests {
         .expect("the test registry stays within the ledger budget")
     }
 
-    fn generic_struct_registry(draft: &mut DraftTxn<'_>) -> TypeRegistry {
-        let parsed = parse_source(
-            r#"struct Box<T> {
+    fn generic_struct_registry(draft: &mut DraftTxn<'_>) -> TypeRegistry<'static> {
+        const SOURCE: &str = r#"struct Box<T> {
     value: T
 }
-"#,
-        );
+"#;
+        let parsed = parse_source(SOURCE);
         assert!(!parsed.has_errors());
         let declaration = parsed
             .file
@@ -1459,6 +1459,7 @@ mod generic_cache_boundary_tests {
         let mut diagnostics = DiagnosticCollector::new();
         let records = TypeRegistry::build(
             draft,
+            crate::test_spelling_sources(SOURCE),
             &[],
             &[],
             &[(
@@ -1726,16 +1727,16 @@ mod generic_cache_boundary_tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lowerer<'a, 'd>(
+    fn lowerer<'a, 'd, 's>(
         draft: &'a mut DraftTxn<'d>,
-        records: &'a mut TypeRegistry,
+        records: &'a mut TypeRegistry<'s>,
         durable: &'a DurableRegistry,
         functions: &'a FunctionRegistry,
         generics: &'a GenericRegistry<'a>,
         consts: &'a ConstRegistry,
         diagnostics: &'a mut DiagnosticCollector,
         facts: FactSink<'a>,
-    ) -> FnLowerer<'a, 'd> {
+    ) -> FnLowerer<'a, 'd, 's> {
         FnLowerer::new(
             draft,
             records,

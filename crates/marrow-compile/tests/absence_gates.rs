@@ -761,12 +761,18 @@ fn every_covered_refusal_names_its_covering_report() {
     // crossing has no row of its own to push and names that first report instead.
     // This is the same one-row-per-pass discipline the instantiation limit above
     // uses, and it is why the covering report always exists.
+    //
+    // Then the compiler-spelling declaration site: a declared name whose fresh
+    // spelling row the generation budget refuses. The budget's one located row is
+    // taken by the first crossing in the pass and reported through `refuse_row`;
+    // every later crossing names that report, exactly as the two arms above do.
     let allowed = [
         "decl.rs",
         "durable.rs",
         "durable.rs",
         "lower/registry.rs",
         "lower/registry.rs",
+        "types/build.rs",
         "types/build.rs",
         "types/build.rs",
         "types/build.rs",

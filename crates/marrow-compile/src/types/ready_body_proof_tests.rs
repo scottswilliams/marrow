@@ -1,6 +1,7 @@
 //! The ready-body proof and matcher family, sharing the instantiation-state
 //! fixtures through `super::*`.
 
+use super::spelling::fixture;
 use super::*;
 
 #[test]
@@ -33,7 +34,11 @@ fn ready_body_proof_is_exact_selective_and_allows_ready_back_edges() {
         let inner_row = generics
             .type_insts
             .iter()
-            .position(|inst| registry.type_templates[inst.template].name == "Inner")
+            .position(|inst| {
+                registry
+                    .spellings()
+                    .matches(registry.type_templates[inst.template].name, "Inner")
+            })
             .expect("Inner row exists");
         (outer_row, inner_row, generics.type_insts[inner_row].id)
     };
@@ -177,7 +182,11 @@ fn ready_body_nested_template_contract_fails_every_selected_boundary_exactly() {
             .borrow()
             .type_insts
             .iter()
-            .position(|inst| registry.type_templates[inst.template].name == "Inner")
+            .position(|inst| {
+                registry
+                    .spellings()
+                    .matches(registry.type_templates[inst.template].name, "Inner")
+            })
             .expect("Inner row exists");
         let inner_template = registry.generics.borrow().type_insts[inner_row].template;
         let expected = match fault {
@@ -259,7 +268,7 @@ fn ready_body_matcher_visits_deep_borrowed_template_once_per_node() {
         }
     }
     registry.type_templates[0].body =
-        TemplateBody::Struct(vec![("value".to_string(), expected)].into());
+        TemplateBody::Struct(vec![(CompilerSpellingId::VALUE, expected)].into());
     registry.generics.borrow_mut().type_insts[0].state =
         TypeInstState::Ready(InstBody::Struct(vec![("value".to_string(), actual)]));
     let owner_before = stable_snapshot(&registry);
@@ -282,7 +291,7 @@ fn ready_body_matcher_visits_deep_borrowed_template_once_per_node() {
     // recursive destructor after proving the production matcher is iterative.
     let body = std::mem::replace(
         &mut registry.type_templates[0].body,
-        TemplateBody::Struct(vec![("value".to_string(), name("T"))].into()),
+        TemplateBody::Struct(vec![(CompilerSpellingId::VALUE, name("T"))].into()),
     );
     let TemplateBody::Struct(mut fields) = body else {
         panic!("Deep remains struct-shaped")
@@ -310,7 +319,7 @@ fn ready_body_matcher_preserves_alias_precedence_over_template_parameters() {
     let mut alias = BTreeMap::new();
     alias.insert("Alias".to_string(), name("int"));
     let mut alias_template = template("AliasBox", vec![("value", name("Alias"))]);
-    alias_template.type_params = vec![("Alias".to_string(), None)];
+    alias_template.type_params = vec![(fixture::spelling_id("Alias"), None)];
     let mut registry = registry(vec![alias_template]);
     registry.aliases = alias;
     let mut draft = fresh_draft();
@@ -356,7 +365,11 @@ fn ready_enum_payload_targets_are_checked_before_shape_or_durable_projection() {
         let row = generics
             .type_insts
             .iter()
-            .position(|inst| registry.type_templates[inst.template].name == "Inner")
+            .position(|inst| {
+                registry
+                    .spellings()
+                    .matches(registry.type_templates[inst.template].name, "Inner")
+            })
             .expect("Inner row exists");
         (row, generics.type_insts[row].id)
     };
