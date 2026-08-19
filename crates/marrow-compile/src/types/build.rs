@@ -461,17 +461,30 @@ fn template_enum_variants(
     ok.then_some(variants)
 }
 
+/// One alias declaration admitted into the raw table: its target and the site the
+/// alias was written at.
+///
+/// The site rides on the row because the cycle report below must point at the
+/// declaration that entered the table. Recovering it afterwards by searching the
+/// declaration list for a name match answers with the *first* homonym rather than
+/// with this row, and it can only be written at all while the pass still borrows
+/// the declaration list for its whole length.
+struct RawAlias<'a> {
+    declared: DeclarationSite<'a>,
+    ty: TypeExpr,
+}
+
 /// Resolve the alias declarations to an alias-free name → target map. A
 /// duplicate alias name, or a name already written as a resource, struct, or
 /// enum, is a `check.name_conflict` naming the form it is first written as; an
 /// alias on a cyclic chain is a `check.recursion` and does not enter the map.
-pub(super) fn build_alias_table(
+pub(super) fn build_alias_table<'a>(
     named: &mut DeclarationLedger<String, NamedTypeKind>,
-    aliases: &[(FileRef, FileIdentity, &AliasDecl)],
+    aliases: &'a [(FileRef, FileIdentity, &'a AliasDecl)],
     declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<BTreeMap<String, TypeExpr>, DeclareError> {
-    let mut raw: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    let mut raw: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
     for (at, file, decl) in aliases {
         let declared = DeclarationSite {
             name: &decl.name,
@@ -512,56 +525,55 @@ pub(super) fn build_alias_table(
             ));
             continue;
         }
-        raw.insert(decl.name.clone(), ty.clone());
+        raw.insert(
+            decl.name.clone(),
+            RawAlias {
+                declared,
+                ty: ty.clone(),
+            },
+        );
     }
 
-    // Report every member of a cyclic component in the existing sorted alias
-    // order, at its declaration.
+    // Split the table by cycle membership in its existing sorted key order, which
+    // is the order the cyclic members are reported in. Partitioning the rows out
+    // is what lets each one be reported from the row that entered the table: the
+    // row carries its own declaration site, so the report needs no lookup back
+    // into the declaration list and no assertion that such a lookup would hit.
     let cyclic_membership = alias_cycle_membership(&raw);
-    let cyclic: Vec<String> = raw
-        .keys()
-        .zip(cyclic_membership)
-        .filter_map(|(name, cyclic)| cyclic.then_some(name.clone()))
-        .collect();
+    let mut acyclic: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
+    let mut cyclic: Vec<(String, RawAlias<'a>)> = Vec::new();
+    for ((name, row), is_cyclic) in raw.into_iter().zip(cyclic_membership) {
+        if is_cyclic {
+            cyclic.push((name, row));
+        } else {
+            acyclic.insert(name, row);
+        }
+    }
     #[cfg(test)]
     bump_alias_cycle(|counts| counts.cyclic_aliases += cyclic.len());
-    for name in &cyclic {
-        #[expect(
-            clippy::expect_used,
-            reason = "lowering bookkeeping: `name` was collected from the alias declaration map being searched, so the lookup finds its declaration"
-        )]
-        let (at, file, decl) = aliases
-            .iter()
-            .find(|(_, _, decl)| &decl.name == name)
-            .expect("cyclic alias came from the declaration list");
+    for (name, row) in cyclic {
         let refusal = refuse(
             diagnostics,
-            DeclarationSite {
-                name,
-                file,
-                at: *at,
-                span: decl.name_span,
-            },
+            row.declared,
             Code::CheckRecursion.as_str(),
             format!("alias `{name}` is part of a cyclic alias chain"),
         );
-        named.declare(name.clone(), DeclarationOccurrence::Refused(refusal))?;
-        raw.remove(name);
+        named.declare(name, DeclarationOccurrence::Refused(refusal))?;
     }
 
     // The survivors are acyclic; expand each target to alias-free form. Whether
     // each one is accepted or refused is settled by `validate_alias_targets`, which
     // is where an alias over an unknown target is reported.
-    let expanded: BTreeMap<String, TypeExpr> = raw
-        .keys()
-        .map(|name| (name.clone(), expand_in(&raw, &raw[name])))
+    let expanded: BTreeMap<String, TypeExpr> = acyclic
+        .iter()
+        .map(|(name, row)| (name.clone(), expand_in(&acyclic, &row.ty)))
         .collect();
     Ok(expanded)
 }
 
 /// Classify cyclic aliases with two iterative graph passes. Node indices follow
 /// the alias table's sorted key order; graph order never owns diagnostics.
-fn alias_cycle_membership(table: &BTreeMap<String, TypeExpr>) -> Vec<bool> {
+fn alias_cycle_membership(table: &BTreeMap<String, RawAlias<'_>>) -> Vec<bool> {
     let node_count = table.len();
     let node_by_name: BTreeMap<&str, usize> = table
         .keys()
@@ -572,8 +584,8 @@ fn alias_cycle_membership(table: &BTreeMap<String, TypeExpr>) -> Vec<bool> {
     let mut reverse = vec![Vec::new(); node_count];
     let mut self_edges = vec![false; node_count];
 
-    for (source, target) in table.values().enumerate() {
-        referenced_names(target, &mut |name| {
+    for (source, row) in table.values().enumerate() {
+        referenced_names(&row.ty, &mut |name| {
             let Some(&destination) = node_by_name.get(name) else {
                 return;
             };
@@ -682,10 +694,10 @@ fn referenced_names<'t>(ty: &'t TypeExpr, visit: &mut impl FnMut(&'t str)) {
 
 /// Expand a target over an acyclic raw table (build-time twin of
 /// [`TypeRegistry::expand`], which reads the finished alias-free map).
-fn expand_in(table: &BTreeMap<String, TypeExpr>, ty: &TypeExpr) -> TypeExpr {
+fn expand_in(table: &BTreeMap<String, RawAlias<'_>>, ty: &TypeExpr) -> TypeExpr {
     match ty {
         TypeExpr::Name { text, .. } => match table.get(text) {
-            Some(target) => expand_in(table, target),
+            Some(row) => expand_in(table, &row.ty),
             None => ty.clone(),
         },
         TypeExpr::Optional { inner, span } => TypeExpr::Optional {

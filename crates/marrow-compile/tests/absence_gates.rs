@@ -1806,13 +1806,18 @@ fn the_coordinate_ownership_gate_reads_code_and_not_prose() {
 /// rather than only for the loop that reads them.
 ///
 /// The census is over production code, and it is exact in the reintroduction
-/// direction rather than a spot check: `.any(|(_, _,` is the shape every one of
-/// those scans is written in — a slice of `(FileRef, FileIdentity, &Decl)` tested
-/// for a name — so a seventh predicate written the old way fails here even though
-/// no existing site moved.
+/// direction rather than a spot check: a slice of `(FileRef, FileIdentity, &Decl)`
+/// searched for a name match is written either as `.any(|(_, _,` for a predicate
+/// or as `.find(|(_, _,` for a recovery, so a seventh site written either way
+/// fails here even though no existing site moved. Both needles are censused: a
+/// gate that watched only the predicate shape let the cyclic-alias coordinate
+/// recovery survive a whole segment's census.
 #[test]
 fn the_declare_pass_decides_a_declared_name_from_one_table() {
-    let scans = production_occurrences(".any(|(_, _,");
+    let scans: Vec<_> = [".any(|(_, _,", ".find(|(_, _,"]
+        .into_iter()
+        .flat_map(production_occurrences)
+        .collect();
     assert!(
         scans.is_empty(),
         "a declare-time predicate re-scans a borrowed declaration list instead of \

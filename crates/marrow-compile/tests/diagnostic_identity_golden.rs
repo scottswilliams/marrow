@@ -900,3 +900,102 @@ fn the_name_conflict_corpus_reaches_every_declare_time_predicate() {
          must report the first form it is written in rather than a later one",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Corpus H — cyclic alias coordinates.
+// ---------------------------------------------------------------------------
+
+/// One half of each cross-module cycle, plus a self-loop and an admitted alias.
+const ALIAS_CYCLE_MAIN: &str = r#"module main
+
+alias Loop = Loop
+
+alias Ping = Pong
+
+alias Ring = Chain
+
+alias Plain = int
+
+fn keep(n: int): int {
+    return n
+}
+"#;
+
+/// The other half of each cycle, written in a different module from its partner.
+///
+/// The split is what makes the reported coordinate observable. `build_alias_table`
+/// reports every member of a cyclic component at its own declaration, and the
+/// alias table is keyed by name across the whole project, so a coordinate recovered
+/// from the wrong row would still name the right alias — the module and the line
+/// are the only places the error shows. A single-module corpus cannot see it, and
+/// a corpus whose cycles sat entirely inside one module could not see it either.
+const ALIAS_CYCLE_OTHER: &str = r#"module other
+
+alias Pong = Ping
+
+alias Chain = Coil
+
+alias Coil = Ring
+
+alias Calm = int
+"#;
+
+/// The artifact this corpus reported before the alias row carried its own
+/// declaration site, captured from the pre-conversion tree and unchanged by it.
+///
+/// The rows follow the alias table's sorted key order, not declaration order and
+/// not component order, and the file alternates between the two modules down the
+/// list: `Chain` and `Coil` in `other`, `Loop` and `Ping` in `main`, `Pong` in
+/// `other`, `Ring` in `main`.
+const ALIAS_CYCLE_ARTIFACT: &str = "src/other.mw:5:7 check.recursion alias `Chain` is part of a cyclic alias chain\n\
+     src/other.mw:7:7 check.recursion alias `Coil` is part of a cyclic alias chain\n\
+     src/main.mw:3:7 check.recursion alias `Loop` is part of a cyclic alias chain\n\
+     src/main.mw:5:7 check.recursion alias `Ping` is part of a cyclic alias chain\n\
+     src/other.mw:3:7 check.recursion alias `Pong` is part of a cyclic alias chain\n\
+     src/main.mw:7:7 check.recursion alias `Ring` is part of a cyclic alias chain";
+
+#[test]
+fn the_alias_cycle_corpus_reports_its_exact_ordered_artifact() {
+    let project = project_capture::project_with_ids(
+        &[
+            ("src/main.mw", ALIAS_CYCLE_MAIN),
+            ("src/other.mw", ALIAS_CYCLE_OTHER),
+        ],
+        None,
+    );
+    let diagnostics = refused(&project);
+
+    assert_eq!(
+        artifact(&diagnostics),
+        ALIAS_CYCLE_ARTIFACT,
+        "the cyclic-alias artifact moved",
+    );
+}
+
+/// The corpus earns its name: it holds a self-loop, a two-member cycle and a
+/// three-member cycle, both multi-member cycles are split across the two modules,
+/// and the acyclic aliases beside them are admitted rather than reported.
+///
+/// A corpus that had quietly collapsed to one cycle in one module would keep
+/// passing an owner that reported one module for every row.
+#[test]
+fn the_alias_cycle_corpus_splits_every_cycle_across_two_modules() {
+    for row in [
+        "src/main.mw:3:7 check.recursion alias `Loop`",
+        "src/main.mw:5:7 check.recursion alias `Ping`",
+        "src/other.mw:3:7 check.recursion alias `Pong`",
+        "src/other.mw:5:7 check.recursion alias `Chain`",
+        "src/other.mw:7:7 check.recursion alias `Coil`",
+        "src/main.mw:7:7 check.recursion alias `Ring`",
+    ] {
+        assert!(
+            ALIAS_CYCLE_ARTIFACT.contains(row),
+            "the corpus no longer reaches this cycle member at this coordinate: {row}",
+        );
+    }
+    assert!(
+        !ALIAS_CYCLE_ARTIFACT.contains("`Plain`") && !ALIAS_CYCLE_ARTIFACT.contains("`Calm`"),
+        "the corpus must keep admitted aliases beside the refused ones, so an owner \
+         that refused every alias cannot pass",
+    );
+}
