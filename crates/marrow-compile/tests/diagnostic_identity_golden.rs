@@ -1087,6 +1087,168 @@ const MEMBER_DUPLICATE_ARTIFACT: &str = "src/main.mw:19:19 check.name_conflict t
      src/main.mw:38:36 check.name_conflict a store root key tuple repeats the key column `id`\n\
      src/main.mw:40:26 check.name_conflict parameter `a` is already declared";
 
+// ---------------------------------------------------------------------------
+// Corpus J — the durable layer member namespace.
+// ---------------------------------------------------------------------------
+
+/// Every collision the durable walk owns rather than the type layer, with an
+/// admitted member beside each repeat.
+///
+/// The split is the thing this corpus pins. A resource's own slot namespace belongs
+/// to the materialized record, and a keyed `branch` is the one member that record
+/// never holds — so the walk refuses exactly the collisions naming a branch, the
+/// collisions inside a branch body, and a root key column repeating a member of the
+/// resource it addresses. `Once` is the control: its repeated field is the type
+/// layer's, and a walk that guarded the whole layer would report it twice.
+const LAYER_NAMESPACE_MAIN: &str = r#"module main
+
+resource Slots {
+    required title: string
+    kept: int
+    title[k: string] {
+        required body: string
+    }
+    details {
+        pages: int
+    }
+    details[j: string] {
+        required note: string
+    }
+    tail[t: string] {
+        required leaf: string
+    }
+    required tail: string
+    notes[a: string] {
+        required one: string
+    }
+    notes[b: string] {
+        required two: string
+    }
+}
+
+resource Inside {
+    required label: string
+    notes[text: string] {
+        required kept: string
+        spare: int
+        required kept: string
+        required text: string
+        seen: int
+        seen[q: int] {
+            required deep: string
+        }
+        inner {
+            a: int
+            b: int
+            a: int
+        }
+        inner {
+            c: int
+        }
+    }
+}
+
+resource Once {
+    required only: string
+    required only: string
+    spare: int
+}
+
+resource Anchor {
+    required name: string
+    other: int
+}
+
+store ^slots[id: int]: Slots
+store ^inside[id: int]: Inside
+store ^once[id: int]: Once
+store ^anchor[name: int]: Anchor
+
+pub fn keep(): int {
+    return 1
+}
+"#;
+
+/// The type layer reports first, over the whole project, and the durable walk then
+/// reports store by store in declaration order — so `Once`'s single row leads, and
+/// each store's rows follow in the order its layers are walked. A nested layer's
+/// rows arrive after its container's because the container's namespace is taken
+/// whole before the walk descends.
+const LAYER_NAMESPACE_ARTIFACT: &str = "src/main.mw:51:1 check.name_conflict `Once` already declares a member `only`\n\
+     src/main.mw:6:5 check.name_conflict `Slots` already declares a member `title`\n\
+     src/main.mw:12:5 check.name_conflict `Slots` already declares a member `details`\n\
+     src/main.mw:18:14 check.name_conflict `Slots` already declares a member `tail`\n\
+     src/main.mw:22:5 check.name_conflict `Slots` already declares a member `notes`\n\
+     src/main.mw:32:18 check.name_conflict `Inside.notes` already declares a member `kept`\n\
+     src/main.mw:33:18 check.name_conflict `Inside.notes` already declares a key column `text`\n\
+     src/main.mw:35:9 check.name_conflict `Inside.notes` already declares a member `seen`\n\
+     src/main.mw:43:9 check.name_conflict `Inside.notes` already declares a member `inner`\n\
+     src/main.mw:41:13 check.name_conflict `Inside.notes.inner` already declares a member `a`\n\
+     src/main.mw:63:15 check.name_conflict `Anchor` already declares a member `name`";
+
+#[test]
+fn the_layer_namespace_corpus_reports_its_exact_ordered_artifact() {
+    let project = ids::minted(|ledger| {
+        project_capture::project_with_ids(&[("src/main.mw", LAYER_NAMESPACE_MAIN)], ledger)
+    });
+    let diagnostics = refused(&project);
+
+    assert_eq!(
+        artifact(&diagnostics),
+        LAYER_NAMESPACE_ARTIFACT,
+        "the durable layer-namespace artifact moved",
+    );
+}
+
+/// The corpus earns its name on both sides of the split: every collision the
+/// durable walk owns is reached, and the one collision it does not own is reported
+/// exactly once.
+///
+/// A guard that widened to the whole layer would keep the artifact test failing
+/// only by one added row, which is easy to re-pin without noticing; the count
+/// assertion below is what makes a second reader of `Once.only` a hard failure.
+#[test]
+fn the_layer_namespace_corpus_reaches_every_collision_the_walk_owns() {
+    for row in [
+        // A keyed branch against each of the slot kinds beside it.
+        "src/main.mw:6:5 check.name_conflict `Slots` already declares a member `title`",
+        "src/main.mw:12:5 check.name_conflict `Slots` already declares a member `details`",
+        "src/main.mw:18:14 check.name_conflict `Slots` already declares a member `tail`",
+        "src/main.mw:22:5 check.name_conflict `Slots` already declares a member `notes`",
+        // Inside a branch body, which no other reader reaches at all.
+        "src/main.mw:32:18 check.name_conflict `Inside.notes` already declares a member `kept`",
+        "src/main.mw:33:18 check.name_conflict `Inside.notes` already declares a key column `text`",
+        "src/main.mw:35:9 check.name_conflict `Inside.notes` already declares a member `seen`",
+        "src/main.mw:43:9 check.name_conflict `Inside.notes` already declares a member `inner`",
+        "src/main.mw:41:13 check.name_conflict `Inside.notes.inner` already declares a member `a`",
+        // A root's key column against a member of the resource it addresses.
+        "src/main.mw:63:15 check.name_conflict `Anchor` already declares a member `name`",
+    ] {
+        assert!(
+            LAYER_NAMESPACE_ARTIFACT.contains(row),
+            "the corpus no longer reaches this collision at this coordinate: {row}",
+        );
+    }
+    assert_eq!(
+        LAYER_NAMESPACE_ARTIFACT
+            .lines()
+            .filter(|row| row.contains("`only`"))
+            .count(),
+        1,
+        "the resource's own slot namespace has one owner, so its repeat has one row",
+    );
+    for admitted in [
+        "`pages`", "`body`", "`note`", "`leaf`", "`one`", "`two`", "`spare`", "`label`", "`deep`",
+        "`b`", "`c`", "`other`",
+    ] {
+        assert!(
+            !LAYER_NAMESPACE_ARTIFACT.contains(admitted),
+            "the corpus must keep an admitted member beside every repeat, so a guard \
+             that refused every member cannot pass: {admitted}",
+        );
+    }
+}
+
 #[test]
 fn the_member_duplicate_corpus_reports_its_exact_ordered_artifact() {
     let project = ids::minted(|ledger| {

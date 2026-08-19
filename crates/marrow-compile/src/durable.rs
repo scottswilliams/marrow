@@ -58,8 +58,8 @@ use crate::types::{
 mod rows;
 
 use rows::{
-    IndexArgReach, IndexArgRow, IndexRow, IndexTable, KeyOwner, KeyTable, ProductKey,
-    ResourceDirectory, StoreResourceBinding, StoreRow,
+    IndexArgReach, IndexArgRow, IndexRow, IndexTable, KeyOwner, KeyTable, LayerNamespace,
+    LayerTable, ProductKey, ResourceDirectory, StoreResourceBinding, StoreRow,
 };
 
 /// The application's fixed ledger anchor path: one local application per
@@ -1179,7 +1179,7 @@ fn build_one(
         return refuse(diagnostics, resource_limit(file, keys.span(), message));
     }
     if let Some((span, message)) = keys.repeated_column() {
-        return refuse(diagnostics, key_column_conflict(file, span, message));
+        return refuse(diagnostics, name_conflict(file, span, message));
     }
     // Resolve each root key column's scalar in declared tuple order. A singleton
     // root has no columns.
@@ -1209,6 +1209,16 @@ fn build_one(
             );
         }
     };
+
+    // A root's key columns share the member namespace of the layer they address
+    // (`docs/language/resources.md`), which is the bound resource's own members, so a
+    // column repeating a member name addresses nothing unambiguously.
+    if let Some((span, message)) = LayerTable::root(row.resource, &resource.members, keys)
+        .repeats()
+        .next()
+    {
+        return refuse(diagnostics, name_conflict(file, span, message));
+    }
 
     // Compiler-owned enum readiness is validated before the first ledger lookup.
     // This keeps a malformed Ready body out of both contextual Unsupported
@@ -2004,6 +2014,11 @@ impl<'a> IdentityResolver<'a> {
         records: &TypeRegistry,
         members: &[ResourceMember],
     ) {
+        let layer = LayerTable::take(cursor.container, cursor.namespace, cursor.keys, members);
+        for (span, message) in layer.repeats() {
+            let row = name_conflict(self.file, span, message);
+            self.refuse(DurableRefusal::Admission { row });
+        }
         for member in members {
             let ResourceMember::Group(group) = member else {
                 continue;
@@ -2021,7 +2036,7 @@ impl<'a> IdentityResolver<'a> {
                     DeclarationWireClass::Group,
                     DeclarationMemberShape::Group { id },
                 ));
-                self.build_member_tree(nodes, cursor.below(at, &path), draft, records, group);
+                self.build_member_tree(nodes, cursor.below(at, &path, None), draft, records, group);
             } else {
                 // A keyed `branch`: a distinct keyed placement, like a root. Its entry
                 // is a record of its own direct scalar fields; materialize that record
@@ -2032,7 +2047,14 @@ impl<'a> IdentityResolver<'a> {
                 // physical layer keys its family by.
                 let placement = self.resolve(IdentityKind::Root, &path);
                 self.name_step(placement, PathSigil::Child, &group.name);
-                let keys = self.build_branch_keys(records, group, &path);
+                let tuple = KeyTable::take(
+                    KeyOwner::Member {
+                        path: &path,
+                        span: group.span,
+                    },
+                    &group.keys,
+                );
+                let keys = self.build_branch_keys(records, &tuple);
                 // The branch's slot is reserved before its members are walked: its own
                 // members declare it as their parent, and its entry record type is minted
                 // from them, so the shape is completed once the walk returns.
@@ -2041,8 +2063,8 @@ impl<'a> IdentityResolver<'a> {
                     cursor.parent,
                     DeclarationWireClass::Branch,
                 ));
-                let record_fields =
-                    self.build_member_tree(nodes, cursor.below(at, &path), draft, records, group);
+                let below = cursor.below(at, &path, Some(&tuple));
+                let record_fields = self.build_member_tree(nodes, below, draft, records, group);
                 let minted = draft.intern_string(&path);
                 let Some(record_name) = self.checked_mint(minted) else {
                     return;
@@ -2071,29 +2093,17 @@ impl<'a> IdentityResolver<'a> {
     /// The key tuple of a branch placement: each column's scalar and its ledger id
     /// anchored at `<branch path>.<column>`. A key type outside the closed orderable
     /// durable-key set is a precise diagnostic and marks the graph incomplete.
-    fn build_branch_keys(
-        &mut self,
-        records: &TypeRegistry,
-        group: &GroupDecl,
-        path: &str,
-    ) -> Vec<KeyColumn> {
-        let keys = KeyTable::take(
-            KeyOwner::Member {
-                path,
-                span: group.span,
-            },
-            &group.keys,
-        );
+    fn build_branch_keys(&mut self, records: &TypeRegistry, keys: &KeyTable<'_>) -> Vec<KeyColumn> {
         if let Some(message) = keys.over_wide() {
             self.reject_resource_limit(keys.span(), message);
             return Vec::new();
         }
         if let Some((span, message)) = keys.repeated_column() {
-            let row = key_column_conflict(self.file, span, message);
+            let row = name_conflict(self.file, span, message);
             self.refuse(DurableRefusal::Admission { row });
             return Vec::new();
         }
-        let scalars = match resolve_key_scalars(self.file, &keys, records) {
+        let scalars = match resolve_key_scalars(self.file, keys, records) {
             Ok(scalars) => scalars,
             Err(row) => {
                 self.refuse(DurableRefusal::Admission { row: *row });
@@ -2898,9 +2908,9 @@ fn resource_limit(file: &FileIdentity, span: SourceSpan, message: String) -> Sou
     SourceDiagnostic::at(Code::CheckResourceLimit.as_str(), file, span, message)
 }
 
-/// The row refusing a key tuple that names one column twice, reported at the
-/// repeat's own name.
-fn key_column_conflict(file: &FileIdentity, span: SourceSpan, message: String) -> SourceDiagnostic {
+/// The row refusing a second declaration of one name in a namespace the durable
+/// walk owns, reported at the repeat's own name.
+fn name_conflict(file: &FileIdentity, span: SourceSpan, message: String) -> SourceDiagnostic {
     SourceDiagnostic::at(Code::CheckNameConflict.as_str(), file, span, message)
 }
 
@@ -2916,26 +2926,35 @@ struct MemberCursor<'a> {
     parent: Option<usize>,
     depth: usize,
     container: &'a str,
+    /// Which of this layer's name collisions the walk owns rather than the type layer.
+    namespace: LayerNamespace,
+    /// The key tuple declared in this layer's own header, whose column names share
+    /// its member namespace (`docs/language/resources.md`).
+    keys: Option<&'a KeyTable<'a>>,
 }
 
 impl<'a> MemberCursor<'a> {
     /// The resource's own members: no parent node, nesting level 1, anchored at the
-    /// resource name.
+    /// resource name, with no key columns of their own.
     fn top(resource: &'a str) -> Self {
         Self {
             parent: None,
             depth: 1,
             container: resource,
+            namespace: LayerNamespace::RecordSlots,
+            keys: None,
         }
     }
 
-    /// The members of the group or branch just appended at ordinal `at`, anchored at
-    /// its qualified `path`, one level deeper.
-    fn below(self, at: usize, path: &'a str) -> Self {
+    /// The members of the `group` or `branch` just appended at ordinal `at`, anchored
+    /// at its qualified `path`, one level deeper.
+    fn below(self, at: usize, path: &'a str, keys: Option<&'a KeyTable<'a>>) -> Self {
         Self {
             parent: Some(at),
             depth: self.depth + 1,
             container: path,
+            namespace: self.namespace.below(keys.is_some()),
+            keys,
         }
     }
 }

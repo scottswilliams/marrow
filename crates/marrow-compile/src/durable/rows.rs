@@ -11,7 +11,9 @@ use std::ops::Range;
 
 use marrow_image::bounds;
 use marrow_project::FileIdentity;
-use marrow_syntax::{IndexDecl, KeyParam, ResourceDecl, SourceSpan, StoreDecl, TypeExpr};
+use marrow_syntax::{
+    IndexDecl, KeyParam, ResourceDecl, ResourceMember, SourceSpan, StoreDecl, TypeExpr,
+};
 
 use crate::analysis::FileRef;
 use crate::decl::{Binding, DeclarationIndexDrift};
@@ -388,4 +390,183 @@ impl<'a> KeyTable<'a> {
     pub(super) fn identity_path(&self, row: &KeyRow<'a>) -> String {
         format!("{}.{}", self.owner.anchor(), row.name)
     }
+
+    /// This tuple's columns as rows of the member namespace they share at their
+    /// layer, so the namespace reads the columns through their owner rather than
+    /// through a second reading of the declaration.
+    fn namespace_rows(&self) -> impl Iterator<Item = LayerMemberRow<'a>> + '_ {
+        self.rows.iter().map(|row| LayerMemberRow {
+            name: row.name,
+            name_span: row.name_span,
+            kind: LayerMemberKind::KeyColumn,
+        })
+    }
+}
+
+/// Which reader owns the name collisions in one layer of a resource's member
+/// namespace.
+///
+/// A layer's fields, `group`s, `branch`es and key columns share one namespace
+/// (`docs/language/resources.md`), but two readers see that layer and neither sees
+/// all of it: the type layer materializes the resource's value, so it reaches every
+/// member except a keyed `branch`, and the durable walk is the only reader a branch
+/// reaches at all. Naming the half that is the walk's own is what keeps every
+/// collision refused exactly once — a walk that refused the whole layer would report
+/// every top-level field collision a second time.
+#[derive(Clone, Copy)]
+pub(super) enum LayerNamespace {
+    /// The resource's own members, whose record slots the type layer guards. Only a
+    /// pair the materialized record never holds is the walk's: one naming a branch.
+    RecordSlots,
+    /// A top-level unkeyed `group`'s body, whose leaf ledger the type layer guards
+    /// whole, keyed and unkeyed members alike.
+    GroupLeaves,
+    /// A layer at or below a keyed `branch`, which the materialized record never
+    /// reads. Every collision in it is the walk's.
+    Branch,
+    /// A `store` root's key columns against the members of the resource it binds.
+    /// Those members' collisions with each other belong to the layer that declares
+    /// them, so only a pair naming one key column is this table's.
+    RootKeys,
+}
+
+impl LayerNamespace {
+    /// The namespace of the body of one member of this layer, keyed or not.
+    pub(super) fn below(self, keyed: bool) -> Self {
+        match (self, keyed) {
+            (Self::RecordSlots, false) => Self::GroupLeaves,
+            _ => Self::Branch,
+        }
+    }
+}
+
+/// What one row of a layer's namespace was declared as, which is what a later
+/// declaration colliding with it is told.
+#[derive(Clone, Copy, PartialEq)]
+enum LayerMemberKind {
+    /// A field or an unkeyed `group`: a slot of the materialized record.
+    Member,
+    /// A keyed `branch`: a durable-graph placement the materialized record omits.
+    Branch,
+    /// A key column of this layer's own header, or of the root bound to it.
+    KeyColumn,
+}
+
+impl LayerMemberKind {
+    /// What a collision calls a declaration of this kind.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Member | Self::Branch => "a member",
+            Self::KeyColumn => "a key column",
+        }
+    }
+}
+
+/// One name occupying a slot of one layer's member namespace.
+struct LayerMemberRow<'a> {
+    name: &'a str,
+    name_span: SourceSpan,
+    kind: LayerMemberKind,
+}
+
+/// One layer's member namespace, taken once in declaration order.
+///
+/// The layer is the unit because that is what the namespace is: a member addresses
+/// its siblings by simple name, so two siblings of one name have no unambiguous
+/// address, while the same name at two different layers addresses two paths.
+pub(super) struct LayerTable<'a> {
+    owner: &'a str,
+    namespace: LayerNamespace,
+    rows: Vec<LayerMemberRow<'a>>,
+}
+
+impl<'a> LayerTable<'a> {
+    /// A resource's own layer, or the body of one `group` or keyed `branch`: the
+    /// layer's own key columns are declared in its header, ahead of the members that
+    /// share their namespace.
+    pub(super) fn take(
+        owner: &'a str,
+        namespace: LayerNamespace,
+        keys: Option<&KeyTable<'a>>,
+        members: &'a [ResourceMember],
+    ) -> Self {
+        let columns: Vec<LayerMemberRow<'a>> = keys
+            .into_iter()
+            .flat_map(KeyTable::namespace_rows)
+            .collect();
+        Self {
+            owner,
+            namespace,
+            rows: columns.into_iter().chain(member_rows(members)).collect(),
+        }
+    }
+
+    /// A `store` root's layer: the resource's members are declared first, and the
+    /// root's key columns join their namespace from the `store` line.
+    pub(super) fn root(
+        owner: &'a str,
+        members: &'a [ResourceMember],
+        keys: &'a KeyTable<'a>,
+    ) -> Self {
+        Self {
+            owner,
+            namespace: LayerNamespace::RootKeys,
+            rows: member_rows(members).chain(keys.namespace_rows()).collect(),
+        }
+    }
+
+    /// Whether a repeat of `repeat`'s kind over a declaration of `prior`'s kind is
+    /// this reader's to refuse rather than the type layer's.
+    fn owns(&self, prior: LayerMemberKind, repeat: LayerMemberKind) -> bool {
+        let key_column = |kind| kind == LayerMemberKind::KeyColumn;
+        match self.namespace {
+            LayerNamespace::RecordSlots => {
+                prior == LayerMemberKind::Branch || repeat == LayerMemberKind::Branch
+            }
+            LayerNamespace::GroupLeaves => false,
+            // A tuple naming one column twice is refused by the tuple's own owner.
+            LayerNamespace::Branch => !(key_column(prior) && key_column(repeat)),
+            LayerNamespace::RootKeys => key_column(prior) != key_column(repeat),
+        }
+    }
+
+    /// Every declaration in this layer that repeats a name an earlier one already
+    /// took and that this reader owns, each at its own name.
+    pub(super) fn repeats(&self) -> impl Iterator<Item = (SourceSpan, String)> {
+        self.rows.iter().enumerate().filter_map(|(index, row)| {
+            let prior = self.rows[..index]
+                .iter()
+                .find(|prior| prior.name == row.name && self.owns(prior.kind, row.kind))?;
+            Some((
+                row.name_span,
+                format!(
+                    "`{}` already declares {} `{}`",
+                    self.owner,
+                    prior.kind.subject(),
+                    row.name
+                ),
+            ))
+        })
+    }
+}
+
+/// One layer's declared members in source order, a keyed `group` distinguished from
+/// the slots the materialized record holds.
+fn member_rows(members: &[ResourceMember]) -> impl Iterator<Item = LayerMemberRow<'_>> {
+    members.iter().map(|member| match member {
+        ResourceMember::Field(field) => LayerMemberRow {
+            name: &field.name,
+            name_span: field.name_span,
+            kind: LayerMemberKind::Member,
+        },
+        ResourceMember::Group(group) => LayerMemberRow {
+            name: &group.name,
+            name_span: group.name_span,
+            kind: if group.keys.is_empty() {
+                LayerMemberKind::Member
+            } else {
+                LayerMemberKind::Branch
+            },
+        },
+    })
 }
