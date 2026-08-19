@@ -854,7 +854,11 @@ fn no_declaration_builder_pushes_a_row_and_drops_the_key() {
         (("compile.rs", "?"), 2),
         (("durable.rs", "Code::CheckType"), 1),
         (("konst.rs", "Code::CheckNameConflict"), 1),
-        (("types/build.rs", "Code::CheckNameConflict"), 9),
+        // Seven, not nine: the alias table's three collision arms — a name already
+        // written as a resource, as a struct, or as an enum — are one arm over one
+        // row, so the three reports that differed only in which form they named
+        // are now one site rendering the form the row states.
+        (("types/build.rs", "Code::CheckNameConflict"), 7),
         (("types/build.rs", "Code::CheckType"), 1),
     ]);
     let found = declaration_drop_sites();
@@ -1789,4 +1793,48 @@ fn the_coordinate_ownership_gate_reads_code_and_not_prose() {
         !module.contains("stale-row window"),
         "the projection must blank doc comments; a phrase from this module's prose survived",
     );
+}
+
+/// The declare pass decides what a name is already declared as from one table.
+///
+/// Six predicates asked that question — the template-name check and the template
+/// member check in `register_type_templates`, the alias table's three collision
+/// arms, the nominal check, and the struct and enum reservations — and each
+/// answered it by scanning the project's written declaration lists again. The
+/// scans were linear in the project's declarations per checked name, and they were
+/// the reason the declare pass had to hold those lists borrowed for the whole pass
+/// rather than only for the loop that reads them.
+///
+/// The census is over production code, and it is exact in the reintroduction
+/// direction rather than a spot check: `.any(|(_, _,` is the shape every one of
+/// those scans is written in — a slice of `(FileRef, FileIdentity, &Decl)` tested
+/// for a name — so a seventh predicate written the old way fails here even though
+/// no existing site moved.
+#[test]
+fn the_declare_pass_decides_a_declared_name_from_one_table() {
+    let scans = production_occurrences(".any(|(_, _,");
+    assert!(
+        scans.is_empty(),
+        "a declare-time predicate re-scans a borrowed declaration list instead of \
+         reading the declared-name table: {scans:?}",
+    );
+
+    let types = production_code_of_module("types");
+    assert_eq!(
+        types.matches("DeclaredTypeNames::take(").count(),
+        1,
+        "the declared-name table is taken exactly once, before the first declaration \
+         is admitted; a second taking point is a second answer",
+    );
+    for reader in [
+        "declared_names.kind(",
+        "declared_names.declared(",
+        "declared_names.resource(",
+        "declared_names.concrete(",
+    ] {
+        assert!(
+            types.contains(reader),
+            "the declare pass must read the table it takes (`{reader}`)",
+        );
+    }
 }

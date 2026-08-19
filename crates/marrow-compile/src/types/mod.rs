@@ -46,6 +46,7 @@ use crate::scalar::ScalarType;
 
 mod build;
 mod decl_coords;
+mod decl_names;
 mod function_index;
 mod generation;
 pub(crate) use function_index::narrow_function_index;
@@ -60,6 +61,7 @@ use build::{
     validate_alias_targets,
 };
 use decl_coords::DeclarationCoordinates;
+use decl_names::DeclaredTypeNames;
 use metadata::{DeclaredCounts, RowDirectory, RowDirectoryGuard};
 pub(crate) use owner_txn::GenericOwnerTxn;
 use owner_txn::ProofIsolation;
@@ -3432,9 +3434,9 @@ impl TypeRegistry {
         }
     }
 
-    /// Build the registry: the alias table (duplicates, resource-name collisions,
-    /// and cycles rejected; targets pre-expanded to alias-free form and validated
-    /// against the known types), then the value types in two passes.
+    /// Build the registry: the alias table (duplicates, collisions with a declared
+    /// type name, and cycles rejected; targets pre-expanded to alias-free form and
+    /// validated against the known types), then the value types in two passes.
     ///
     /// Value types (the resource records, the dense structs, and the closed
     /// enums) are built declare-then-fill: pass one reserves every type's image
@@ -3459,9 +3461,12 @@ impl TypeRegistry {
         budget: DeclarationBudget,
         generation: GenerationBudget,
     ) -> Result<Self, BuildError> {
+        // What the project's declarations are written as, taken once before the
+        // first of them is admitted: every conflict predicate below reads this one
+        // answer instead of re-deciding what the declaration lists say.
+        let declared = DeclaredTypeNames::take(structs, enums, resources);
         let mut named = DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone());
-        let aliases_table =
-            build_alias_table(&mut named, aliases, resources, structs, enums, diagnostics)?;
+        let aliases_table = build_alias_table(&mut named, aliases, &declared, diagnostics)?;
         let mut registry = Self {
             named,
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
@@ -3478,14 +3483,7 @@ impl TypeRegistry {
             coordinates: DeclarationCoordinates::default(),
             generation,
         };
-        registry.nominals = build_nominals(
-            &mut registry,
-            nominals,
-            resources,
-            structs,
-            enums,
-            diagnostics,
-        )?;
+        registry.nominals = build_nominals(&mut registry, nominals, &declared, diagnostics)?;
 
         // A generic `struct`/`enum` (one carrying type parameters) is a template
         // monomorphized on use, not a concrete image type; the concrete declarations
@@ -3500,7 +3498,7 @@ impl TypeRegistry {
             .filter(|(_, _, decl)| decl.type_params.is_empty())
             .map(|(at, file, decl)| (*at, file.clone(), *decl))
             .collect();
-        register_type_templates(&mut registry, structs, enums, resources, diagnostics)?;
+        register_type_templates(&mut registry, structs, enums, &declared, diagnostics)?;
 
         // Pass one: reserve every value type's image index with empty members and
         // decide name conflicts. The records reserve first (image indices `0..n`),
@@ -3511,14 +3509,14 @@ impl TypeRegistry {
             draft,
             &mut registry,
             &concrete_structs,
-            resources,
+            &declared,
             diagnostics,
         )?;
         let enum_decls = declare_enums(
             draft,
             &mut registry,
             &concrete_enums,
-            resources,
+            &declared,
             diagnostics,
         )?;
 

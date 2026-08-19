@@ -75,7 +75,7 @@ pub(super) fn register_type_templates(
     registry: &mut TypeRegistry,
     structs: &[(FileRef, FileIdentity, &StructDecl)],
     enums: &[(FileRef, FileIdentity, &EnumDecl)],
-    resources: &[(FileRef, FileIdentity, &ResourceDecl)],
+    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<(), DeclareError> {
     let type_param_names =
@@ -94,15 +94,7 @@ pub(super) fn register_type_templates(
         ScalarType::from_spelling(name).is_some()
             || registry.aliases.contains_key(name)
             || registry.nominal_by_name(name).is_some()
-            || resources.iter().any(|(_, _, r)| r.name == name)
-            || structs
-                .iter()
-                .filter(|(_, _, d)| d.type_params.is_empty())
-                .any(|(_, _, d)| d.name == name)
-            || enums
-                .iter()
-                .filter(|(_, _, d)| d.type_params.is_empty())
-                .any(|(_, _, d)| d.name == name)
+            || declared_names.concrete(name)
             || registry
                 .type_templates
                 .iter()
@@ -167,15 +159,9 @@ pub(super) fn register_type_templates(
         let fields = template_struct_fields(file, decl, diagnostics, declared, &mut refusal);
         if let Some(fields) = fields.as_ref() {
             for (_, ty) in fields {
-                if let Some(row) = unknown_template_member(
-                    registry,
-                    structs,
-                    enums,
-                    resources,
-                    &decl.type_params,
-                    ty,
-                    file,
-                ) {
+                if let Some(row) =
+                    unknown_template_member(registry, declared_names, &decl.type_params, ty, file)
+                {
                     refuse_first(&mut refusal, diagnostics, declared, row);
                 }
             }
@@ -268,9 +254,7 @@ pub(super) fn register_type_templates(
                 for payload in &variant.payload {
                     if let Some(row) = unknown_template_member(
                         registry,
-                        structs,
-                        enums,
-                        resources,
+                        declared_names,
                         &decl.type_params,
                         &payload.ty,
                         file,
@@ -320,9 +304,7 @@ pub(super) fn register_type_templates(
 /// reserve, which is also what lets one template name another declared later.
 fn unknown_template_member(
     registry: &TypeRegistry,
-    structs: &[(FileRef, FileIdentity, &StructDecl)],
-    enums: &[(FileRef, FileIdentity, &EnumDecl)],
-    resources: &[(FileRef, FileIdentity, &ResourceDecl)],
+    declared_names: &DeclaredTypeNames<'_>,
     params: &[marrow_syntax::TypeParamDecl],
     ty: &TypeExpr,
     file: &FileIdentity,
@@ -332,9 +314,7 @@ fn unknown_template_member(
             || ScalarType::from_spelling(name).is_some()
             || registry.aliases.contains_key(name)
             || registry.nominal_by_name(name).is_some()
-            || resources.iter().any(|(_, _, decl)| decl.name == name)
-            || structs.iter().any(|(_, _, decl)| decl.name == name)
-            || enums.iter().any(|(_, _, decl)| decl.name == name)
+            || declared_names.declared(name)
             || registry
                 .type_templates
                 .iter()
@@ -351,7 +331,7 @@ fn unknown_template_member(
             )
         }),
         TypeExpr::Optional { inner, .. } => {
-            unknown_template_member(registry, structs, enums, resources, params, inner, file)
+            unknown_template_member(registry, declared_names, params, inner, file)
         }
         TypeExpr::Apply {
             head,
@@ -368,7 +348,7 @@ fn unknown_template_member(
                 ));
             }
             args.iter().find_map(|arg| {
-                unknown_template_member(registry, structs, enums, resources, params, arg, file)
+                unknown_template_member(registry, declared_names, params, arg, file)
             })
         }
         // An entry identity names a store root, resolved by the durable owner, and a
@@ -482,15 +462,13 @@ fn template_enum_variants(
 }
 
 /// Resolve the alias declarations to an alias-free name → target map. A
-/// duplicate alias name or a collision with a resource name is a
-/// `check.name_conflict`; an alias on a cyclic chain is a `check.recursion`
-/// and does not enter the map.
+/// duplicate alias name, or a name already written as a resource, struct, or
+/// enum, is a `check.name_conflict` naming the form it is first written as; an
+/// alias on a cyclic chain is a `check.recursion` and does not enter the map.
 pub(super) fn build_alias_table(
     named: &mut DeclarationLedger<String, NamedTypeKind>,
     aliases: &[(FileRef, FileIdentity, &AliasDecl)],
-    resources: &[(FileRef, FileIdentity, &ResourceDecl)],
-    structs: &[(FileRef, FileIdentity, &StructDecl)],
-    enums: &[(FileRef, FileIdentity, &EnumDecl)],
+    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<BTreeMap<String, TypeExpr>, DeclareError> {
     let mut raw: BTreeMap<String, TypeExpr> = BTreeMap::new();
@@ -522,33 +500,15 @@ pub(super) fn build_alias_table(
             ));
             continue;
         }
-        if resources
-            .iter()
-            .any(|(_, _, resource)| resource.name == decl.name)
-        {
+        // A name written in more than one form collides with the first of them the
+        // row reports, which is what keeps a resource-and-struct name reported as
+        // the resource it is first written as.
+        if let Some(kind) = declared_names.kind(&decl.name) {
             diagnostics.push(SourceDiagnostic::at(
                 Code::CheckNameConflict.as_str(),
                 file,
                 decl.name_span,
-                format!("`{}` is already declared as a resource", decl.name),
-            ));
-            continue;
-        }
-        if structs.iter().any(|(_, _, item)| item.name == decl.name) {
-            diagnostics.push(SourceDiagnostic::at(
-                Code::CheckNameConflict.as_str(),
-                file,
-                decl.name_span,
-                format!("`{}` is already declared as a struct", decl.name),
-            ));
-            continue;
-        }
-        if enums.iter().any(|(_, _, item)| item.name == decl.name) {
-            diagnostics.push(SourceDiagnostic::at(
-                Code::CheckNameConflict.as_str(),
-                file,
-                decl.name_span,
-                format!("`{}` is already declared as an enum", decl.name),
+                format!("`{}` is already declared as {}", decl.name, kind.subject()),
             ));
             continue;
         }
@@ -838,13 +798,10 @@ pub(super) fn validate_alias_targets(
 /// `check.type`; the capability list must draw from the closed set without
 /// repeats. A declaration with a defect is dropped whole rather than admitted
 /// half-checked.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_nominals(
     registry: &mut TypeRegistry,
     nominals: &[(FileRef, FileIdentity, &NominalDecl)],
-    resources: &[(FileRef, FileIdentity, &ResourceDecl)],
-    structs: &[(FileRef, FileIdentity, &StructDecl)],
-    enums: &[(FileRef, FileIdentity, &EnumDecl)],
+    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<NominalInfo>, DeclareError> {
     let mut built: Vec<NominalInfo> = Vec::new();
@@ -877,11 +834,7 @@ pub(super) fn build_nominals(
         // whichever of the two the compiler could admit.
         if ScalarType::from_spelling(&decl.name).is_some()
             || registry.aliases.contains_key(&decl.name)
-            || resources
-                .iter()
-                .any(|(_, _, resource)| resource.name == decl.name)
-            || structs.iter().any(|(_, _, item)| item.name == decl.name)
-            || enums.iter().any(|(_, _, item)| item.name == decl.name)
+            || declared_names.declared(&decl.name)
             || registry.named.declared(&decl.name)
         {
             diagnostics.push(SourceDiagnostic::at(
@@ -1079,7 +1032,7 @@ pub(super) fn declare_structs<'a>(
     draft: &mut DraftTxn<'_>,
     registry: &mut TypeRegistry,
     structs: &'a [(FileRef, FileIdentity, &StructDecl)],
-    resources: &[(FileRef, FileIdentity, &ResourceDecl)],
+    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<ReservedStruct<'a>>, DeclareError> {
     let mut reserved: Vec<ReservedStruct<'a>> = Vec::new();
@@ -1104,9 +1057,7 @@ pub(super) fn declare_structs<'a>(
         if ScalarType::from_spelling(&decl.name).is_some()
             || registry.aliases.contains_key(&decl.name)
             || registry.nominal_by_name(&decl.name).is_some()
-            || resources
-                .iter()
-                .any(|(_, _, resource)| resource.name == decl.name)
+            || declared_names.resource(&decl.name)
             || registry.struct_by_name(&decl.name).is_some()
         {
             diagnostics.push(SourceDiagnostic::at(
@@ -1317,7 +1268,7 @@ pub(super) fn declare_enums<'a>(
     draft: &mut DraftTxn<'_>,
     registry: &mut TypeRegistry,
     enums: &'a [(FileRef, FileIdentity, &EnumDecl)],
-    resources: &[(FileRef, FileIdentity, &ResourceDecl)],
+    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<ReservedEnum<'a>>, DeclareError> {
     let mut reserved: Vec<ReservedEnum<'a>> = Vec::new();
@@ -1343,9 +1294,7 @@ pub(super) fn declare_enums<'a>(
             || registry.aliases.contains_key(&decl.name)
             || registry.nominal_by_name(&decl.name).is_some()
             || registry.struct_by_name(&decl.name).is_some()
-            || resources
-                .iter()
-                .any(|(_, _, resource)| resource.name == decl.name)
+            || declared_names.resource(&decl.name)
             || registry.enum_by_name(&decl.name).is_some()
         {
             diagnostics.push(SourceDiagnostic::at(

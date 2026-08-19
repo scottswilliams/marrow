@@ -733,3 +733,170 @@ fn the_key_width_corpus_carries_both_tuple_subjects() {
         "the artifact must carry both key-tuple subjects",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Corpus G — declare-time name conflicts.
+// ---------------------------------------------------------------------------
+
+/// The declarations a second module collides with, plus the admitted ones a
+/// conflict must not disturb.
+const NAME_CONFLICT_MAIN: &str = r#"module main
+
+resource Ledger {
+    required label: string
+}
+
+resource Both {
+    required label: string
+}
+
+struct Both {
+    value: int
+}
+
+resource Twin {
+    required label: string
+}
+
+resource Trip {
+    required label: string
+}
+
+resource Gen {
+    required label: string
+}
+
+resource Nom {
+    required label: string
+}
+
+struct Solo {
+    value: int
+}
+
+enum Tone {
+    warm
+    cool
+}
+
+struct Kept {
+    value: int
+}
+
+struct Base {
+    value: int
+}
+"#;
+
+/// Every declare-time conflict predicate, reached from a module other than the one
+/// the colliding declaration is written in.
+///
+/// The two modules are what make the answer's scope observable. These predicates
+/// are project-wide — two modules of one project may not both write a type under
+/// the same name — so a per-module table would report nothing here while a
+/// single-module corpus kept passing. `Holder`'s `known: Kept` is the same property
+/// read the other way: a member naming a type declared in the *other* module must
+/// stay known, so a narrowed table cannot pass by reporting one row too many.
+const NAME_CONFLICT_OTHER: &str = r#"module other
+
+alias Ledger = int
+
+alias Both = int
+
+alias Solo = int
+
+alias Tone = int
+
+alias Shelf = int
+
+type Nom: int in 0..10
+
+struct Twin {
+    value: int
+}
+
+enum Trip {
+    calm
+}
+
+struct Gen<T> {
+    value: T
+}
+
+struct Base<T> {
+    value: T
+}
+
+struct Holder<T> {
+    value: T
+    known: Kept
+    missing: Absent
+}
+"#;
+
+/// The artifact this corpus reported before the declare pass read one declared-name
+/// table, captured from the pre-conversion tree and unchanged by it.
+const NAME_CONFLICT_ARTIFACT: &str = "src/other.mw:3:7 check.name_conflict `Ledger` is already declared as a resource\n\
+     src/other.mw:5:7 check.name_conflict `Both` is already declared as a resource\n\
+     src/other.mw:7:7 check.name_conflict `Solo` is already declared as a struct\n\
+     src/other.mw:9:7 check.name_conflict `Tone` is already declared as an enum\n\
+     src/other.mw:13:6 check.name_conflict `Nom` is already declared as a type\n\
+     src/other.mw:23:8 check.name_conflict `Gen` is already declared as a type\n\
+     src/other.mw:27:8 check.name_conflict `Base` is already declared as a type\n\
+     src/other.mw:34:14 check.type `Absent` does not name a known type\n\
+     src/main.mw:11:8 check.name_conflict `Both` is already declared as a type\n\
+     src/other.mw:15:8 check.name_conflict `Twin` is already declared as a type\n\
+     src/other.mw:19:6 check.name_conflict `Trip` is already declared as a type";
+
+#[test]
+fn the_name_conflict_corpus_reports_its_exact_ordered_artifact() {
+    let project = project_capture::project_with_ids(
+        &[
+            ("src/main.mw", NAME_CONFLICT_MAIN),
+            ("src/other.mw", NAME_CONFLICT_OTHER),
+        ],
+        None,
+    );
+    let diagnostics = refused(&project);
+
+    assert_eq!(
+        artifact(&diagnostics),
+        NAME_CONFLICT_ARTIFACT,
+        "the name-conflict artifact moved",
+    );
+}
+
+/// The corpus earns its name: the artifact carries one row for every declare-time
+/// conflict predicate, each of the three collision subjects the alias table renders,
+/// and the precedence between them.
+///
+/// A golden over a corpus that had quietly stopped reaching a predicate would keep
+/// passing while proving nothing about it, and one with no admitted declaration
+/// would keep passing an owner that refused every name.
+#[test]
+fn the_name_conflict_corpus_reaches_every_declare_time_predicate() {
+    for row in [
+        "`Ledger` is already declared as a resource",
+        "`Solo` is already declared as a struct",
+        "`Tone` is already declared as an enum",
+        "`Both` is already declared as a resource",
+        "`Nom` is already declared as a type",
+        "`Gen` is already declared as a type",
+        "`Twin` is already declared as a type",
+        "`Trip` is already declared as a type",
+        "`Base` is already declared as a type",
+        "`Absent` does not name a known type",
+    ] {
+        assert!(
+            NAME_CONFLICT_ARTIFACT.contains(row),
+            "the corpus no longer reaches this predicate: {row}",
+        );
+    }
+    assert!(
+        !NAME_CONFLICT_ARTIFACT.contains("`Shelf`")
+            && !NAME_CONFLICT_ARTIFACT.contains("`Kept`")
+            && !NAME_CONFLICT_ARTIFACT.contains("`Both` is already declared as a struct"),
+        "the corpus must keep admitted declarations beside the refused ones, and `Both` \
+         must report the first form it is written in rather than a later one",
+    );
+}
