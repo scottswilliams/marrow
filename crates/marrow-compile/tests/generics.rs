@@ -2172,3 +2172,51 @@ fn a_call_to_an_over_wide_generic_is_steered_to_its_refusal_and_never_reported_a
          the name was never declared: {diagnostics:#?}",
     );
 }
+
+/// A generic template whose field type is spelled as an alias, instantiated once.
+///
+/// The ready-body successor proof matches a template's *unexpanded* body against an
+/// instance's *expanded* one, so an alias-spelled field is the one shape whose two
+/// sides disagree by construction: the template holds `TypeExpr::Name("Meters")`
+/// while the instance holds the scalar the alias expands to. The matcher's alias hop
+/// is what reconciles them, and breaking it turns this program from a clean compile
+/// with image bytes into a compiler-invariant failure carrying no diagnostic at all.
+///
+/// No fixture in this workspace held that shape — the alias declarations that sit
+/// beside a generic elsewhere appear in argument position, which is expanded on both
+/// sides and never needs the hop — so the hop had no end-to-end pin and could have
+/// been broken without a single golden moving. This is that pin: compile success and
+/// the frozen encoded image, because a hop that resolved to the wrong type would
+/// still compile while writing different bytes.
+#[test]
+fn an_alias_spelled_template_field_compiles_and_freezes_its_image() {
+    let compiled = compile_ok(
+        r#"module main
+
+alias Meters = int
+
+struct Box<T> {
+    value: T
+    span: Meters
+}
+
+pub fn driver(): int {
+    const boxed = Box(value: 1, span: 2)
+    return boxed.value + boxed.span
+}
+"#,
+    );
+    let bytes = compiled.image.bytes;
+    let hex: String = marrow_image::image_id(&bytes)
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "9a7adef7bb2dc9aa5911a5c7b4c9b8e976d1c3f8a9820be2a437bd58623e9cca",
+        "the alias-spelled template field's image bytes changed; the ready-body \
+         matcher's alias hop resolves the field to a different type (encoded {} bytes)",
+        bytes.len(),
+    );
+}
