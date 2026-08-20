@@ -19,7 +19,7 @@ const IDS: &str = "marrow ids v0\n\
      id product Account d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0\n\
      id root accounts b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0\n\
      id key accounts.id c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0\n\
-     id field Account.id e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0\n\
+     id field Account.code e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0\n\
      id field Account.kind e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1\n\
      id field Account.owner e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2\n\
      id field Account.note e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3\n\
@@ -37,7 +37,7 @@ const IDS: &str = "marrow ids v0\n\
 // sparse `Option[string]` (`note`). The sparse `note` gives the cell-presence axis on
 // top of the in-band `Option` value — the three-state fixture.
 const SOURCE: &str = r#"resource Account {
-    required id: int
+    required code: int
     required kind: Access
     required owner: Name
     note: Option<string>
@@ -70,13 +70,13 @@ fn wrapNone(): Option<string> {
 
 pub fn createReader(id: int) {
     transaction {
-        ^accounts[id] = Account(id: id, kind: Access::reader, owner: ada())
+        ^accounts[id] = Account(code: id, kind: Access::reader, owner: ada())
     }
 }
 
 pub fn createAdmin(id: int) {
     transaction {
-        ^accounts[id] = Account(id: id, kind: Access::admin, owner: ada())
+        ^accounts[id] = Account(code: id, kind: Access::admin, owner: ada())
     }
 }
 
@@ -97,13 +97,13 @@ pub fn readOwner(id: int): Name? {
 
 pub fn createNoteSome(id: int, s: string) {
     transaction {
-        ^accounts[id] = Account(id: id, kind: Access::reader, owner: ada(), note: wrapSome(s))
+        ^accounts[id] = Account(code: id, kind: Access::reader, owner: ada(), note: wrapSome(s))
     }
 }
 
 pub fn createNoteNone(id: int) {
     transaction {
-        ^accounts[id] = Account(id: id, kind: Access::reader, owner: ada(), note: wrapNone())
+        ^accounts[id] = Account(code: id, kind: Access::reader, owner: ada(), note: wrapNone())
     }
 }
 

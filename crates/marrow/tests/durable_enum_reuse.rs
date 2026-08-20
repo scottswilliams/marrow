@@ -15,7 +15,7 @@ const IDS: &str = "marrow ids v0\n\
      id product Reading d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0\n\
      id root readings b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0\n\
      id key readings.id c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0\n\
-     id field Reading.id e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0\n\
+     id field Reading.code e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0\n\
      id field Reading.glucose e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1\n\
      id field Reading.lactate e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2\n\
      id sum Option[int] 60606060606060606060606060606060\n\
@@ -27,7 +27,7 @@ const IDS: &str = "marrow ids v0\n\
 // Two durable fields of the one enum type `Option<int>`: the natural shape of a wide
 // sparse resource where many optional readings share the one optional-int type.
 const SOURCE: &str = r#"resource Reading {
-    required id: int
+    required code: int
     glucose: Option<int>
     lactate: Option<int>
 }
@@ -36,7 +36,7 @@ store ^readings[id: int]: Reading
 
 pub fn recordGlucose(id: int, v: int) {
     transaction {
-        ^readings[id] = Reading(id: id, glucose: some(v))
+        ^readings[id] = Reading(code: id, glucose: some(v))
     }
 }
 "#;

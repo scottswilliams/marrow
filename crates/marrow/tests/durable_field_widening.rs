@@ -54,11 +54,11 @@ fn codes(diagnostics: &[SourceDiagnostic]) -> Vec<&str> {
     diagnostics.iter().map(|d| d.code()).collect()
 }
 
-// A resource storing every widened value kind: a plain scalar (`id`), a user enum
+// A resource storing every widened value kind: a plain scalar (`code`), a user enum
 // (`kind`), a nominal scalar (`balance`), a dense struct (`owner`), and an
 // `Option` (`note`).
 const ACCOUNT_SOURCE: &str = r#"resource Account {
-    required id: int
+    required code: int
     required kind: Access
     balance: Money
     owner: Name
@@ -94,7 +94,7 @@ const ACCOUNT_IDS: &str = "marrow ids v0\n\
      id product Account 0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\n\
      id root accounts 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\n\
      id key accounts.id 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\n\
-     id field Account.id 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
+     id field Account.code 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
      id field Account.kind 0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\n\
      id field Account.balance 10101010101010101010101010101010\n\
      id field Account.owner 11111111111111111111111111111111\n\
@@ -381,7 +381,7 @@ fn operating_on_a_widened_field_store_compiles_and_verifies() {
     // A read of a widened (enum) field is executable: it compiles, and the sealed image
     // verifies with a durable read opcode over the field-leaf site (no longer parked).
     let source = r#"resource Account {
-    required id: int
+    required code: int
     required kind: Access
 }
 
@@ -402,7 +402,7 @@ pub fn kind(id: int): Access? {
          id product Account 0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\n\
          id root accounts 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\n\
          id key accounts.id 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\n\
-         id field Account.id 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
+         id field Account.code 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
          id field Account.kind 0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\n\
          id sum Access 50505050505050505050505050505050\n\
          id member Access.reader 51515151515151515151515151515151\n\
@@ -420,7 +420,7 @@ fn a_cyclic_value_graph_through_a_durable_field_is_rejected() {
     // recursion (and independently re-rejected by the verifier's value-type cycle
     // pass), so it never enters the durable graph.
     let source = r#"resource Tree {
-    required id: int
+    required code: int
     node: Node
 }
 
@@ -451,7 +451,7 @@ fn an_index_over_a_widened_field_is_refused() {
     // executable but is not an orderable durable-key scalar, so declaring an index over
     // it is a precise `check.type` — mirroring the verifier's independent refusal.
     let source = r#"resource Account {
-    required id: int
+    required code: int
     owner: Name
 }
 
@@ -474,7 +474,7 @@ pub fn label(): string {
          id product Account 0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\n\
          id root accounts 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\n\
          id key accounts.id 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\n\
-         id field Account.id 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
+         id field Account.code 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
          id field Account.owner 11111111111111111111111111111111\n\
          id index accounts.byOwner 70707070707070707070707070707070\n\
          high-water 0\n\
@@ -492,7 +492,7 @@ fn a_collection_durable_field_is_unsupported() {
     // keyed branch), so a resource field storing one is a precise `check.unsupported`
     // rather than being admitted into the durable graph.
     let source = r#"resource Bag {
-    required id: int
+    required code: int
     items: List<int>
 }
 
@@ -524,7 +524,7 @@ pub fn label(): string {
 // These bracket bytes are a frozen ledger contract, deliberately independent of the
 // display spelling; this KAT pins them through compile + independent verify.
 const OUTCOME_SOURCE: &str = r#"resource Outcome {
-    required id: int
+    required code: int
     required result: Result<Option<int>, string>
 }
 
@@ -541,7 +541,7 @@ const OUTCOME_IDS: &str = "marrow ids v0\n\
      id product Outcome 0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\n\
      id root outcomes 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\n\
      id key outcomes.id 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\n\
-     id field Outcome.id 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
+     id field Outcome.code 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n\
      id field Outcome.result 1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\n\
      id sum Result[Option[int],string] 80808080808080808080808080808080\n\
      id member Result[Option[int],string].ok 81818181818181818181818181818181\n\

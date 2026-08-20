@@ -174,7 +174,7 @@ fn unsetting_a_durable_place_is_a_check_type_diagnostic() {
     project(
         &temp,
         r#"resource Box {
-    required id: int
+    required code: int
     note: string
 }
 
@@ -205,7 +205,7 @@ fn a_store_over_an_option_field_resource_is_identity_complete() {
     project(
         &temp,
         r#"resource Box {
-    required id: int
+    required code: int
     tag: Option<string>
 }
 

@@ -328,7 +328,7 @@ fn a_stored_resource_with_an_enum_field_is_identity_complete() {
     project(
         &temp,
         r#"resource Paint {
-    required id: int
+    required code: int
     required shade: Color
 }
 

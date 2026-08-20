@@ -1,7 +1,7 @@
 module accounts
 
 resource Account {
-    required id: int
+    required code: int
     required kind: Access
     balance: Money
     owner: Name
