@@ -66,6 +66,7 @@ fn enum_template(template_name: &str, param: &str) -> TypeTemplate {
 
 fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
     TypeRegistry {
+        admission: AdmissionDirectory::crossed(),
         spellings: fixture::table(),
         named: DeclarationLedger::new(
             DeclarationNamespace::NamedType,
@@ -1025,7 +1026,6 @@ fn wrong_family_record_targets_are_rejected_before_ready_publication() {
         type_id: struct_id,
         name: "Point".to_string(),
         fields: Vec::new(),
-        verdict: DeclarationVerdict::Accepted,
     });
 
     let mut generic_registry = test_registry(vec![
@@ -1655,7 +1655,6 @@ fn argument_targets_report_exact_private_causes_without_publication() {
         type_id: struct_id,
         name: "Point".to_string(),
         fields: Vec::new(),
-        verdict: DeclarationVerdict::Accepted,
     });
     assert_exact_target_invariant(struct_registry, struct_draft, GArg::Group(struct_id));
 

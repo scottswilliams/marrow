@@ -1303,3 +1303,106 @@ fn the_member_duplicate_corpus_reaches_every_member_namespace() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Corpus J — a name taken by a declaration refused before it reaches the table
+// its own duplicate check reads.
+// ---------------------------------------------------------------------------
+
+/// Two generic templates of one name, the first refused for repeating a type
+/// parameter.
+///
+/// The template duplicate check scans the *registered* templates, and a template
+/// refused for a defective member, a repeated type parameter, or a type-parameter
+/// list wider than the generation bound is never registered — so before the
+/// admission directory the second declaration of the name passed the check and was
+/// accepted, and the project silently held two templates called `Box` with the
+/// reader told about neither. The name is taken when it is written, not when the
+/// declaration survives, so the repeat is now reported at its own span under the
+/// prose that loop already renders.
+const TEMPLATE_REFUSED_BEFORE_REGISTRATION: &str = r#"module main
+
+struct Box<T, T> {
+    v: T
+}
+
+struct Box<U> {
+    v: U
+}
+
+fn main() {
+    return
+}
+"#;
+
+const TEMPLATE_REFUSED_BEFORE_REGISTRATION_ARTIFACT: &str = "src/main.mw:3:15 check.name_conflict type parameter `T` is already declared\n\
+     src/main.mw:7:8 check.name_conflict `Box` is already declared as a type";
+
+#[test]
+fn a_template_refused_before_registration_still_holds_its_name() {
+    let project =
+        project_capture::project(&[("src/main.mw", TEMPLATE_REFUSED_BEFORE_REGISTRATION)]);
+    assert_eq!(
+        artifact(&refused(&project)),
+        TEMPLATE_REFUSED_BEFORE_REGISTRATION_ARTIFACT,
+        "the second `Box` must be reported against the first, which was refused \
+         before it could be registered",
+    );
+}
+
+/// Two concrete enums of one name, the first refused for declaring more members
+/// than the image admits.
+///
+/// The enum duplicate check scans the *reserved* rows, and the width refusal
+/// precedes the reservation — so before the admission directory the second `Wide`
+/// passed the check, reserved a row, and was accepted. The width refusal is
+/// deliberately reported at the first declaration and the conflict at the second,
+/// which is what makes the two rows a pair rather than one cause reported twice.
+fn over_wide_enum_redeclared() -> String {
+    let mut source = String::from("module main\n\nenum Wide {\n");
+    for member in 0..=marrow_image::bounds::MAX_VARIANTS {
+        source.push_str(&format!("    m{member}\n"));
+    }
+    source.push_str("}\n\nenum Wide {\n    a\n    b\n}\n\nfn main() {\n    return\n}\n");
+    source
+}
+
+#[test]
+fn an_over_wide_enum_refused_before_reservation_still_holds_its_name() {
+    let source = over_wide_enum_redeclared();
+    let project = project_capture::project(&[("src/main.mw", source.as_str())]);
+    assert_eq!(
+        artifact(&refused(&project)),
+        "src/main.mw:3:6 check.resource_limit an enum declares 257 members; the fixed \
+         limit is 256\n\
+         src/main.mw:263:6 check.name_conflict `Wide` is already declared as a type",
+        "the second `Wide` must be reported against the first, which was refused \
+         before it could reserve its row",
+    );
+}
+
+/// The corpus earns its name: each fixture holds exactly one *admitted* declaration
+/// beside the refused pair, so a directory that refused every occurrence — or one
+/// that claimed nothing at all — cannot pass either test by reporting more or fewer
+/// rows than the two each is built to produce.
+#[test]
+fn the_pre_table_redeclaration_corpus_pairs_a_cause_with_its_conflict() {
+    assert_eq!(
+        TEMPLATE_REFUSED_BEFORE_REGISTRATION_ARTIFACT
+            .lines()
+            .count(),
+        2,
+        "the template fixture reports the first declaration's own defect and the \
+         second's conflict, and nothing else",
+    );
+    assert!(
+        TEMPLATE_REFUSED_BEFORE_REGISTRATION_ARTIFACT.contains("3:15")
+            && TEMPLATE_REFUSED_BEFORE_REGISTRATION_ARTIFACT.contains("7:8"),
+        "the two rows are reported at the two declarations, not both at one",
+    );
+    assert!(
+        over_wide_enum_redeclared().contains("enum Wide {\n    a\n    b\n}"),
+        "the width fixture's second declaration must itself be well formed, so the \
+         conflict is the only thing wrong with it",
+    );
+}

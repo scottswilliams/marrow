@@ -3,6 +3,19 @@
 //! declare-then-fill passes for structs, enums, records, and materialized groups.
 
 use super::*;
+use crate::decl::Declared;
+
+/// Settle the occurrence that claimed its name with what the ledger recorded.
+///
+/// An occurrence that lost its name settles nothing: it holds no claim, so there is
+/// no slot for it to write and no second answer for the name to carry. That is the
+/// whole of the once-written rule — it is not checked here because it is not a state
+/// a caller can express.
+fn settle_claim(admission: &mut AdmissionDirectory, admitted: NameAdmission, declared: Declared) {
+    if let NameAdmission::Winner(winner) = admitted {
+        admission.settle(winner, declared.into());
+    }
+}
 
 /// The reserved toolchain generic templates, in fixed order (`Option` then
 /// `Result`), registered before any user template. They are ordinary generic enums
@@ -80,20 +93,21 @@ pub(super) fn register_type_templates(
     registry: &mut TypeRegistry,
     structs: &[(FileRef, FileIdentity, &StructDecl)],
     enums: &[(FileRef, FileIdentity, &EnumDecl)],
-    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<(), DeclareError> {
     let name_taken = |registry: &TypeRegistry<'_>, name: &str| -> bool {
         ScalarType::from_spelling(name).is_some()
             || registry.aliases.contains_key(name)
             || registry.nominal_by_name(name).is_some()
-            || declared_names.concrete(name)
+            || registry.admission.concrete(name)
             || registry
                 .type_templates
                 .iter()
                 .any(|template| registry.spellings().matches(template.name, name))
     };
-    for (at, file, decl) in structs {
+    let struct_ids: Vec<TypeDeclId> = registry.admission.struct_ids().collect();
+    let enum_ids: Vec<TypeDeclId> = registry.admission.enum_ids().collect();
+    for ((at, file, decl), decl_id) in structs.iter().zip(struct_ids.iter().copied()) {
         if decl.type_params.is_empty() {
             continue;
         }
@@ -109,9 +123,11 @@ pub(super) fn register_type_templates(
                 declared,
                 reserved_name(file, decl.name_span, &decl.name),
             );
-            registry
+            let admitted = registry.admission.admit(decl_id);
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            settle_claim(&mut registry.admission, admitted, recorded);
             continue;
         }
         if name_taken(registry, &decl.name) {
@@ -123,6 +139,21 @@ pub(super) fn register_type_templates(
             ));
             continue;
         }
+        // The predicate above cannot see a template this pass already dropped, because
+        // a dropped template is never registered; the claim can, because it is written
+        // when the name is taken rather than when the declaration survives.
+        let winner = match registry.admission.admit(decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    decl.name_span,
+                    format!("`{}` is already declared as a type", decl.name),
+                ));
+                continue;
+            }
+        };
         // The parameter list is copied out of the declaration below, once into the
         // template's own owned list and once per member the template retains, so a
         // declaration wider than the bound is refused before any of those copies
@@ -143,16 +174,18 @@ pub(super) fn register_type_templates(
                 Some(row) => refuse_row(diagnostics, declared, row),
                 None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
             };
-            registry
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            registry.admission.settle(winner, recorded.into());
             continue;
         }
         if let Some(row) = repeated_type_param(file, &decl.type_params) {
             let refusal = refuse_row(diagnostics, declared, row);
-            registry
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            registry.admission.settle(winner, recorded.into());
             continue;
         }
         let mut refusal = None;
@@ -183,9 +216,7 @@ pub(super) fn register_type_templates(
         );
         if let Some(fields) = fields.as_ref() {
             for (_, ty) in fields {
-                if let Some(row) =
-                    unknown_template_member(registry, declared_names, &decl.type_params, ty, file)
-                {
+                if let Some(row) = unknown_template_member(registry, &decl.type_params, ty, file) {
                     refuse_first(&mut refusal, diagnostics, declared, row);
                 }
             }
@@ -198,17 +229,19 @@ pub(super) fn register_type_templates(
             // nothing declared, reported through the accumulator, so a refused
             // template always carries the cause a use is steered to.
             (_, _, _, Some(refusal)) => {
-                registry
+                let recorded = registry
                     .named
                     .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+                registry.admission.settle(winner, recorded.into());
                 continue;
             }
             _ => continue,
         };
-        registry.named.declare(
+        let recorded = registry.named.declare(
             decl.name.clone(),
             DeclarationOccurrence::Accepted(NamedTypeKind::Template),
         )?;
+        registry.admission.settle(winner, recorded.into());
         registry.type_templates.push(TypeTemplate {
             name: name_id,
             file: Some(file.clone()),
@@ -218,7 +251,7 @@ pub(super) fn register_type_templates(
             body: TemplateBody::Struct(fields.into()),
         });
     }
-    for (at, file, decl) in enums {
+    for ((at, file, decl), decl_id) in enums.iter().zip(enum_ids.iter().copied()) {
         if decl.type_params.is_empty() {
             continue;
         }
@@ -234,9 +267,11 @@ pub(super) fn register_type_templates(
                 declared,
                 reserved_name(file, decl.name_span, &decl.name),
             );
-            registry
+            let admitted = registry.admission.admit(decl_id);
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            settle_claim(&mut registry.admission, admitted, recorded);
             continue;
         }
         if name_taken(registry, &decl.name) {
@@ -248,6 +283,21 @@ pub(super) fn register_type_templates(
             ));
             continue;
         }
+        // The predicate above cannot see a template this pass already dropped, because
+        // a dropped template is never registered; the claim can, because it is written
+        // when the name is taken rather than when the declaration survives.
+        let winner = match registry.admission.admit(decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    decl.name_span,
+                    format!("`{}` is already declared as a type", decl.name),
+                ));
+                continue;
+            }
+        };
         // The parameter list is copied out of the declaration below, once into the
         // template's own owned list and once per member the template retains, so a
         // declaration wider than the bound is refused before any of those copies
@@ -268,16 +318,18 @@ pub(super) fn register_type_templates(
                 Some(row) => refuse_row(diagnostics, declared, row),
                 None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
             };
-            registry
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            registry.admission.settle(winner, recorded.into());
             continue;
         }
         if let Some(row) = repeated_type_param(file, &decl.type_params) {
             let refusal = refuse_row(diagnostics, declared, row);
-            registry
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            registry.admission.settle(winner, recorded.into());
             continue;
         }
         let mut refusal = None;
@@ -309,13 +361,9 @@ pub(super) fn register_type_templates(
         if let Some(variants) = variants.as_ref() {
             for variant in variants {
                 for payload in &variant.payload {
-                    if let Some(row) = unknown_template_member(
-                        registry,
-                        declared_names,
-                        &decl.type_params,
-                        &payload.ty,
-                        file,
-                    ) {
+                    if let Some(row) =
+                        unknown_template_member(registry, &decl.type_params, &payload.ty, file)
+                    {
                         refuse_first(&mut refusal, diagnostics, declared, row);
                     }
                 }
@@ -329,17 +377,19 @@ pub(super) fn register_type_templates(
             // nothing declared, reported through the accumulator, so a refused
             // template always carries the cause a use is steered to.
             (_, _, _, Some(refusal)) => {
-                registry
+                let recorded = registry
                     .named
                     .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+                registry.admission.settle(winner, recorded.into());
                 continue;
             }
             _ => continue,
         };
-        registry.named.declare(
+        let recorded = registry.named.declare(
             decl.name.clone(),
             DeclarationOccurrence::Accepted(NamedTypeKind::Template),
         )?;
+        registry.admission.settle(winner, recorded.into());
         registry.type_templates.push(TypeTemplate {
             name: name_id,
             file: Some(file.clone()),
@@ -363,7 +413,6 @@ pub(super) fn register_type_templates(
 /// reserve, which is also what lets one template name another declared later.
 fn unknown_template_member(
     registry: &TypeRegistry,
-    declared_names: &DeclaredTypeNames<'_>,
     params: &[marrow_syntax::TypeParamDecl],
     ty: &TypeExpr,
     file: &FileIdentity,
@@ -373,7 +422,7 @@ fn unknown_template_member(
             || ScalarType::from_spelling(name).is_some()
             || registry.aliases.contains_key(name)
             || registry.nominal_by_name(name).is_some()
-            || declared_names.declared(name)
+            || registry.admission.declared(name)
             || registry
                 .type_templates
                 .iter()
@@ -389,9 +438,7 @@ fn unknown_template_member(
                 format!("`{text}` does not name a known type"),
             )
         }),
-        TypeExpr::Optional { inner, .. } => {
-            unknown_template_member(registry, declared_names, params, inner, file)
-        }
+        TypeExpr::Optional { inner, .. } => unknown_template_member(registry, params, inner, file),
         TypeExpr::Apply {
             head,
             head_span,
@@ -406,9 +453,8 @@ fn unknown_template_member(
                     format!("`{head}` does not name a known type"),
                 ));
             }
-            args.iter().find_map(|arg| {
-                unknown_template_member(registry, declared_names, params, arg, file)
-            })
+            args.iter()
+                .find_map(|arg| unknown_template_member(registry, params, arg, file))
         }
         // An entry identity names a store root, resolved by the durable owner, and a
         // parse-recovery leaf never reaches a `!has_errors` tree.
@@ -674,6 +720,10 @@ fn template_enum_variants(
 struct RawAlias<'a> {
     declared: DeclarationSite<'a>,
     ty: TypeExpr,
+    /// The claim this occurrence took on its name. It rides on the row because the
+    /// cycle refusal below settles from the partitioned table, after the loop that
+    /// claimed has ended.
+    winner: WinnerId,
 }
 
 /// Resolve the alias declarations to an alias-free name → target map. A
@@ -683,11 +733,12 @@ struct RawAlias<'a> {
 pub(super) fn build_alias_table<'a>(
     named: &mut DeclarationLedger<String, NamedTypeKind>,
     aliases: &'a [(FileRef, FileIdentity, &'a AliasDecl)],
-    declared_names: &DeclaredTypeNames<'_>,
+    admission: &mut AdmissionDirectory,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<BTreeMap<String, TypeExpr>, DeclareError> {
+    let alias_ids: Vec<TypeDeclId> = admission.alias_ids().collect();
     let mut raw: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
-    for (at, file, decl) in aliases {
+    for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
         let declared = DeclarationSite {
             name: &decl.name,
             file,
@@ -703,7 +754,10 @@ pub(super) fn build_alias_table<'a>(
                 declared,
                 reserved_name(file, decl.name_span, &decl.name),
             );
-            named.declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            let admitted = admission.admit(decl_id);
+            let recorded =
+                named.declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            settle_claim(admission, admitted, recorded);
             continue;
         }
         if raw.contains_key(&decl.name) {
@@ -718,7 +772,7 @@ pub(super) fn build_alias_table<'a>(
         // A name written in more than one form collides with the first of them the
         // row reports, which is what keeps a resource-and-struct name reported as
         // the resource it is first written as.
-        if let Some(kind) = declared_names.kind(&decl.name) {
+        if let Some(kind) = admission.kind(&decl.name) {
             diagnostics.push(SourceDiagnostic::at(
                 Code::CheckNameConflict.as_str(),
                 file,
@@ -727,11 +781,24 @@ pub(super) fn build_alias_table<'a>(
             ));
             continue;
         }
+        let winner = match admission.admit(decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    decl.name_span,
+                    format!("an alias named `{}` is already declared", decl.name),
+                ));
+                continue;
+            }
+        };
         raw.insert(
             decl.name.clone(),
             RawAlias {
                 declared,
                 ty: ty.clone(),
+                winner,
             },
         );
     }
@@ -760,7 +827,8 @@ pub(super) fn build_alias_table<'a>(
             Code::CheckRecursion.as_str(),
             format!("alias `{name}` is part of a cyclic alias chain"),
         );
-        named.declare(name, DeclarationOccurrence::Refused(refusal))?;
+        let recorded = named.declare(name, DeclarationOccurrence::Refused(refusal))?;
+        admission.settle(row.winner, recorded.into());
     }
 
     // The survivors are acyclic; expand each target to alias-free form. Whether
@@ -930,8 +998,9 @@ pub(super) fn validate_alias_targets(
     aliases: &[(FileRef, FileIdentity, &AliasDecl)],
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<(), DeclareError> {
+    let alias_ids: Vec<TypeDeclId> = registry.admission.alias_ids().collect();
     let mut refused: Vec<String> = Vec::new();
-    for (at, file, decl) in aliases {
+    for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
         let Some(expanded) = registry.aliases.get(&decl.name) else {
             continue; // duplicate or cyclic: already reported
         };
@@ -993,7 +1062,12 @@ pub(super) fn validate_alias_targets(
             }
             None => DeclarationOccurrence::Accepted(NamedTypeKind::Alias),
         };
-        registry.named.declare(decl.name.clone(), occurrence)?;
+        // Both occurrences of a duplicated alias name reach here — each looks up the
+        // shared winner's expansion — and each reports its own row, but only the one
+        // that took the name settles it.
+        let admitted = registry.admission.admit(decl_id);
+        let recorded = registry.named.declare(decl.name.clone(), occurrence)?;
+        settle_claim(&mut registry.admission, admitted, recorded);
     }
     // A refused alias leaves the expansion table, so a use of its name stops
     // expanding to the target that could not be resolved and reaches the ledger
@@ -1015,11 +1089,11 @@ pub(super) fn validate_alias_targets(
 pub(super) fn build_nominals(
     registry: &mut TypeRegistry,
     nominals: &[(FileRef, FileIdentity, &NominalDecl)],
-    declared_names: &DeclaredTypeNames<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<NominalInfo>, DeclareError> {
+    let nominal_ids: Vec<TypeDeclId> = registry.admission.nominal_ids().collect();
     let mut built: Vec<NominalInfo> = Vec::new();
-    for (at, file, decl) in nominals {
+    for ((at, file, decl), decl_id) in nominals.iter().zip(nominal_ids.iter().copied()) {
         let declared = DeclarationSite {
             name: &decl.name,
             file,
@@ -1037,9 +1111,11 @@ pub(super) fn build_nominals(
                 declared,
                 reserved_name(file, decl.name_span, &decl.name),
             );
-            registry
+            let admitted = registry.admission.admit(decl_id);
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            settle_claim(&mut registry.admission, admitted, recorded);
             continue;
         }
         // Scalar spellings are keywords the parser already rejects as names;
@@ -1048,7 +1124,7 @@ pub(super) fn build_nominals(
         // whichever of the two the compiler could admit.
         if ScalarType::from_spelling(&decl.name).is_some()
             || registry.aliases.contains_key(&decl.name)
-            || declared_names.declared(&decl.name)
+            || registry.admission.declared(&decl.name)
             || registry.named.declared(&decl.name)
         {
             diagnostics.push(SourceDiagnostic::at(
@@ -1059,6 +1135,18 @@ pub(super) fn build_nominals(
             ));
             continue;
         }
+        let winner = match registry.admission.admit(decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    decl.name_span,
+                    format!("`{}` is already declared as a type", decl.name),
+                ));
+                continue;
+            }
+        };
         let refused = match scalar_of(&registry.expand(base)) {
             Some(ScalarType::Int) => None,
             Some(other) => Some(refuse_row(
@@ -1077,9 +1165,10 @@ pub(super) fn build_nominals(
             )),
         };
         if let Some(refusal) = refused {
-            registry
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            registry.admission.settle(winner, recorded.into());
             continue;
         }
         let interval = match nominal_interval(file, interval) {
@@ -1089,9 +1178,10 @@ pub(super) fn build_nominals(
         let (lo, hi) = match interval {
             Ok(bounds) => bounds,
             Err(refusal) => {
-                registry
+                let recorded = registry
                     .named
                     .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+                registry.admission.settle(winner, recorded.into());
                 continue;
             }
         };
@@ -1099,16 +1189,18 @@ pub(super) fn build_nominals(
             Ok(supports) => supports,
             Err(row) => {
                 let refusal = refuse_row(diagnostics, declared, *row);
-                registry
+                let recorded = registry
                     .named
                     .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+                registry.admission.settle(winner, recorded.into());
                 continue;
             }
         };
-        registry.named.declare(
+        let recorded = registry.named.declare(
             decl.name.clone(),
             DeclarationOccurrence::Accepted(NamedTypeKind::Nominal),
         )?;
+        registry.admission.settle(winner, recorded.into());
         built.push(NominalInfo {
             name: decl.name.clone(),
             lo,
@@ -1235,6 +1327,9 @@ pub(super) struct ReservedStruct<'a> {
     pub(super) at: FileRef,
     pub(super) decl: &'a StructDecl,
     pub(super) type_id: TypeId,
+    /// The claim pass one took on this name, carried so pass two settles against the
+    /// occurrence that took it rather than re-deciding which one that was.
+    pub(super) winner: WinnerId,
 }
 
 /// Pass one for the dense struct types: reserve each admitted struct's image
@@ -1245,12 +1340,11 @@ pub(super) struct ReservedStruct<'a> {
 pub(super) fn declare_structs<'a>(
     draft: &mut DraftTxn<'_>,
     registry: &mut TypeRegistry,
-    structs: &'a [(FileRef, FileIdentity, &StructDecl)],
-    declared_names: &DeclaredTypeNames<'_>,
+    structs: &'a [(TypeDeclId, FileRef, FileIdentity, &StructDecl)],
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<ReservedStruct<'a>>, DeclareError> {
     let mut reserved: Vec<ReservedStruct<'a>> = Vec::new();
-    for (at, file, decl) in structs {
+    for (decl_id, at, file, decl) in structs {
         let declared = DeclarationSite {
             name: &decl.name,
             file,
@@ -1263,15 +1357,17 @@ pub(super) fn declare_structs<'a>(
                 declared,
                 reserved_name(file, decl.name_span, &decl.name),
             );
-            registry
+            let admitted = registry.admission.admit(*decl_id);
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            settle_claim(&mut registry.admission, admitted, recorded);
             continue;
         }
         if ScalarType::from_spelling(&decl.name).is_some()
             || registry.aliases.contains_key(&decl.name)
             || registry.nominal_by_name(&decl.name).is_some()
-            || declared_names.resource(&decl.name)
+            || registry.admission.resource(&decl.name)
             || registry.struct_by_name(&decl.name).is_some()
         {
             diagnostics.push(SourceDiagnostic::at(
@@ -1282,8 +1378,21 @@ pub(super) fn declare_structs<'a>(
             ));
             continue;
         }
+        let winner = match registry.admission.admit(*decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    decl.name_span,
+                    format!("`{}` is already declared as a type", decl.name),
+                ));
+                continue;
+            }
+        };
         let name_id = draft.intern_string(&decl.name)?;
         let type_id = draft.reserve_record_type(name_id)?;
+        registry.admission.reserve_record(*decl_id, type_id);
         registry
             .coordinates
             .declare(type_id, *at, file, decl.name_span);
@@ -1291,13 +1400,13 @@ pub(super) fn declare_structs<'a>(
             type_id,
             name: decl.name.clone(),
             fields: Vec::new(),
-            verdict: DeclarationVerdict::Accepted,
         });
         reserved.push(ReservedStruct {
             file: file.clone(),
             at: *at,
             decl,
             type_id,
+            winner,
         });
     }
     Ok(reserved)
@@ -1344,15 +1453,8 @@ pub(super) fn fill_structs(
                 }
                 NamedTypeKind::Struct
             });
-        if matches!(occurrence, DeclarationOccurrence::Refused(_))
-            && let Some(info) = registry
-                .structs
-                .iter_mut()
-                .find(|info| info.type_id == item.type_id)
-        {
-            info.verdict = DeclarationVerdict::Refused;
-        }
-        registry.named.declare(item.decl.name.clone(), occurrence)?;
+        let recorded = registry.named.declare(item.decl.name.clone(), occurrence)?;
+        registry.admission.settle(item.winner, recorded.into());
     }
     Ok(())
 }
@@ -1485,6 +1587,9 @@ pub(super) struct ReservedEnum<'a> {
     pub(super) at: FileRef,
     pub(super) decl: &'a EnumDecl,
     pub(super) enum_id: EnumId,
+    /// The claim pass one took on this name, for the reason given at
+    /// [`ReservedStruct::winner`].
+    pub(super) winner: WinnerId,
 }
 
 /// Pass one for the closed flat enum types: reserve each admitted enum's image
@@ -1497,12 +1602,11 @@ pub(super) struct ReservedEnum<'a> {
 pub(super) fn declare_enums<'a>(
     draft: &mut DraftTxn<'_>,
     registry: &mut TypeRegistry,
-    enums: &'a [(FileRef, FileIdentity, &EnumDecl)],
-    declared_names: &DeclaredTypeNames<'_>,
+    enums: &'a [(TypeDeclId, FileRef, FileIdentity, &EnumDecl)],
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<ReservedEnum<'a>>, DeclareError> {
     let mut reserved: Vec<ReservedEnum<'a>> = Vec::new();
-    for (at, file, decl) in enums {
+    for (decl_id, at, file, decl) in enums {
         let declared = DeclarationSite {
             name: &decl.name,
             file,
@@ -1515,16 +1619,18 @@ pub(super) fn declare_enums<'a>(
                 declared,
                 reserved_name(file, decl.name_span, &decl.name),
             );
-            registry
+            let admitted = registry.admission.admit(*decl_id);
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            settle_claim(&mut registry.admission, admitted, recorded);
             continue;
         }
         if ScalarType::from_spelling(&decl.name).is_some()
             || registry.aliases.contains_key(&decl.name)
             || registry.nominal_by_name(&decl.name).is_some()
             || registry.struct_by_name(&decl.name).is_some()
-            || declared_names.resource(&decl.name)
+            || registry.admission.resource(&decl.name)
             || registry.enum_by_name(&decl.name).is_some()
         {
             diagnostics.push(SourceDiagnostic::at(
@@ -1535,6 +1641,21 @@ pub(super) fn declare_enums<'a>(
             ));
             continue;
         }
+        // The predicate above reads the reserved rows, which an enum refused for
+        // declaring more members than the image admits never reaches; the claim is
+        // written before that refusal, so the repeat is reported against it.
+        let winner = match registry.admission.admit(*decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckNameConflict.as_str(),
+                    file,
+                    decl.name_span,
+                    format!("`{}` is already declared as a type", decl.name),
+                ));
+                continue;
+            }
+        };
         if decl.members.len() > marrow_image::bounds::MAX_VARIANTS {
             let refusal = refuse(
                 diagnostics,
@@ -1546,24 +1667,26 @@ pub(super) fn declare_enums<'a>(
                     marrow_image::bounds::MAX_VARIANTS
                 ),
             );
-            registry
+            let recorded = registry
                 .named
                 .declare(decl.name.clone(), DeclarationOccurrence::Refused(refusal))?;
+            registry.admission.settle(winner, recorded.into());
             continue;
         }
         let name_id = draft.intern_string(&decl.name)?;
         let enum_id = draft.reserve_enum_type(name_id)?;
+        registry.admission.reserve_enum(*decl_id, enum_id);
         registry.enums.push(EnumInfo {
             enum_id,
             name: decl.name.clone(),
             variants: Vec::new(),
-            verdict: DeclarationVerdict::Accepted,
         });
         reserved.push(ReservedEnum {
             file: file.clone(),
             at: *at,
             decl,
             enum_id,
+            winner,
         });
     }
     Ok(reserved)
@@ -1608,15 +1731,8 @@ pub(super) fn fill_enums(
                 }
                 NamedTypeKind::Enum
             });
-        if matches!(occurrence, DeclarationOccurrence::Refused(_))
-            && let Some(info) = registry
-                .enums
-                .iter_mut()
-                .find(|info| info.enum_id == item.enum_id)
-        {
-            info.verdict = DeclarationVerdict::Refused;
-        }
-        registry.named.declare(item.decl.name.clone(), occurrence)?;
+        let recorded = registry.named.declare(item.decl.name.clone(), occurrence)?;
+        registry.admission.settle(item.winner, recorded.into());
     }
     Ok(())
 }
@@ -1802,8 +1918,9 @@ pub(super) fn declare_records<'a>(
     resources: &'a [(FileRef, FileIdentity, &ResourceDecl)],
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<(FileRef, FileIdentity, &'a ResourceDecl)>, DeclareError> {
+    let resource_ids: Vec<TypeDeclId> = registry.admission.resource_ids().collect();
     let mut survivors = Vec::new();
-    for (at, file, resource) in resources {
+    for ((at, file, resource), decl_id) in resources.iter().zip(resource_ids.iter().copied()) {
         let declared = DeclarationSite {
             name: &resource.name,
             file,
@@ -1816,10 +1933,12 @@ pub(super) fn declare_records<'a>(
                 declared,
                 reserved_name(file, resource.name_span, &resource.name),
             );
-            registry.named.declare(
+            let admitted = registry.admission.admit(decl_id);
+            let recorded = registry.named.declare(
                 resource.name.clone(),
                 DeclarationOccurrence::Refused(refusal),
             )?;
+            settle_claim(&mut registry.admission, admitted, recorded);
             continue;
         }
         // Two resources of the same name have no unambiguous record identity, so a
@@ -1837,8 +1956,21 @@ pub(super) fn declare_records<'a>(
             ));
             continue;
         }
+        let winner = match registry.admission.admit(decl_id) {
+            NameAdmission::Winner(winner) => winner,
+            NameAdmission::Conflict => {
+                diagnostics.push(SourceDiagnostic::at(
+                    Code::CheckType.as_str(),
+                    file,
+                    resource.name_span,
+                    format!("`{}` is already declared as a resource", resource.name),
+                ));
+                continue;
+            }
+        };
         let name_id = draft.intern_string(&resource.name)?;
         let type_id = draft.reserve_record_type(name_id)?;
+        registry.admission.reserve_record(decl_id, type_id);
         registry
             .coordinates
             .declare(type_id, *at, file, resource.name_span);
@@ -1848,10 +1980,11 @@ pub(super) fn declare_records<'a>(
             fields: Vec::new(),
             groups: Vec::new(),
         });
-        registry.named.declare(
+        let recorded = registry.named.declare(
             resource.name.clone(),
             DeclarationOccurrence::Accepted(NamedTypeKind::Resource),
         )?;
+        registry.admission.settle(winner, recorded.into());
         survivors.push((*at, file.clone(), *resource));
     }
     Ok(survivors)

@@ -175,6 +175,19 @@ impl ModuleScopedName {
     }
 }
 
+/// What a ledger recorded for one declaration, as the declaring pass needs it back.
+///
+/// The refusal id is minted inside the ledger, so a pass that must record the
+/// refusal elsewhere — the settlement table, which answers whether a reserved
+/// physical row still resolves — could not otherwise name the cause it just
+/// declared. A repeat of an already-refused key answers with the *first* refusal's
+/// id, which is the one every steer resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Declared {
+    Accepted,
+    Refused(DeclarationRefusalId),
+}
+
 /// A `Copy` handle to one refused declaration, valid only in the ledger that
 /// minted it. Refusal causes travel through `ResolveRefusal` as this id so that
 /// no owned bytes enter the monomorphization cache.
@@ -188,6 +201,15 @@ impl DeclarationRefusalId {
     /// The ledger that answers this id.
     pub(crate) fn namespace(self) -> DeclarationNamespace {
         self.namespace
+    }
+
+    /// A handle addressing no live refusal, for a gate that needs a payload rather
+    /// than a resolvable cause. Never reachable from production: an id a ledger did
+    /// not mint answers nothing, which is the drift [`DeclarationLedger::refusal`]
+    /// reports.
+    #[cfg(test)]
+    pub(crate) fn detached(namespace: DeclarationNamespace, index: u32) -> Self {
+        Self { namespace, index }
     }
 }
 
@@ -676,22 +698,26 @@ impl<K: Ord + Clone, T> DeclarationLedger<K, T> {
         &mut self,
         key: K,
         occurrence: DeclarationOccurrence<T>,
-    ) -> Result<(), DeclareError> {
+    ) -> Result<Declared, DeclareError> {
         let position = self.occurrences.len();
-        let occurrence = match occurrence {
+        let (occurrence, declared) = match occurrence {
             DeclarationOccurrence::Accepted(value) => {
                 self.index.entry(key.clone()).or_insert(KeyOccurrences {
                     first: Selected::Accepted(position),
                     refused: None,
                 });
-                DeclarationOccurrence::Accepted(value)
+                (DeclarationOccurrence::Accepted(value), Declared::Accepted)
             }
             // A further refusal of a key already refused merges into the first: the
             // count rises, no second name is retained, no bytes are charged, and no
-            // second occurrence is recorded.
+            // second occurrence is recorded. The *first* refusal's id is what the
+            // caller is handed back, because that is the one a steer resolves.
             DeclarationOccurrence::Refused(summary) => {
                 match self.index.get(&key).and_then(|entry| entry.refused) {
-                    Some(id) => return self.merge_refusal(id, summary),
+                    Some(id) => {
+                        self.merge_refusal(id, summary)?;
+                        return Ok(Declared::Refused(id));
+                    }
                     None => {
                         self.budget.charge(summary.retained_owned_bytes())?;
                         let mut summary = summary;
@@ -708,13 +734,16 @@ impl<K: Ord + Clone, T> DeclarationLedger<K, T> {
                                 first: Selected::Refused(id),
                                 refused: Some(id),
                             });
-                        DeclarationOccurrence::Refused(summary)
+                        (
+                            DeclarationOccurrence::Refused(summary),
+                            Declared::Refused(id),
+                        )
                     }
                 }
             }
         };
         self.occurrences.push((key, occurrence));
-        Ok(())
+        Ok(declared)
     }
 
     /// Fold a further refusal of an already-refused key into the summary `id`
@@ -1117,7 +1146,7 @@ mod tests {
             let key = format!("{wide}{declared}");
             let summary = refused(&key, &mut diagnostics);
             match ledger.declare(key, DeclarationOccurrence::Refused(summary)) {
-                Ok(()) => declared += 1,
+                Ok(_) => declared += 1,
                 Err(DeclareError::LedgerFull(DeclarationLedgerFull)) => break,
                 Err(other) => panic!("expected the ceiling, got {other:?}"),
             }

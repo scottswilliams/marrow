@@ -463,6 +463,22 @@ fn no_phase_runs_on_an_empty_diagnostic_set() {
 const PROFILE_GUARD_ALLOWLIST: &[(&str, &str)] = &[
     ("analysis.rs", "debug_assert!("),
     ("analysis/facts.rs", "debug_assert!("),
+    // The admission directory's five. Three are pure reads of state both profiles
+    // hold — the kind a reservation is written against, and that a winner's
+    // settlement slot is still `Pending`. The two `reserved_once` sites read a
+    // value the *unconditional* statement above them produced, so the reservation
+    // is written in both profiles and only the complaint is conditional.
+    ("types/admission.rs", "debug_assert!("),
+    ("types/admission.rs", "debug_assert!("),
+    ("types/admission.rs", "debug_assert!("),
+    (
+        "types/admission.rs",
+        "debug_assert!(reserved_once,                                          );",
+    ),
+    (
+        "types/admission.rs",
+        "debug_assert!(reserved_once,                                          );",
+    ),
     (
         "types/metadata.rs",
         "debug_assert!(scratch.seen_rows[index]);",
@@ -860,12 +876,19 @@ fn no_declaration_builder_pushes_a_row_and_drops_the_key() {
         (("compile.rs", "?"), 2),
         (("durable.rs", "Code::CheckType"), 1),
         (("konst.rs", "Code::CheckNameConflict"), 1),
-        // Seven, not nine: the alias table's three collision arms — a name already
-        // written as a resource, as a struct, or as an enum — are one arm over one
-        // row, so the three reports that differed only in which form they named
-        // are now one site rendering the form the row states.
-        (("types/build.rs", "Code::CheckNameConflict"), 7),
-        (("types/build.rs", "Code::CheckType"), 1),
+        // Thirteen: seven arms that report a name an earlier *admitted* declaration
+        // already holds — the alias table's three collision arms are one arm over
+        // one row, so the three reports that differed only in which form they named
+        // are one site rendering the form the row states — beside the six claim
+        // arms, one per declare loop, that report a name an earlier *written*
+        // occurrence took. The claim arms are the same category: the name stays
+        // answerable through the occurrence that took it, so neither can fabricate
+        // an absence, and settling a second time against one name is not a state
+        // the claim can express.
+        (("types/build.rs", "Code::CheckNameConflict"), 13),
+        // Two: a second resource of one name, reported by the records table and by
+        // the claim the first resource took.
+        (("types/build.rs", "Code::CheckType"), 2),
     ]);
     let found = declaration_drop_sites();
     let mut shapes: BTreeMap<(&str, &str), usize> = BTreeMap::new();
@@ -907,8 +930,8 @@ fn no_reserved_number_stands_for_a_refused_site() {
 /// yet. Removing a refused declaration's row leaves every such reference addressing
 /// nothing, and a dangling type argument is a `GenericInvariant` — which outranks
 /// diagnostics, so the cause reported at the declaration never reaches the reader.
-/// A refused declaration therefore keeps its row and records
-/// `DeclarationVerdict::Refused`; only the name lookups exclude it.
+/// A refused declaration therefore keeps its row and settles `Refused` against the
+/// occurrence that took its name; only the name lookups exclude it.
 #[test]
 fn no_reserved_value_type_row_is_removed_from_the_registry() {
     for shape in [
@@ -988,7 +1011,7 @@ fn unfiltered_value_type_name_lookups(code: &str) -> Vec<String> {
             }
             let head = &traversal[..head];
             let row_indexed = head.contains("[row]") || head.contains(".get(row)");
-            name_keyed && !row_indexed && !traversal.contains("verdict.is_accepted()")
+            name_keyed && !row_indexed && !traversal.contains("_is_resolvable(")
         })
         .collect()
 }
@@ -1021,7 +1044,9 @@ fn every_value_type_name_lookup_excludes_a_refused_row() {
     // filter removed from the source it scans, it must report the two owners it is
     // there to hold. A derivation that silently matched nothing would pass the
     // assertion above and fail here.
-    let unfiltered = code.replace(" && info.verdict.is_accepted()", "");
+    let unfiltered = code
+        .replace(" && self.admission.record_is_resolvable(info.type_id)", "")
+        .replace(" && self.admission.enum_is_resolvable(info.enum_id)", "");
     assert_eq!(
         unfiltered_value_type_name_lookups(&unfiltered).len(),
         2,
@@ -1030,13 +1055,22 @@ fn every_value_type_name_lookup_excludes_a_refused_row() {
         unfiltered_value_type_name_lookups(&unfiltered),
     );
 
-    for lookup in ["fn struct_by_type", "fn enum_by_id"] {
+    // Every by-id resolver, including the two the admission directory adds: an id
+    // lookup answers a reservation the compiler made, not a source spelling, so
+    // filtering one on the declaration's settlement would restore the dangling
+    // reference the reserved row exists to prevent.
+    for lookup in [
+        "fn struct_by_type",
+        "fn enum_by_id",
+        "fn decl_of_record",
+        "fn decl_of_enum",
+    ] {
         let start = code
             .find(lookup)
             .unwrap_or_else(|| panic!("{lookup} is declared in the type registry"));
         let body = &code[start..start + 200];
         assert!(
-            !body.contains("verdict"),
+            !body.contains("verdict") && !body.contains("is_resolvable"),
             "{lookup} resolves a reserved id, including one a later pass refused; \
              filtering it would restore the dangling reference: {body}",
         );
@@ -1062,7 +1096,8 @@ fn the_value_type_lookup_classifier_catches_a_new_unfiltered_scan() {
     let filtered = "fn static_struct_by_name(&self, name: &str) -> Option<&StructInfo> {\n\
                     \x20   self.structs\n\
                     \x20       .iter()\n\
-                    \x20       .find(|info| info.name == name && info.verdict.is_accepted())\n\
+                    \x20       .find(|info| info.name == name \
+                    && self.admission.record_is_resolvable(info.type_id))\n\
                     }\n";
     assert!(unfiltered_value_type_name_lookups(filtered).is_empty());
 
@@ -1832,20 +1867,20 @@ fn the_declare_pass_decides_a_declared_name_from_one_table() {
 
     let types = production_code_of_module("types");
     assert_eq!(
-        types.matches("DeclaredTypeNames::take(").count(),
+        types.matches("AdmissionDirectory::take(").count(),
         1,
-        "the declared-name table is taken exactly once, before the first declaration \
+        "the admission directory is taken exactly once, before the first declaration \
          is admitted; a second taking point is a second answer",
     );
     for reader in [
-        "declared_names.kind(",
-        "declared_names.declared(",
-        "declared_names.resource(",
-        "declared_names.concrete(",
+        "admission.kind(",
+        "admission.declared(",
+        "admission.resource(",
+        "admission.concrete(",
     ] {
         assert!(
             types.contains(reader),
-            "the declare pass must read the table it takes (`{reader}`)",
+            "the declare pass must read the directory it takes (`{reader}`)",
         );
     }
 }

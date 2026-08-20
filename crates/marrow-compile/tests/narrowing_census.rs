@@ -661,6 +661,17 @@ const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
         "types/spelling.rs",
         ".push(u32::try_from(row).map_err(|_| SpellingRefusal::Coordinate)?);",
     ),
+    // The admission directory's occurrence domain, adjudicated the same way: a
+    // written declaration past the u32 occurrence domain mints no identity and the
+    // list simply ends there, and the minted-unit ceiling — one charge per written
+    // declaration, checked before the row it pays for — refuses at its own located
+    // diagnostic four thousand times sooner than the domain does. The narrowing is
+    // the belt beside that brace, and it discards rather than truncating.
+    (
+        "marrow-compile",
+        "types/admission.rs",
+        "let at = u32::try_from(at).ok()?;",
+    ),
     (
         "marrow-image",
         "demand.rs",

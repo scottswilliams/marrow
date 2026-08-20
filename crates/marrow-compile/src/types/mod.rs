@@ -44,26 +44,28 @@ use crate::decl::{
 use crate::diag::{BoundedDiagnostics, DiagnosticCollector, SourceDiagnostic};
 use crate::scalar::ScalarType;
 
+mod admission;
 mod build;
 mod decl_coords;
-mod decl_names;
 mod function_index;
 mod generation;
 pub(crate) use function_index::narrow_function_index;
-pub(crate) use generation::{BodyKey, GenerationBudget, GenerationSite, LowerPass};
+pub(crate) use generation::{
+    BodyKey, GenerationBudget, GenerationCrossed, GenerationSite, LowerPass,
+};
 mod metadata;
 mod owner_txn;
 mod render;
 mod spelling;
 pub(crate) use spelling::{CompilerSpellingId, CompilerSpellings, Spelling, SpellingRefusal};
 
+use admission::{AdmissionDirectory, NameAdmission, TypeDeclId, WinnerId};
 use build::{
     build_alias_table, build_nominals, declare_enums, declare_records, declare_structs, fill_enums,
     fill_records, fill_structs, register_type_templates, reserved_templates,
     validate_alias_targets,
 };
 use decl_coords::DeclarationCoordinates;
-use decl_names::DeclaredTypeNames;
 use metadata::{DeclaredCounts, RowDirectory, RowDirectoryGuard};
 pub(crate) use owner_txn::GenericOwnerTxn;
 use owner_txn::ProofIsolation;
@@ -1165,37 +1167,11 @@ pub(crate) struct StructInfo {
     pub(crate) type_id: TypeId,
     pub(crate) name: String,
     pub(crate) fields: Vec<FieldInfo>,
-    pub(crate) verdict: DeclarationVerdict,
 }
 
 impl StructInfo {
     pub(crate) fn field(&self, name: &str) -> Option<(u16, &FieldInfo)> {
         field_index(&self.fields, name)
-    }
-}
-
-/// What pass two decided about a value type whose image index pass one already
-/// reserved.
-///
-/// Pass one reserves an id before any body is resolved, so a reference minted by an
-/// earlier fill pass binds that reservation — the verdict the later pass will reach
-/// does not exist yet. Dropping a refused declaration's row would leave every such
-/// reference addressing nothing, and a dangling type argument is a
-/// [`GenericInvariant`], which outranks the diagnostics: the cause reported at the
-/// declaration never reaches the reader. So the refused row stays in place and
-/// records its verdict instead. `Refused` means exactly *not in the accepted set*:
-/// no name resolves to it, no construction or match binds it, and its body is
-/// empty — but its reserved id still addresses a declaration this project wrote and
-/// the compiler refused, whose cause the named-type ledger holds under its name.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DeclarationVerdict {
-    Accepted,
-    Refused,
-}
-
-impl DeclarationVerdict {
-    pub(crate) fn is_accepted(self) -> bool {
-        matches!(self, Self::Accepted)
     }
 }
 
@@ -1223,7 +1199,6 @@ pub(crate) struct EnumInfo {
     pub(crate) enum_id: EnumId,
     pub(crate) name: String,
     pub(crate) variants: Vec<VariantInfo>,
-    pub(crate) verdict: DeclarationVerdict,
 }
 
 impl EnumInfo {
@@ -1315,6 +1290,10 @@ pub(crate) struct TypeRegistry<'src> {
     /// is a coordinate into source the compiler never copied, and the snapshot
     /// outlives every tree.
     spellings: CompilerSpellings<'src>,
+    /// Every type-shaped declaration the project writes, keyed by written
+    /// occurrence: what each name is written as, which occurrence took it, the
+    /// physical row each reserved, and what each settled as.
+    admission: AdmissionDirectory,
     /// Every declared type name in one namespace, accepted or refused.
     ///
     /// The kind-specific tables below stay the authority for what an *accepted*
@@ -1395,6 +1374,7 @@ impl<'src> TypeRegistry<'src> {
     pub(crate) fn empty(budget: DeclarationBudget) -> Self {
         Self {
             spellings: CompilerSpellings::new(Vec::new(), GenerationBudget::default()),
+            admission: AdmissionDirectory::crossed(),
             named: DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone()),
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
             aliases: BTreeMap::new(),
@@ -3287,7 +3267,7 @@ impl<'src> TypeRegistry<'src> {
     pub(crate) fn struct_by_name(&self, name: &str) -> Option<&StructInfo> {
         self.structs
             .iter()
-            .find(|info| info.name == name && info.verdict.is_accepted())
+            .find(|info| info.name == name && self.admission.record_is_resolvable(info.type_id))
     }
 
     pub(crate) fn struct_by_type(&self, ty: TypeId) -> Option<&StructInfo> {
@@ -3299,7 +3279,7 @@ impl<'src> TypeRegistry<'src> {
     pub(crate) fn enum_by_name(&self, name: &str) -> Option<&EnumInfo> {
         self.enums
             .iter()
-            .find(|info| info.name == name && info.verdict.is_accepted())
+            .find(|info| info.name == name && self.admission.enum_is_resolvable(info.enum_id))
     }
 
     pub(crate) fn enum_by_id(&self, id: EnumId) -> Option<&EnumInfo> {
@@ -3513,12 +3493,26 @@ impl<'src> TypeRegistry<'src> {
     ) -> Result<Self, BuildError> {
         // What the project's declarations are written as, taken once before the
         // first of them is admitted: every conflict predicate below reads this one
-        // answer instead of re-deciding what the declaration lists say.
-        let declared = DeclaredTypeNames::take(structs, enums, resources);
+        // answer instead of re-deciding what the declaration lists say. Intake is
+        // charged, so a project that writes more declarations than the generation
+        // bound admits stops here with nothing admitted; the located crossing row
+        // belongs to the budget and this phase's own terminal reports it.
+        let mut admission = match AdmissionDirectory::take(
+            aliases,
+            nominals,
+            structs,
+            enums,
+            resources,
+            &generation,
+        ) {
+            Ok(admission) => admission,
+            Err(GenerationCrossed(_)) => AdmissionDirectory::crossed(),
+        };
         let mut named = DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone());
-        let aliases_table = build_alias_table(&mut named, aliases, &declared, diagnostics)?;
+        let aliases_table = build_alias_table(&mut named, aliases, &mut admission, diagnostics)?;
         let mut registry = Self {
             spellings: CompilerSpellings::new(sources, generation.clone()),
+            admission,
             named,
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
             aliases: aliases_table,
@@ -3534,42 +3528,36 @@ impl<'src> TypeRegistry<'src> {
             coordinates: DeclarationCoordinates::default(),
             generation,
         };
-        registry.nominals = build_nominals(&mut registry, nominals, &declared, diagnostics)?;
+        registry.nominals = build_nominals(&mut registry, nominals, diagnostics)?;
 
         // A generic `struct`/`enum` (one carrying type parameters) is a template
         // monomorphized on use, not a concrete image type; the concrete declarations
         // are declared-then-filled below, the templates registered aside.
-        let concrete_structs: Vec<(FileRef, FileIdentity, &StructDecl)> = structs
+        //
+        // Each concrete declaration carries the identity its written occurrence was
+        // minted, because the filtered list is no longer positionally the list the
+        // directory walked.
+        let concrete_structs: Vec<(TypeDeclId, FileRef, FileIdentity, &StructDecl)> = structs
             .iter()
-            .filter(|(_, _, decl)| decl.type_params.is_empty())
-            .map(|(at, file, decl)| (*at, file.clone(), *decl))
+            .zip(registry.admission.struct_ids())
+            .filter(|((_, _, decl), _)| decl.type_params.is_empty())
+            .map(|((at, file, decl), id)| (id, *at, file.clone(), *decl))
             .collect();
-        let concrete_enums: Vec<(FileRef, FileIdentity, &EnumDecl)> = enums
+        let concrete_enums: Vec<(TypeDeclId, FileRef, FileIdentity, &EnumDecl)> = enums
             .iter()
-            .filter(|(_, _, decl)| decl.type_params.is_empty())
-            .map(|(at, file, decl)| (*at, file.clone(), *decl))
+            .zip(registry.admission.enum_ids())
+            .filter(|((_, _, decl), _)| decl.type_params.is_empty())
+            .map(|((at, file, decl), id)| (id, *at, file.clone(), *decl))
             .collect();
-        register_type_templates(&mut registry, structs, enums, &declared, diagnostics)?;
+        register_type_templates(&mut registry, structs, enums, diagnostics)?;
 
         // Pass one: reserve every value type's image index with empty members and
         // decide name conflicts. The records reserve first (image indices `0..n`),
         // so a project's durable root and sites keep the same record index whether
         // or not dense structs are also declared.
         let record_decls = declare_records(draft, &mut registry, resources, diagnostics)?;
-        let struct_decls = declare_structs(
-            draft,
-            &mut registry,
-            &concrete_structs,
-            &declared,
-            diagnostics,
-        )?;
-        let enum_decls = declare_enums(
-            draft,
-            &mut registry,
-            &concrete_enums,
-            &declared,
-            diagnostics,
-        )?;
+        let struct_decls = declare_structs(draft, &mut registry, &concrete_structs, diagnostics)?;
+        let enum_decls = declare_enums(draft, &mut registry, &concrete_enums, diagnostics)?;
 
         // Pass two: resolve and fill each definition's members against the full
         // registry, monomorphizing any generic field type on first use. Each pass
@@ -3844,7 +3832,7 @@ pub(crate) fn reject_value_cycles(
         // A refused struct has an empty body and so lies on no cycle, but it is also
         // not a declaration this pass speaks for: its own cause was already reported
         // at its declaration.
-        if !info.verdict.is_accepted() {
+        if !registry.admission.record_is_resolvable(info.type_id) {
             continue;
         }
         if let Some(path) = graph.cycle_through(ValueNode::Record(info.type_id)) {

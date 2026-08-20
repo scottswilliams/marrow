@@ -84,6 +84,7 @@ fn ordered(outcome: GenericDiagnostics) -> Vec<SourceDiagnostic> {
 
 fn registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
     TypeRegistry {
+        admission: AdmissionDirectory::crossed(),
         spellings: fixture::table(),
         named: DeclarationLedger::new(
             DeclarationNamespace::NamedType,
@@ -325,7 +326,6 @@ fn add_declared_struct(
         type_id,
         name: name.to_string(),
         fields: field_infos,
-        verdict: DeclarationVerdict::Accepted,
     });
     type_id
 }
@@ -1278,7 +1278,6 @@ fn metadata_rejects_generic_ids_owned_by_declared_types() {
         enum_id: declared_enum,
         name: "PlainChoice".to_string(),
         variants: Vec::new(),
-        verdict: DeclarationVerdict::Accepted,
     });
     enum_registry
         .mint_type_instance(
