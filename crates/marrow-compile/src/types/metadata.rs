@@ -808,7 +808,7 @@ impl TypeMetadataView<'_> {
             READY_BODY_MATCH_VISITS.with(|count| count.set(count.get() + 1));
             match expected {
                 TypeExpr::Name { text, .. } => {
-                    if let Some(expanded) = self.registry.aliases.get(text) {
+                    if let Some(expanded) = self.registry.aliases.get(text).map(|row| &row.ty) {
                         pending.push((expanded, actual));
                         continue;
                     }

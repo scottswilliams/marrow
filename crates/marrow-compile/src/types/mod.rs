@@ -61,9 +61,9 @@ pub(crate) use spelling::{CompilerSpellingId, CompilerSpellings, Spelling, Spell
 
 use admission::{AdmissionDirectory, NameAdmission, TypeDeclId, WinnerId};
 use build::{
-    build_alias_table, build_nominals, declare_enums, declare_records, declare_structs, fill_enums,
-    fill_records, fill_structs, register_type_templates, reserved_templates,
-    validate_alias_targets,
+    ExpandedAlias, build_alias_table, build_nominals, declare_enums, declare_records,
+    declare_structs, fill_enums, fill_records, fill_structs, register_type_templates,
+    reserved_templates, validate_alias_targets,
 };
 use decl_coords::DeclarationCoordinates;
 use metadata::{DeclaredCounts, RowDirectory, RowDirectoryGuard};
@@ -1312,9 +1312,10 @@ pub(crate) struct TypeRegistry<'src> {
     /// compiler refused answers `Refused` at the lookups that would otherwise
     /// report the record as having no such field.
     members: DeclarationLedger<MemberKey, FieldInfo>,
-    /// `alias name -> alias-free expanded target`. Cyclic aliases are reported
-    /// at build and never enter this map.
-    aliases: BTreeMap<String, TypeExpr>,
+    /// `alias name -> alias-free expanded target, plus the coordinate its terminal
+    /// was written at`. Cyclic aliases are reported at build and never enter this
+    /// map.
+    aliases: BTreeMap<String, ExpandedAlias>,
     nominals: Vec<NominalInfo>,
     structs: Vec<StructInfo>,
     enums: Vec<EnumInfo>,
@@ -3441,7 +3442,7 @@ impl<'src> TypeRegistry<'src> {
     pub(crate) fn expand(&self, ty: &TypeExpr) -> TypeExpr {
         match ty {
             TypeExpr::Name { text, .. } => match self.aliases.get(text) {
-                Some(target) => target.clone(),
+                Some(row) => row.ty.clone(),
                 None => ty.clone(),
             },
             TypeExpr::Optional { inner, span } => TypeExpr::Optional {

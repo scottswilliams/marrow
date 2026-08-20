@@ -188,14 +188,26 @@ pub(crate) struct Spelling<'a> {
 }
 
 impl<'a> Spelling<'a> {
-    /// The normalized bytes, streamed. This is the one view: hashing, equality, and
-    /// rendering all read it, so no two of them can disagree about what a spelling
-    /// says.
+    /// Whether the view drops `ch`.
+    ///
+    /// The single predicate. The module header states that every id projects through
+    /// exactly one byte view; a second copy of this test is how that invariant stops
+    /// being true without anything failing, because each copy renders correctly on
+    /// its own and only the disagreement between them is a defect.
+    fn filtered(ch: char) -> bool {
+        ch.is_whitespace()
+    }
+
+    /// The normalized characters, streamed. Every other projection is defined over
+    /// this one, so hashing, equality, and rendering cannot disagree about what a
+    /// spelling says.
+    fn chars(self) -> impl Iterator<Item = char> + 'a {
+        self.raw.chars().filter(|ch| !Self::filtered(*ch))
+    }
+
+    /// The normalized bytes, streamed.
     pub(crate) fn bytes(self) -> impl Iterator<Item = u8> + 'a {
-        self.raw
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .flat_map(CharBytes::of)
+        self.chars().flat_map(CharBytes::of)
     }
 
     /// Whether this spelling's normalized content equals `other`'s.
@@ -205,8 +217,8 @@ impl<'a> Spelling<'a> {
 
     /// The normalized content as a string, borrowed when nothing was filtered.
     pub(crate) fn render(self) -> Cow<'a, str> {
-        if self.raw.chars().any(char::is_whitespace) {
-            Cow::Owned(self.raw.chars().filter(|ch| !ch.is_whitespace()).collect())
+        if self.raw.chars().any(Self::filtered) {
+            Cow::Owned(self.chars().collect())
         } else {
             Cow::Borrowed(self.raw)
         }
@@ -225,7 +237,7 @@ impl<'a> Spelling<'a> {
 
 impl std::fmt::Display for Spelling<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for ch in self.raw.chars().filter(|ch| !ch.is_whitespace()) {
+        for ch in self.chars() {
             write!(f, "{ch}")?;
         }
         Ok(())
@@ -354,6 +366,24 @@ impl<'src> CompilerSpellings<'src> {
                     .unwrap_or_default();
                 Spelling { raw }
             }
+        }
+    }
+
+    /// The bytes written at `span` in `file`, projected through the normalized view
+    /// and **without interning**.
+    ///
+    /// The reader for a coordinate captured somewhere the compiler must not mint: a
+    /// spelling row charges a minted unit against the generation budget, and a
+    /// crossing decides which declaration is refused, so interning at a new place or
+    /// in a new order changes which diagnostic a program near the budget reports.
+    /// A caller that only needs to *render* what a reader wrote pays nothing here.
+    ///
+    /// An unsliceable coordinate answers the empty view, which is
+    /// [`Self::spelling`]'s own answer for a row it cannot address; a second answer
+    /// to that question would be a second house rule.
+    pub(crate) fn written(&self, file: FileRef, span: SourceSpan) -> Spelling<'_> {
+        Spelling {
+            raw: self.slice(file, span).unwrap_or_default(),
         }
     }
 

@@ -726,6 +726,42 @@ struct RawAlias<'a> {
     winner: WinnerId,
 }
 
+/// Where the terminal of an alias expansion was written: the file and the span of
+/// the occurrence the chain actually bottoms out at.
+///
+/// Raw and uninterned, deliberately. A spelling row charges a minted unit against
+/// the generation budget, and which declaration crosses that budget decides which
+/// diagnostic a program near it reports — so interning during alias expansion would
+/// move bytes under generation pressure without changing a single line of the
+/// program. The coordinate is interned, or merely read, only when a consumer needs
+/// the bytes.
+///
+/// This is a coordinate, never a spelling: the same terminal reached through two
+/// different chains is the same bytes but is not the same fact about either chain.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TerminalCoordinate {
+    pub(super) at: FileRef,
+    pub(super) span: SourceSpan,
+}
+
+/// The coefficient the accounting of record prices, as a per-alias delta on the
+/// existing table. `SourceSpan` is two `usize`s and two `u32`s at 8-byte alignment,
+/// so adding a `FileRef` rounds the pair to 32 rather than packing to 28.
+const _: () = assert!(size_of::<TerminalCoordinate>() == 32);
+
+/// One alias's finished target: the alias-free expansion, and the coordinate its
+/// terminal was written at.
+///
+/// The two halves answer different questions and neither substitutes for the other.
+/// The expansion says what the alias *denotes*, and its spans point wherever the
+/// chain's last hop happened to be written. The coordinate says what the reader
+/// *wrote* at the end of that chain, which is the text a diagnostic about an
+/// unresolvable target must render.
+pub(super) struct ExpandedAlias {
+    pub(super) ty: TypeExpr,
+    pub(super) terminal: TerminalCoordinate,
+}
+
 /// Resolve the alias declarations to an alias-free name → target map. A
 /// duplicate alias name, or a name already written as a resource, struct, or
 /// enum, is a `check.name_conflict` naming the form it is first written as; an
@@ -735,7 +771,7 @@ pub(super) fn build_alias_table<'a>(
     aliases: &'a [(FileRef, FileIdentity, &'a AliasDecl)],
     admission: &mut AdmissionDirectory,
     diagnostics: &mut DiagnosticCollector,
-) -> Result<BTreeMap<String, TypeExpr>, DeclareError> {
+) -> Result<BTreeMap<String, ExpandedAlias>, DeclareError> {
     let alias_ids: Vec<TypeDeclId> = admission.alias_ids().collect();
     let mut raw: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
     for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
@@ -834,9 +870,12 @@ pub(super) fn build_alias_table<'a>(
     // The survivors are acyclic; expand each target to alias-free form. Whether
     // each one is accepted or refused is settled by `validate_alias_targets`, which
     // is where an alias over an unknown target is reported.
-    let expanded: BTreeMap<String, TypeExpr> = acyclic
+    let expanded: BTreeMap<String, ExpandedAlias> = acyclic
         .iter()
-        .map(|(name, row)| (name.clone(), expand_in(&acyclic, &row.ty)))
+        .map(|(name, row)| {
+            let (ty, terminal) = expand_in(&acyclic, &row.ty, row.declared.at);
+            (name.clone(), ExpandedAlias { ty, terminal })
+        })
         .collect();
     Ok(expanded)
 }
@@ -963,29 +1002,75 @@ fn referenced_names<'t>(ty: &'t TypeExpr, visit: &mut impl FnMut(&'t str)) {
 }
 
 /// Expand a target over an acyclic raw table (build-time twin of
-/// [`TypeRegistry::expand`], which reads the finished alias-free map).
-fn expand_in(table: &BTreeMap<String, RawAlias<'_>>, ty: &TypeExpr) -> TypeExpr {
+/// [`TypeRegistry::expand`], which reads the finished alias-free map), carrying the
+/// coordinate of the terminal the expansion bottoms out at.
+///
+/// `here` is the file the expression currently being walked was written in. It is
+/// not derivable from the expression: no [`TypeExpr`] variant carries file identity,
+/// and this walk crosses files — the `Name` arm below descends into a *target*
+/// written wherever the alias it names was declared, while the spans it copies are
+/// verbatim. Threading the file down is what keeps the terminal's `(file, span)` a
+/// pair that addresses real bytes rather than the using alias's file at the defining
+/// alias's offsets.
+fn expand_in(
+    table: &BTreeMap<String, RawAlias<'_>>,
+    ty: &TypeExpr,
+    here: FileRef,
+) -> (TypeExpr, TerminalCoordinate) {
     match ty {
-        TypeExpr::Name { text, .. } => match table.get(text) {
-            Some(row) => expand_in(table, &row.ty),
-            None => ty.clone(),
+        // The hop. The file context becomes the defining alias's, because that is
+        // where `row.ty`'s spans were written.
+        TypeExpr::Name { text, span, .. } => match table.get(text) {
+            Some(row) => expand_in(table, &row.ty, row.declared.at),
+            None => (
+                ty.clone(),
+                TerminalCoordinate {
+                    at: here,
+                    span: *span,
+                },
+            ),
         },
-        TypeExpr::Optional { inner, span } => TypeExpr::Optional {
-            inner: Box::new(expand_in(table, inner)),
-            span: *span,
-        },
+        // The peel at `validate_alias_targets` reads the *inner* of an optional
+        // target, so the terminal must be the inner's for the two to agree.
+        TypeExpr::Optional { inner, span } => {
+            let (inner, terminal) = expand_in(table, inner, here);
+            (
+                TypeExpr::Optional {
+                    inner: Box::new(inner),
+                    span: *span,
+                },
+                terminal,
+            )
+        }
+        // An applied form is its own terminal: it is never a name a chain bottoms
+        // out at, and its arguments are alternatives rather than a continuation.
         TypeExpr::Apply {
             head,
             head_span,
             args,
             span,
-        } => TypeExpr::Apply {
-            head: head.clone(),
-            head_span: *head_span,
-            args: args.iter().map(|arg| expand_in(table, arg)).collect(),
-            span: *span,
-        },
-        TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => ty.clone(),
+        } => (
+            TypeExpr::Apply {
+                head: head.clone(),
+                head_span: *head_span,
+                args: args
+                    .iter()
+                    .map(|arg| expand_in(table, arg, here).0)
+                    .collect(),
+                span: *span,
+            },
+            TerminalCoordinate {
+                at: here,
+                span: *span,
+            },
+        ),
+        TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => (
+            ty.clone(),
+            TerminalCoordinate {
+                at: here,
+                span: ty.span(),
+            },
+        ),
     }
 }
 
@@ -1001,9 +1086,11 @@ pub(super) fn validate_alias_targets(
     let alias_ids: Vec<TypeDeclId> = registry.admission.alias_ids().collect();
     let mut refused: Vec<String> = Vec::new();
     for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
-        let Some(expanded) = registry.aliases.get(&decl.name) else {
+        let Some(row) = registry.aliases.get(&decl.name) else {
             continue; // duplicate or cyclic: already reported
         };
+        let expanded = &row.ty;
+        let terminal = row.terminal;
         let declared = DeclarationSite {
             name: &decl.name,
             file,
@@ -1034,11 +1121,22 @@ pub(super) fn validate_alias_targets(
                             declared,
                             declaration_refused(file, decl.span, summary),
                         ),
+                        // The target text is rendered from the coordinate the
+                        // terminal was *written* at, projected through the one
+                        // normalized spelling view — not from the expansion's own
+                        // `text`, which is a parser-normalized copy and therefore a
+                        // second answer to the question of what a name looks like.
+                        // Reading it here costs nothing: the view borrows retained
+                        // source and mints no row.
                         Binding::Accepted(_) | Binding::Absent => refuse(
                             diagnostics,
                             declared,
                             Code::CheckType.as_str(),
-                            format!("alias `{}` does not name a known type: `{text}`", decl.name),
+                            format!(
+                                "alias `{}` does not name a known type: `{}`",
+                                decl.name,
+                                registry.spellings.written(terminal.at, terminal.span)
+                            ),
                         ),
                     })
                 } else {

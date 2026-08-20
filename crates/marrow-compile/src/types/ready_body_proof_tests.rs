@@ -1,8 +1,10 @@
 //! The ready-body proof and matcher family, sharing the instantiation-state
 //! fixtures through `super::*`.
 
+use super::build::{ExpandedAlias, TerminalCoordinate};
 use super::spelling::fixture;
 use super::*;
+use crate::analysis::FileRef;
 
 #[test]
 fn ready_body_proof_is_exact_selective_and_allows_ready_back_edges() {
@@ -317,7 +319,18 @@ fn ready_body_matcher_visits_deep_borrowed_template_once_per_node() {
 #[test]
 fn ready_body_matcher_preserves_alias_precedence_over_template_parameters() {
     let mut alias = BTreeMap::new();
-    alias.insert("Alias".to_string(), name("int"));
+    // The matcher reads the expansion only; the terminal coordinate rides on the
+    // row for the diagnostic path and is a fixture default here.
+    alias.insert(
+        "Alias".to_string(),
+        ExpandedAlias {
+            ty: name("int"),
+            terminal: TerminalCoordinate {
+                at: FileRef::admitted(0),
+                span: SourceSpan::default(),
+            },
+        },
+    );
     let mut alias_template = template("AliasBox", vec![("value", name("Alias"))]);
     alias_template.type_params = vec![(fixture::spelling_id("Alias"), None)];
     let mut registry = registry(vec![alias_template]);
