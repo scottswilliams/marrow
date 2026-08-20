@@ -361,3 +361,119 @@ fn one_allocation_backs_every_occurrence_of_a_name() {
         "the index key is that same allocation"
     );
 }
+
+/// The owned-name payload of one directory: the bytes of its unique names, summed.
+///
+/// Unique, not written: the index key and every occurrence row share one allocation,
+/// so a name written ten times contributes its bytes once. That sharing is what the
+/// bound below rests on, and it is proved separately above.
+fn owned_name_bytes(directory: &AdmissionDirectory) -> usize {
+    directory.rows.keys().map(|name| name.len()).sum()
+}
+
+/// A project whose declaration names are long enough that charging them per
+/// occurrence would already have made the admission kind the costliest thing the
+/// compiler mints.
+///
+/// The margin between the per-unit coefficient and the value-shape node it competes
+/// with is 132 bytes, so a corpus whose average name exceeds that is the case where
+/// per-unit name charging and aggregate name bounding give different answers. These
+/// names are 192 bytes each, half as long again as the margin, so the case does not
+/// rest on a byte either way. The third declaration repeats the second's name, so the
+/// payload is two names against three occurrences.
+const LONG_NAMES: &str = "module main
+
+struct AveryLongDeclarationNameWrittenOutInFullSoThatItsBytesExceedTheGreedyMarginBetweenThisKindAndTheValueShapeNodeTheMintRegionsMaximizerSaturatesByAComfortableDistanceRatherThanByOneByteNumberOne {
+    v: int
+}
+
+struct AveryLongDeclarationNameWrittenOutInFullSoThatItsBytesExceedTheGreedyMarginBetweenThisKindAndTheValueShapeNodeTheMintRegionsMaximizerSaturatesByAComfortableDistanceRatherThanByOneByteNumberTwo {
+    v: int
+}
+
+struct AveryLongDeclarationNameWrittenOutInFullSoThatItsBytesExceedTheGreedyMarginBetweenThisKindAndTheValueShapeNodeTheMintRegionsMaximizerSaturatesByAComfortableDistanceRatherThanByOneByteNumberTwo {
+    v: int
+}
+";
+
+/// The bytes a name costs are counted once per unique name, not once per occurrence.
+///
+/// The KAT half of the measurement: `TWO_OF_EACH` writes six declarations under five
+/// distinct names — `S` twice — so the payload is the five names' bytes and not the
+/// six occurrences'. Without this a measurement that silently counted occurrences
+/// would still satisfy every bound below, because occurrences are the larger figure.
+#[test]
+fn the_owned_name_payload_counts_each_unique_name_once() {
+    let directory = directory_over(TWO_OF_EACH);
+    assert_eq!(
+        directory.directory.len(),
+        6,
+        "six written occurrences, `S` among them twice"
+    );
+    assert_eq!(directory.rows.len(), 5, "five distinct names");
+    assert_eq!(
+        owned_name_bytes(&directory),
+        5,
+        "`R`, `S`, `E`, `A` and `N` are one byte each, and `S` is written twice"
+    );
+}
+
+/// The owned-name payload is bounded in aggregate by the source it was sliced from,
+/// and the per-occurrence coefficient stays below the kind it competes with.
+///
+/// This is the one place the accounting's greedy argument is load-bearing. Every
+/// other new row is a fixed width, so the maximizer allocates the admission kind
+/// nothing as long as its per-unit coefficient stays under the 276-byte value-shape
+/// node. A name has no width bound — `bounds.rs` carries none — so if names were
+/// charged per occurrence the coefficient would carry an average name length and
+/// would overtake the value-shape node as soon as that average passed the margin.
+/// They are not: each unique name is a distinct, non-overlapping slice of some source
+/// file, so the whole payload is bounded by a term the accounting already holds.
+///
+/// `LONG_NAMES` is the case that tells the two readings apart. Its names are far past
+/// the margin, so a per-occurrence charge would already have displaced the maximizer;
+/// the aggregate bound still holds, and holds by construction rather than by size.
+#[test]
+fn the_owned_name_payload_is_bounded_by_its_source() {
+    // The coefficient, derived from the widths this file pins rather than from the
+    // accounting document: the directory row and the settlement row are both
+    // element-growing vectors, which reserve up to three times their live bytes, and
+    // each unique name adds one index row plus one `Rc` header.
+    const GROWTH: usize = 3;
+    const RC_HEADER: usize = 16;
+    const VALUE_SHAPE_NODE: usize = 276;
+    let per_occurrence = GROWTH * (size_of::<AdmittedDecl>() + size_of::<BindingSettlement>());
+    let per_unique_name = size_of::<DeclaredName>() + RC_HEADER;
+    // Worst case is one unique name per occurrence, which is what makes the two
+    // coefficients addable.
+    let per_unit = per_occurrence + per_unique_name;
+    assert_eq!(per_unit, 144);
+    assert!(
+        per_unit < VALUE_SHAPE_NODE,
+        "the admission kind must not displace the value-shape node the mint region's \
+         maximizer saturates: {per_unit} against {VALUE_SHAPE_NODE}",
+    );
+
+    for source in [TWO_OF_EACH, LONG_NAMES] {
+        let directory = directory_over(source);
+        let payload = owned_name_bytes(&directory);
+        assert!(
+            payload <= source.len(),
+            "each unique name is a distinct slice of the source, so the payload cannot \
+             exceed it: {payload} against {}",
+            source.len(),
+        );
+    }
+
+    // The discriminating half: on this corpus a per-occurrence charge would already
+    // have carried an average name past the margin, so the aggregate bound is doing
+    // real work rather than being satisfied by small fixtures.
+    let long = directory_over(LONG_NAMES);
+    let average_name = owned_name_bytes(&long) / long.rows.len();
+    assert!(
+        average_name > VALUE_SHAPE_NODE - per_unit,
+        "the long-name corpus must exceed the greedy margin, or it proves nothing: \
+         {average_name} against {}",
+        VALUE_SHAPE_NODE - per_unit,
+    );
+}
