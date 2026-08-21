@@ -26,7 +26,7 @@ use std::rc::Rc;
 use marrow_codes::Code;
 use marrow_image::{
     CollTypeId, CollectionTypeDef, DraftTxn, EnumId, FieldDef, ImageType, RecordTypeDef, Scalar,
-    TypeId, VariantDef,
+    StrId, TypeId, VariantDef,
 };
 use marrow_project::FileIdentity;
 use marrow_syntax::{
@@ -49,6 +49,7 @@ mod build;
 mod decl_coords;
 mod function_index;
 mod generation;
+mod intern;
 pub(crate) use function_index::narrow_function_index;
 pub(crate) use generation::{
     BodyKey, GenerationBudget, GenerationCrossed, GenerationSite, LowerPass,
@@ -56,13 +57,24 @@ pub(crate) use generation::{
 mod metadata;
 mod owner_txn;
 mod render;
+mod resolve;
+mod shape;
+use resolve::NamedShape;
+pub(crate) use resolve::ShapeProjection;
 mod spelling;
+use intern::{AliasRows, Interner};
+pub(crate) use intern::{InternRefusal, ParamEnv};
+pub(crate) use shape::ShapeId;
+use shape::{AliasRow, AnchorId, ChildSpan, Shape, ShapeArena, ShapeHead, UnsupportedShape};
 pub(crate) use spelling::{CompilerSpellingId, CompilerSpellings, Spelling, SpellingRefusal};
 
-use admission::{AdmissionDirectory, NameAdmission, TypeDeclId, WinnerId};
+use admission::{
+    AdmissionDirectory, BindingSettlement, DeclarationBinding, NameAdmission, TypeDeclId, WinnerId,
+};
 use build::{
-    ExpandedAlias, build_alias_table, build_nominals, declare_enums, declare_records,
-    declare_structs, fill_enums, fill_records, fill_structs, register_type_templates,
+    ExpandedAlias, RESERVED_PREFIX_UNITS, TerminalCoordinate, build_alias_table, build_nominals,
+    declare_enums, declare_records, declare_structs, fill_enums, fill_records, fill_structs,
+    fill_template_bodies, intern_alias_rows, intern_reserved_prefix, register_type_templates,
     reserved_templates, validate_alias_targets,
 };
 use decl_coords::DeclarationCoordinates;
@@ -431,6 +443,24 @@ impl From<GenericInvariant> for ResolveError {
     }
 }
 
+/// A normalization that could not complete is a resolution that could not complete.
+///
+/// A generation crossing is the shared `Limit` refusal every other charged owner
+/// reports, so the located row stays the budget's; the exhausted domains are
+/// coherence failures and take the invariant arm.
+impl From<InternRefusal> for ResolveError {
+    fn from(refusal: InternRefusal) -> Self {
+        match refusal {
+            InternRefusal::Spelling(SpellingRefusal::Generation) => {
+                Self::Refusal(ResolveRefusal::Limit)
+            }
+            InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena => {
+                Self::Invariant(GenericInvariant::Normalization)
+            }
+        }
+    }
+}
+
 impl From<DeclarationIndexDrift> for ResolveError {
     fn from(drift: DeclarationIndexDrift) -> Self {
         Self::Invariant(drift.into())
@@ -493,6 +523,11 @@ pub(crate) enum GenericCacheInvariant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GenericInvariant {
     ProofClone(ProofCloneError),
+    /// A shape, anchor, or coordinate could not be appended while normalizing a
+    /// written type expression. The domains are `u32`-wide and a project that
+    /// exhausts one has crossed the generation bound many times over, so this is the
+    /// compiler disagreeing with itself rather than a property of the source.
+    Normalization,
     CacheState(GenericCacheInvariant),
     ReservedTemplateMissing(Reserved),
     TypeTemplateMissing(usize),
@@ -506,6 +541,17 @@ pub(crate) enum GenericInvariant {
         expected: TypeInstKind,
         actual: TypeInstKind,
     },
+    /// A registered template's members were read before the fill point normalized
+    /// them. Registration decides a template's kind and its member names; the member
+    /// types normalize at the fill point, and every consumer of a body runs below it,
+    /// so a read of unfilled members is those two owners disagreeing about when a
+    /// template is complete.
+    TemplateMembersUnfilled(usize),
+    /// The reserved graph did not append the exact prepaid row count, or a row of it
+    /// charged the generation budget a second time. The prefix is fixed at compile
+    /// time and paid for by one atomic debit, so either is the compiler disagreeing
+    /// with its own constant rather than a property of the program.
+    ReservedPrefixDrift,
     TypeBodyKindMismatch {
         id: TypeInstId,
         body: TypeInstKind,
@@ -610,7 +656,7 @@ pub(crate) fn is_reserved_type_name(name: &str) -> bool {
 /// machinery user generic enums use; only their names and constructor spellings
 /// (`none`/`some`/`ok`/`err`, prefix `try`) are reserved, so the lowerer recovers
 /// them from the minting template rather than a bespoke instantiation table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Reserved {
     Option,
     Result,
@@ -662,11 +708,11 @@ pub(crate) enum StructFieldProjection {
 }
 
 /// One payload leaf of a generic enum template variant: its field name and the
-/// type expression it carries (over the template's type parameters).
-#[derive(Clone)]
+/// normalized type it carries over the template's type parameters.
+#[derive(Clone, Copy)]
 struct TemplatePayload {
     name: CompilerSpellingId,
-    ty: TypeExpr,
+    ty: ShapeId,
 }
 
 /// One variant of a generic enum template: its name and named payload fields.
@@ -676,12 +722,21 @@ struct TemplateVariant {
     payload: Vec<TemplatePayload>,
 }
 
-type TemplateVariantPayload = (usize, Vec<(CompilerSpellingId, TypeExpr)>);
+/// One field of a generic struct template: its name and its normalized type.
+type TemplateField = (CompilerSpellingId, ShapeId);
+
+type TemplateVariantPayload = (usize, Vec<TemplateField>);
 pub(crate) type ResolvedEnumVariants = Vec<(String, Vec<GArg>)>;
 
 /// The member shape of a generic type template: a `struct`'s named fields or an
-/// `enum`'s variants, each carried as a type expression over the template's type
-/// parameters and substituted at instantiation.
+/// `enum`'s variants, each member's declared type normalized into the shape arena
+/// over the template's type parameters and substituted positionally at instantiation.
+///
+/// The arm is fixed where the template is registered and the entries arrive at the
+/// fill point. Registration runs before any binding a member may name is admitted, so
+/// a member cannot be normalized where its template is registered; carrying the kind
+/// on the arm rather than beside it is what keeps a template's kind and its members
+/// from being two answers that can disagree.
 ///
 /// The entries are shared rather than owned outright. A template body is fixed once the
 /// registry is built, and every fill of it must read the declared entries while minting
@@ -690,8 +745,8 @@ pub(crate) type ResolvedEnumVariants = Vec<(String, Vec<GArg>)>;
 /// per-instantiation cost of reaching a body is a refcount, not a body.
 #[derive(Clone)]
 enum TemplateBody {
-    Struct(Rc<[(CompilerSpellingId, TypeExpr)]>),
-    Enum(Rc<[TemplateVariant]>),
+    Struct(Option<Rc<[TemplateField]>>),
+    Enum(Option<Rc<[TemplateVariant]>>),
 }
 
 impl TemplateBody {
@@ -699,6 +754,32 @@ impl TemplateBody {
         match self {
             Self::Struct(_) => TypeInstKind::Struct,
             Self::Enum(_) => TypeInstKind::Enum,
+        }
+    }
+
+    /// The normalized fields of a struct template.
+    fn struct_fields(&self, template: usize) -> Result<&Rc<[TemplateField]>, GenericInvariant> {
+        match self {
+            Self::Struct(Some(fields)) => Ok(fields),
+            Self::Struct(None) => Err(GenericInvariant::TemplateMembersUnfilled(template)),
+            Self::Enum(_) => Err(GenericInvariant::TemplateKindMismatch {
+                template,
+                expected: TypeInstKind::Struct,
+                actual: TypeInstKind::Enum,
+            }),
+        }
+    }
+
+    /// The normalized variants of an enum template.
+    fn enum_variants(&self, template: usize) -> Result<&Rc<[TemplateVariant]>, GenericInvariant> {
+        match self {
+            Self::Enum(Some(variants)) => Ok(variants),
+            Self::Enum(None) => Err(GenericInvariant::TemplateMembersUnfilled(template)),
+            Self::Struct(_) => Err(GenericInvariant::TemplateKindMismatch {
+                template,
+                expected: TypeInstKind::Enum,
+                actual: TypeInstKind::Struct,
+            }),
         }
     }
 }
@@ -1316,6 +1397,19 @@ pub(crate) struct TypeRegistry<'src> {
     /// was written at`. Cyclic aliases are reported at build and never enter this
     /// map.
     aliases: BTreeMap<String, ExpandedAlias>,
+    /// What each accepted alias name denotes, and where its terminal was written.
+    ///
+    /// Written at the fill point, once every name an alias target may reference is
+    /// admitted, and evicted for the aliases validation refuses. A name declared but
+    /// not interned is absent here and present in the keyset, which is what keeps
+    /// "declared but unresolvable" from being answered as "never written".
+    alias_rows: AliasRows,
+    /// The compilation's interned shapes and occurrence anchors.
+    ///
+    /// Interior-mutable for the same reason the collection owner is: a pass holding
+    /// the registry through a shared reference normalizes an annotation on first use,
+    /// and a second arena would be a second answer to what a type expression denotes.
+    arena: RefCell<ShapeArena>,
     nominals: Vec<NominalInfo>,
     structs: Vec<StructInfo>,
     enums: Vec<EnumInfo>,
@@ -1379,6 +1473,8 @@ impl<'src> TypeRegistry<'src> {
             named: DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone()),
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
             aliases: BTreeMap::new(),
+            alias_rows: AliasRows::new(),
+            arena: RefCell::default(),
             nominals: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
@@ -1734,9 +1830,6 @@ impl<'src> TypeRegistry<'src> {
         }
     }
 
-    /// Select the compiler-owned template for one generic application. Reserved
-    /// applications resolve by their reserved identity, never by a same-spelled
-    /// user row, and both reserved templates are required to remain enums.
     pub(crate) fn application_template(&self, head: &str) -> Result<usize, ResolveError> {
         let reserved = match head {
             "Option" => Some(Reserved::Option),
@@ -1836,19 +1929,12 @@ impl<'src> TypeRegistry<'src> {
     pub(crate) fn template_struct_fields(
         &self,
         template: usize,
-    ) -> Result<Vec<(CompilerSpellingId, TypeExpr)>, GenericInvariant> {
-        let template_info = self
-            .type_templates
-            .get(template)
-            .ok_or(GenericInvariant::TypeTemplateMissing(template))?;
-        match &template_info.body {
-            TemplateBody::Struct(fields) => Ok(fields.to_vec()),
-            TemplateBody::Enum(_) => Err(GenericInvariant::TemplateKindMismatch {
-                template,
-                expected: TypeInstKind::Struct,
-                actual: TypeInstKind::Enum,
-            }),
-        }
+    ) -> Result<Vec<TemplateField>, GenericInvariant> {
+        Ok(self
+            .template_at(template)?
+            .body
+            .struct_fields(template)?
+            .to_vec())
     }
 
     /// The declared payload field names and type expressions of one variant of a
@@ -1861,186 +1947,30 @@ impl<'src> TypeRegistry<'src> {
         template: usize,
         variant: &str,
     ) -> Result<Option<TemplateVariantPayload>, GenericInvariant> {
-        let template_info = self
-            .type_templates
+        Ok(self
+            .template_at(template)?
+            .body
+            .enum_variants(template)?
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| self.spellings.matches(candidate.name, variant))
+            .map(|(index, candidate)| {
+                (
+                    index,
+                    candidate
+                        .payload
+                        .iter()
+                        .map(|field| (field.name, field.ty))
+                        .collect(),
+                )
+            }))
+    }
+
+    /// The registered template at `template`.
+    fn template_at(&self, template: usize) -> Result<&TypeTemplate, GenericInvariant> {
+        self.type_templates
             .get(template)
-            .ok_or(GenericInvariant::TypeTemplateMissing(template))?;
-        match &template_info.body {
-            TemplateBody::Enum(variants) => Ok(variants
-                .iter()
-                .enumerate()
-                .find(|(_, candidate)| self.spellings.matches(candidate.name, variant))
-                .map(|(index, candidate)| {
-                    (
-                        index,
-                        candidate
-                            .payload
-                            .iter()
-                            .map(|field| (field.name, field.ty.clone()))
-                            .collect(),
-                    )
-                })),
-            TemplateBody::Struct(_) => Err(GenericInvariant::TemplateKindMismatch {
-                template,
-                expected: TypeInstKind::Enum,
-                actual: TypeInstKind::Struct,
-            }),
-        }
-    }
-
-    /// Resolve a type annotation to a bare value type (a [`GArg`]), monomorphizing
-    /// any `Option`/`Result`/user generic application into `draft` on first use.
-    /// `None` for an optional, the resource record, or a name not yet
-    /// declared as a value type.
-    pub(crate) fn resolve_garg(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        annotation: &TypeExpr,
-        site: MintSite<'_>,
-    ) -> Result<GArg, ResolveError> {
-        self.resolve_garg_expanded(draft, &self.expand(annotation), &[], site)
-    }
-
-    /// Resolve a type expression under a substitution environment (`param name ->
-    /// concrete argument`), used when a generic template body is monomorphized. The
-    /// expression is already alias-expanded.
-    #[inline(always)]
-    fn resolve_garg_env(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        ty: &TypeExpr,
-        subst: &[(CompilerSpellingId, GArg)],
-        site: MintSite<'_>,
-    ) -> Result<GArg, ResolveError> {
-        self.resolve_garg_expanded(draft, &self.expand(ty), subst, site)
-    }
-
-    fn resolve_garg_expanded(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        ty: &TypeExpr,
-        subst: &[(CompilerSpellingId, GArg)],
-        site: MintSite<'_>,
-    ) -> Result<GArg, ResolveError> {
-        match ty {
-            TypeExpr::Name { text, .. } => self.resolve_garg_name(text, subst),
-            TypeExpr::Apply { head, args, .. } if head == "List" => {
-                self.resolve_list_garg(draft, args, subst, site)
-            }
-            TypeExpr::Apply { head, args, .. } if head == "Map" => {
-                self.resolve_map_garg(draft, args, subst, site)
-            }
-            TypeExpr::Apply { head, args, .. } => {
-                self.resolve_template_garg(draft, head, args, subst, site)
-            }
-            _ => Err(ResolveError::Refusal(ResolveRefusal::Unsupported)),
-        }
-    }
-
-    fn resolve_garg_name(
-        &self,
-        text: &str,
-        subst: &[(CompilerSpellingId, GArg)],
-    ) -> Result<GArg, ResolveError> {
-        if let Some((_, arg)) = subst
-            .iter()
-            .find(|(name, _)| self.spellings.matches(*name, text))
-        {
-            Ok(*arg)
-        } else if let Some(scalar) = ScalarType::from_spelling(text) {
-            Ok(GArg::Scalar(scalar))
-        } else if let Some((id, _)) = self.nominal_by_name(text) {
-            Ok(GArg::Nominal(id))
-        } else if let Some(info) = self.struct_by_name(text) {
-            Ok(GArg::Struct(info.type_id))
-        } else if let Some(info) = self.enum_by_name(text) {
-            Ok(GArg::Enum(info.enum_id))
-        } else {
-            // A name no table answers is either genuinely undeclared or a declaration
-            // this project refused; the ledger tells them apart. Answering
-            // `Unsupported` for both is what let a member position describe a refused
-            // sibling as a language form the beta line does not admit — the one
-            // statement the subset-gap phrase must never make.
-            Err(ResolveError::Refusal(self.unresolved_named_type(text)?))
-        }
-    }
-
-    fn resolve_list_garg(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        args: &[TypeExpr],
-        subst: &[(CompilerSpellingId, GArg)],
-        site: MintSite<'_>,
-    ) -> Result<GArg, ResolveError> {
-        let [elem] = args else {
-            return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
-        };
-        let elem = self.resolve_garg_expanded(draft, &self.expand(elem), subst, site)?;
-        Ok(GArg::Collection(self.instantiate_list(draft, elem)?))
-    }
-
-    fn resolve_map_garg(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        args: &[TypeExpr],
-        subst: &[(CompilerSpellingId, GArg)],
-        site: MintSite<'_>,
-    ) -> Result<GArg, ResolveError> {
-        let [key, value] = args else {
-            return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
-        };
-        let key = self.resolve_garg_expanded(draft, &self.expand(key), subst, site)?;
-        self.check_map_key_admissibility(key)?;
-        let value = self.resolve_garg_expanded(draft, &self.expand(value), subst, site)?;
-        Ok(GArg::Collection(self.instantiate_map(draft, key, value)?))
-    }
-
-    fn resolve_template_garg(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        head: &str,
-        args: &[TypeExpr],
-        subst: &[(CompilerSpellingId, GArg)],
-        site: MintSite<'_>,
-    ) -> Result<GArg, ResolveError> {
-        let template = self.application_template(head)?;
-        // The application's arguments are about to be copied into an exact-capacity
-        // vector; refusing a wider application first is what keeps an argument list
-        // no declaration may carry from costing its own width here.
-        self.generation
-            .check_generic_params(args.len(), site.into())
-            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
-        let mut resolved = Vec::with_capacity(args.len());
-        for arg in args {
-            resolved.push(self.resolve_garg_expanded(draft, &self.expand(arg), subst, site)?);
-        }
-        if resolved.len() != self.type_templates[template].type_params.len() {
-            return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
-        }
-        // Concrete constraint revalidation: every resolved argument (a `Param`
-        // only reaches here in the throwaway template-check draft) must support
-        // its parameter's constraint.
-        for ((_, constraint), arg) in self.type_templates[template]
-            .type_params
-            .iter()
-            .zip(&resolved)
-        {
-            if let Some(constraint) = constraint
-                && !matches!(arg, GArg::Param(_))
-                && !arg.satisfies(*constraint)
-            {
-                // Metadata invariants dominate an ordinary constraint refusal,
-                // but the successful mint path performs this same preflight and
-                // must not rebuild it here.
-                self.validate_type_arguments(&resolved)?;
-                return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
-            }
-        }
-        self.mint_type_instance(draft, template, &resolved, site)
-            .map(|id| match id {
-                TypeInstId::Record(ty) => GArg::Struct(ty),
-                TypeInstId::Enum(id) => GArg::Enum(id),
-            })
+            .ok_or(GenericInvariant::TypeTemplateMissing(template))
     }
 
     /// Validate one instantiation key and resolve any existing row without keeping
@@ -2377,186 +2307,6 @@ impl<'src> TypeRegistry<'src> {
         }
         generics.fill_stack.pop();
         Ok(generics.fill_stack.is_empty())
-    }
-
-    /// Resolve a reserved type instantiation's members under its argument
-    /// substitution, writing the image record/enum fields and returning the resolved
-    /// body. A member refusal returns its typed `Unsupported` or `Limit` variant for
-    /// outermost dependency settlement.
-    fn fill_type_body(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        template: usize,
-        id: TypeInstId,
-        args: &[GArg],
-        site: MintSite<'_>,
-    ) -> Result<InstBody, ResolveError> {
-        let template_info = self.template_for_args(template, args)?;
-        let body_kind = template_info.body.kind();
-        if id.kind() != body_kind {
-            return Err(ResolveError::Invariant(
-                GenericInvariant::TypeBodyKindMismatch {
-                    id,
-                    body: body_kind,
-                },
-            ));
-        }
-        match body_kind {
-            TypeInstKind::Struct => self.fill_struct_type_body(draft, template, id, args, site),
-            TypeInstKind::Enum => self.fill_enum_type_body(draft, template, id, args, site),
-        }
-    }
-
-    fn fill_struct_type_body(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        template: usize,
-        id: TypeInstId,
-        args: &[GArg],
-        site: MintSite<'_>,
-    ) -> Result<InstBody, ResolveError> {
-        let (subst, fields) = {
-            let template_info = self.template_for_args(template, args)?;
-            let subst: Vec<(CompilerSpellingId, GArg)> = template_info
-                .type_params
-                .iter()
-                .map(|(name, _)| *name)
-                .zip(args.iter().copied())
-                .collect();
-            let TemplateBody::Struct(fields) = &template_info.body else {
-                return Err(GenericInvariant::TypeBodyKindMismatch {
-                    id,
-                    body: TypeInstKind::Enum,
-                }
-                .into());
-            };
-            // A handle, not a borrow: resolving a field mints through the exclusively
-            // held registry, which no live read of a template may cross. Resource bound:
-            // zero declaration entries per instantiation, counted where a copy would
-            // happen, because an aggregate resident figure attributes no single term and
-            // the divergent struct corpus stops on the 256-deep mint bound rather than
-            // the 4096-wide count. `a_fill_copies_no_template_body_entries` pins it.
-            let fields = Rc::clone(fields);
-            #[cfg(test)]
-            count_template_body_copy(&fields, <[(CompilerSpellingId, TypeExpr)]>::len);
-            (subst, fields)
-        };
-        let mut resolved = Vec::with_capacity(fields.len());
-        let mut defs = Vec::with_capacity(fields.len());
-        for (fname, fty) in fields.iter() {
-            let arg = self.resolve_garg_env(draft, fty, &subst, site)?;
-            let fname = self.spellings.spelling(*fname).render();
-            defs.push(FieldDef {
-                name: draft.intern_string(&fname)?,
-                ty: arg.image(),
-                required: true,
-            });
-            resolved.push((fname.into_owned(), arg));
-        }
-        let TypeInstId::Record(ty) = id else {
-            return Err(GenericInvariant::TypeBodyKindMismatch {
-                id,
-                body: TypeInstKind::Struct,
-            }
-            .into());
-        };
-        #[expect(
-            clippy::expect_used,
-            reason = "reserve-then-fill law: the row was reserved in this batch and fills exactly once"
-        )]
-        draft
-            .set_record_fields(ty, defs)
-            .expect("a reserved row fills once");
-        Ok(InstBody::Struct(resolved))
-    }
-
-    fn fill_enum_type_body(
-        &mut self,
-        draft: &mut DraftTxn<'_>,
-        template: usize,
-        id: TypeInstId,
-        args: &[GArg],
-        site: MintSite<'_>,
-    ) -> Result<InstBody, ResolveError> {
-        let (subst, variants, enum_name) = {
-            let template_info = self.template_for_args(template, args)?;
-            let subst: Vec<(CompilerSpellingId, GArg)> = template_info
-                .type_params
-                .iter()
-                .map(|(name, _)| *name)
-                .zip(args.iter().copied())
-                .collect();
-            let TemplateBody::Enum(variants) = &template_info.body else {
-                return Err(GenericInvariant::TypeBodyKindMismatch {
-                    id,
-                    body: TypeInstKind::Struct,
-                }
-                .into());
-            };
-            // Shared for the same reason as a struct fill, and counted the same way. The
-            // copy avoided here is the larger of the two bodies: `MAX_VARIANTS` variants
-            // each of `MAX_PAYLOAD_FIELDS` leaves.
-            let variants = Rc::clone(variants);
-            #[cfg(test)]
-            count_template_body_copy(&variants, variant_entries);
-            (subst, variants, template_info.name)
-        };
-        // Resolved once for the whole fill: the diagnostic below and the image
-        // interning read the same bytes, so a rejection cannot name the enum
-        // differently from the row it rejects.
-        let enum_name = self.spellings.spelling(enum_name).render().into_owned();
-        let enum_name = enum_name.as_str();
-        let mut reported = false;
-        let mut resolved = Vec::with_capacity(variants.len());
-        let mut defs = Vec::with_capacity(variants.len());
-        for variant in variants.iter() {
-            let mut payload = Vec::with_capacity(variant.payload.len());
-            let mut leaves = Vec::with_capacity(variant.payload.len());
-            for field in &variant.payload {
-                let arg = self.resolve_garg_env(draft, &field.ty, &subst, site)?;
-                // The image admits a bare scalar, record, or enum as an enum
-                // payload leaf; a collection is not a payload type. Reject at the
-                // mint so a checker-clean program can never emit an image the
-                // verifier rejects at the Table phase.
-                if let GArg::Collection(coll) = arg
-                    && !reported
-                {
-                    let variant_name = self.spellings.spelling(variant.name).render().into_owned();
-                    self.record_collection_payload_rejection(site, enum_name, &variant_name, coll);
-                    reported = true;
-                }
-                leaves.push(arg.image());
-                payload.push((
-                    self.spellings.spelling(field.name).render().into_owned(),
-                    arg,
-                ));
-            }
-            let variant_name = self.spellings.spelling(variant.name).render();
-            defs.push(VariantDef {
-                name: draft.intern_string(&variant_name)?,
-                category: false,
-                payload: leaves,
-            });
-            resolved.push(InstVariant {
-                name: variant_name.into_owned(),
-                payload,
-            });
-        }
-        let TypeInstId::Enum(enum_id) = id else {
-            return Err(GenericInvariant::TypeBodyKindMismatch {
-                id,
-                body: TypeInstKind::Enum,
-            }
-            .into());
-        };
-        #[expect(
-            clippy::expect_used,
-            reason = "reserve-then-fill law: the row was reserved in this batch and fills exactly once"
-        )]
-        draft
-            .set_enum_variants(enum_id, defs)
-            .expect("a reserved row fills once");
-        Ok(InstBody::Enum(resolved))
     }
 
     fn record_active_dependency(&self, dependency: usize) {
@@ -3434,19 +3184,117 @@ impl<'src> TypeRegistry<'src> {
         &self.nominals[id.0 as usize]
     }
 
+    /// Normalize `ty`, written in `file`, into the shape arena.
+    ///
+    /// The one door onto the arena. Every consumer of a written type annotation
+    /// reaches its denotation through this call, so there is one answer to what an
+    /// expression means and one place a name is classified.
+    pub(crate) fn intern(
+        &self,
+        ty: &TypeExpr,
+        file: FileRef,
+        env: ParamEnv<'_>,
+    ) -> Result<ShapeId, InternRefusal> {
+        self.interner(&self.alias_rows).intern(ty, file, env)
+    }
+
+    /// Normalize an alias target against the rows interned so far.
+    ///
+    /// Separate from [`Self::intern`] only in which alias rows it reads: at the fill
+    /// point the installed table is still empty and the partition is being built, so
+    /// the caller supplies the rows its dependency-first walk has written.
+    pub(super) fn intern_target(
+        &mut self,
+        ty: &TypeExpr,
+        file: FileRef,
+        rows: &AliasRows,
+    ) -> Result<ShapeId, InternRefusal> {
+        self.interner(rows).intern(ty, file, ParamEnv::default())
+    }
+
+    fn interner<'a>(&'a self, aliases: &'a AliasRows) -> Interner<'a, 'src> {
+        Interner {
+            arena: self.arena.borrow_mut(),
+            spellings: &self.spellings,
+            admission: &self.admission,
+            aliases,
+        }
+    }
+
+    /// Append one occurrence anchor at `terminal`.
+    pub(in crate::types) fn append_anchor(
+        &self,
+        shape: ShapeId,
+        terminal: TerminalCoordinate,
+    ) -> Result<AnchorId, InternRefusal> {
+        let span = self
+            .spellings
+            .push_span(terminal.span)
+            .ok_or(InternRefusal::Spelling(SpellingRefusal::Coordinate))?;
+        Ok(self
+            .arena
+            .borrow_mut()
+            .anchor_at(shape, terminal.at, span, None)?)
+    }
+
+    /// The coordinate `anchor` addresses.
+    pub(in crate::types) fn anchor_coordinate(
+        &self,
+        anchor: AnchorId,
+    ) -> Result<TerminalCoordinate, InternRefusal> {
+        let held = self
+            .arena
+            .borrow()
+            .anchor(anchor)
+            .ok_or(InternRefusal::Arena)?;
+        let span = self
+            .spellings
+            .span(held.span_row())
+            .ok_or(InternRefusal::Spelling(SpellingRefusal::Coordinate))?;
+        Ok(TerminalCoordinate {
+            at: held.file(),
+            span,
+        })
+    }
+
+    /// `FunctionAnnotationLegacyExpand` — the retained alias-expansion bridge.
+    ///
     /// The alias-free form of a type annotation: every name that is an alias is
-    /// replaced by its expanded target, structurally, so classification reads
-    /// only scalar spellings and declared type names. Diagnostics stay on the
-    /// caller's annotation span — expansion carries the alias target's spans,
-    /// which point at another declaration.
-    pub(crate) fn expand(&self, ty: &TypeExpr) -> TypeExpr {
+    /// replaced by its expanded target, structurally, so classification reads only
+    /// scalar spellings and declared type names. Diagnostics stay on the caller's
+    /// annotation span — the expansion carries the alias target's spans, which point
+    /// at another declaration.
+    ///
+    /// **Why it survives.** Every other consumer of a written annotation reaches its
+    /// denotation through [`Self::intern`], which classifies a bare name against the
+    /// enclosing declaration's interned type-parameter names. A *function* type
+    /// parameter has no interned name — nothing in the lowerer interns one — so an
+    /// annotation written under a function's type-parameter environment cannot be
+    /// normalized until that owner is cut over.
+    ///
+    /// **Callers**: exactly two, both resolving an annotation under a function
+    /// type-parameter environment — `lower::types::resolve_type` and
+    /// `lower::exprs::lower_generic_call` — plus this expansion's own two recursive
+    /// arms.
+    ///
+    /// **Isolation**: the legacy expansion is `ExpandedAlias`'s private `ty`, readable
+    /// only through `ExpandedAlias::legacy_expansion`, which this function is the only
+    /// caller of.
+    ///
+    /// **Absence test**: `absence_gates::the_legacy_alias_expansion_bridge_keeps_its_census`.
+    ///
+    /// **Deletion condition**: A5, in the same change that lands function-signature
+    /// normalization under its gated physical order and splits retained-signature
+    /// shape consumption from transient charge-free body resolution. This function,
+    /// `ExpandedAlias::legacy_expansion`, and the field behind it are deleted together.
+    pub(crate) fn function_annotation_legacy_expand(&self, ty: &TypeExpr) -> TypeExpr {
         match ty {
             TypeExpr::Name { text, .. } => match self.aliases.get(text) {
-                Some(row) => row.ty.clone(),
+                Some(row) => row.legacy_expansion().clone(),
                 None => ty.clone(),
             },
             TypeExpr::Optional { inner, span } => TypeExpr::Optional {
-                inner: Box::new(self.expand(inner)),
+                inner: Box::new(self.function_annotation_legacy_expand(inner)),
                 span: *span,
             },
             TypeExpr::Apply {
@@ -3457,7 +3305,10 @@ impl<'src> TypeRegistry<'src> {
             } => TypeExpr::Apply {
                 head: head.clone(),
                 head_span: *head_span,
-                args: args.iter().map(|arg| self.expand(arg)).collect(),
+                args: args
+                    .iter()
+                    .map(|arg| self.function_annotation_legacy_expand(arg))
+                    .collect(),
                 span: *span,
             },
             TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => ty.clone(),
@@ -3498,6 +3349,13 @@ impl<'src> TypeRegistry<'src> {
         // charged, so a project that writes more declarations than the generation
         // bound admits stops here with nothing admitted; the located crossing row
         // belongs to the budget and this phase's own terminal reports it.
+        // The reserved graph's rows, debited once and atomically before the first
+        // source mint. The toolchain's own vocabulary is fixed at compile time, so it
+        // is paid for before any declaration competes for the budget rather than
+        // charged row by row where a program near the bound would see it.
+        if !generation.debit_reserved_prefix(RESERVED_PREFIX_UNITS) {
+            return Err(BuildError::Invariant(GenericInvariant::ReservedPrefixDrift));
+        }
         let mut admission = match AdmissionDirectory::take(
             aliases,
             nominals,
@@ -3510,13 +3368,16 @@ impl<'src> TypeRegistry<'src> {
             Err(GenerationCrossed(_)) => AdmissionDirectory::crossed(),
         };
         let mut named = DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone());
-        let aliases_table = build_alias_table(&mut named, aliases, &mut admission, diagnostics)?;
+        let (aliases_table, acyclic) =
+            build_alias_table(&mut named, aliases, &mut admission, diagnostics)?;
         let mut registry = Self {
             spellings: CompilerSpellings::new(sources, generation.clone()),
             admission,
             named,
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
             aliases: aliases_table,
+            alias_rows: AliasRows::new(),
+            arena: RefCell::default(),
             nominals: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
@@ -3529,7 +3390,8 @@ impl<'src> TypeRegistry<'src> {
             coordinates: DeclarationCoordinates::default(),
             generation,
         };
-        registry.nominals = build_nominals(&mut registry, nominals, diagnostics)?;
+        intern_reserved_prefix(&mut registry)?;
+        registry.nominals = build_nominals(&mut registry, &acyclic, nominals, diagnostics)?;
 
         // A generic `struct`/`enum` (one carrying type parameters) is a template
         // monomorphized on use, not a concrete image type; the concrete declarations
@@ -3550,7 +3412,7 @@ impl<'src> TypeRegistry<'src> {
             .filter(|((_, _, decl), _)| decl.type_params.is_empty())
             .map(|((at, file, decl), id)| (id, *at, file.clone(), *decl))
             .collect();
-        register_type_templates(&mut registry, structs, enums, diagnostics)?;
+        let pending_bodies = register_type_templates(&mut registry, structs, enums, diagnostics)?;
 
         // Pass one: reserve every value type's image index with empty members and
         // decide name conflicts. The records reserve first (image indices `0..n`),
@@ -3559,6 +3421,25 @@ impl<'src> TypeRegistry<'src> {
         let record_decls = declare_records(draft, &mut registry, resources, diagnostics)?;
         let struct_decls = declare_structs(draft, &mut registry, &concrete_structs, diagnostics)?;
         let enum_decls = declare_enums(draft, &mut registry, &concrete_enums, diagnostics)?;
+
+        // The fill point. Every `named`/`applied` binding an alias target or a
+        // template body may legally reference is admitted by the line above and by
+        // no later line, and no member has been resolved yet, so this is the one
+        // place a normalized shape can carry an admitted binding and still be read
+        // uniformly by every consumer below it.
+        let filled = intern_alias_rows(&mut registry, &acyclic)
+            .and_then(|()| fill_template_bodies(&mut registry, &pending_bodies));
+        match filled {
+            Ok(()) => {}
+            // A charge refusal at the fill point terminates the phase. The located
+            // crossing row already belongs to the generation budget and the
+            // compile's own terminal reports it; no consumer of the incomplete
+            // arena — fills, validation, or a settlement reader — may run first.
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation)) => return Ok(registry),
+            Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
+                return Err(BuildError::Invariant(GenericInvariant::Normalization));
+            }
+        }
 
         // Pass two: resolve and fill each definition's members against the full
         // registry, monomorphizing any generic field type on first use. Each pass

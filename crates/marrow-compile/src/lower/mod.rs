@@ -66,11 +66,11 @@ use crate::durable::{DurableRegistry, ProductBinding, RootBinding};
 use crate::konst::{ConstRegistry, ConstScalar};
 use crate::scalar::ScalarType;
 use crate::types::{
-    CollSpec, EnumVariantSelection, GArg, GenerationSite, GenericDiagnostics,
+    CollSpec, CollectionKind, EnumVariantSelection, GArg, GenerationSite, GenericDiagnostics,
     GenericInvariant as LowerInvariant, GenericOwnerTxn, MintSite, NominalId, OPTION_NONE,
     OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs, ResolveError,
-    ResolveRefusal, StaticNamedType, StructFieldProjection, SupportSet, TypeConstraint, TypeInstId,
-    TypeMetadataSession, TypeParamIndex, TypeRegistry,
+    ResolveRefusal, ShapeId, ShapeProjection, StaticNamedType, StructFieldProjection, SupportSet,
+    TypeConstraint, TypeInstId, TypeMetadataSession, TypeParamIndex, TypeRegistry,
 };
 
 /// Whether control continues past a statement or block, leaves it (via `return`,

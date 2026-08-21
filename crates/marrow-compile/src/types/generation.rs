@@ -244,9 +244,26 @@ impl GenerationBudget {
 
     /// The minted units spent so far, for a gate that must observe what an owner
     /// charged rather than infer it.
-    #[cfg(test)]
     pub(crate) fn minted_units(&self) -> u64 {
         self.0.minted.get()
+    }
+
+    /// Debit the fixed reserved prefix's rows in one atomic charge.
+    ///
+    /// Siteless by construction. The prefix is the toolchain's own vocabulary and
+    /// points at no source, so there is no coordinate a crossing here could name and
+    /// fabricating one would let a diagnostic locate a place that does not exist. It
+    /// cannot cross either: the debit is taken before any source mint and the constant
+    /// fits the bound, asserted where the constant is spelled. `false` is therefore a
+    /// compiler coherence failure, which is how the caller reports it.
+    #[must_use]
+    pub(crate) fn debit_reserved_prefix(&self, units: u64) -> bool {
+        let spent = self.0.minted.get().saturating_add(units);
+        if spent > MAX_MINTED_UNITS {
+            return false;
+        }
+        self.0.minted.set(spent);
+        true
     }
 
     /// Charge `units` of persistent minting, before the rows they pay for.

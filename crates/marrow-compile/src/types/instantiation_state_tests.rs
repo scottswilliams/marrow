@@ -8,117 +8,9 @@ use marrow_image::EnumTypeDef;
 use crate::compile::admitted;
 use marrow_syntax::{Declaration, parse_source};
 
-/// A fresh armed transaction over its own leaked owner, for fixtures that never
-/// touch the owner again.
-fn fresh_draft() -> DraftTxn<'static> {
-    let owner: &'static mut ImageDraft = Box::leak(Box::new(ImageDraft::new()));
-    admitted(owner)
-}
-
-/// The wide collection id at `index`, spelled compactly for the corpus.
-fn coll(index: u16) -> CollTypeId {
-    CollTypeId::from_index(index)
-}
-
-fn name(text: &str) -> TypeExpr {
-    TypeExpr::Name {
-        text: text.to_string(),
-        segment_spans: Vec::new(),
-        span: SourceSpan::default(),
-    }
-}
-
-fn apply(head: &str, args: Vec<TypeExpr>) -> TypeExpr {
-    TypeExpr::Apply {
-        head: head.to_string(),
-        head_span: SourceSpan::default(),
-        args,
-        span: SourceSpan::default(),
-    }
-}
-
-fn template(name: &str, fields: Vec<(&str, TypeExpr)>) -> TypeTemplate {
-    TypeTemplate {
-        name: fixture::spelling_id(name),
-        file: Some(crate::test_file_identity("src/main.mw")),
-        name_span: SourceSpan::default(),
-        reserved: None,
-        type_params: vec![(CompilerSpellingId::T, None)],
-        body: TemplateBody::Struct(
-            fields
-                .into_iter()
-                .map(|(field, ty)| (fixture::spelling_id(field), ty))
-                .collect(),
-        ),
-    }
-}
-
-fn enum_template(name: &str, payload: TypeExpr) -> TypeTemplate {
-    TypeTemplate {
-        name: fixture::spelling_id(name),
-        file: Some(crate::test_file_identity("src/main.mw")),
-        name_span: SourceSpan::default(),
-        reserved: None,
-        type_params: vec![(CompilerSpellingId::T, None)],
-        body: TemplateBody::Enum(
-            vec![TemplateVariant {
-                name: CompilerSpellingId::VALUE,
-                payload: vec![TemplatePayload {
-                    name: fixture::spelling_id("item"),
-                    ty: payload,
-                }],
-            }]
-            .into(),
-        ),
-    }
-}
-
-/// Merge a finished generic transfer into a fresh collector and read the
-/// complete ordered rows, panicking on a limited terminal (these fixtures
-/// stay far below the ceilings).
-fn ordered(outcome: GenericDiagnostics) -> Vec<SourceDiagnostic> {
-    let mut collector = DiagnosticCollector::new();
-    outcome.merge_into(&mut collector);
-    collector.finish().expect_complete()
-}
-
-fn registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
-    TypeRegistry {
-        admission: AdmissionDirectory::crossed(),
-        spellings: fixture::table(),
-        named: DeclarationLedger::new(
-            DeclarationNamespace::NamedType,
-            DeclarationBudget::default(),
-        ),
-        members: DeclarationLedger::new(
-            DeclarationNamespace::ResourceMember,
-            DeclarationBudget::default(),
-        ),
-        aliases: BTreeMap::new(),
-        nominals: Vec::new(),
-        structs: Vec::new(),
-        enums: Vec::new(),
-        records: Vec::new(),
-        type_templates: templates,
-        generics: RefCell::default(),
-        collections: RefCell::default(),
-        collection_index: RefCell::default(),
-        row_directory: RefCell::default(),
-        coordinates: DeclarationCoordinates::default(),
-        generation: crate::types::GenerationBudget::default(),
-    }
-}
-
-fn site(line: u32) -> MintSite<'static> {
-    MintSite {
-        file: crate::test_main_file_identity(),
-        span: SourceSpan {
-            line,
-            column: 9,
-            ..SourceSpan::default()
-        },
-    }
-}
+#[path = "instantiation_fixtures.rs"]
+mod instantiation_fixtures;
+use instantiation_fixtures::*;
 
 fn row<'a>(registry: &'a TypeRegistry, name: &str) -> std::cell::Ref<'a, TypeInst> {
     std::cell::Ref::map(registry.generics.borrow(), |generics| {
@@ -2134,7 +2026,7 @@ fn proof_clone_collections_borrow_conflict_fails_without_unwinding() {
 /// the dedicated Option/Result readers.
 #[test]
 fn ready_reserved_option_and_result_readers_preserve_arguments() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let option = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
@@ -2199,7 +2091,7 @@ fn ready_reserved_option_and_result_readers_preserve_arguments() {
 
 #[test]
 fn reserved_readers_require_the_fixed_member_contract_not_only_template_agreement() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let option = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(4))
@@ -2213,13 +2105,15 @@ fn reserved_readers_require_the_fixed_member_contract_not_only_template_agreemen
         .position(|inst| inst.id == TypeInstId::Enum(option))
         .expect("Option row exists");
     let mut template_variants = {
-        let TemplateBody::Enum(variants) = &registry.type_templates[option_template].body else {
-            panic!("Option template is enum-shaped")
+        let TemplateBody::Enum(Some(variants)) = &registry.type_templates[option_template].body
+        else {
+            panic!("Option template is enum-shaped and filled")
         };
         variants.to_vec()
     };
     template_variants[OPTION_NONE as usize].name = fixture::spelling_id("nil");
-    registry.type_templates[option_template].body = TemplateBody::Enum(template_variants.into());
+    registry.type_templates[option_template].body =
+        TemplateBody::Enum(Some(template_variants.into()));
     let mut generics = registry.generics.borrow_mut();
     let TypeInstState::Ready(InstBody::Enum(variants)) = &mut generics.type_insts[option_row].state
     else {
@@ -2442,7 +2336,7 @@ fn metadata_directory_construction_failure_never_enters_a_session() {
 
 #[test]
 fn one_metadata_session_classifies_both_reserved_families() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let option = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
@@ -2525,7 +2419,7 @@ fn metadata_session_replays_its_first_failure_without_reusing_scratch() {
 /// shape through any semantic reader, for both Option and Result.
 #[test]
 fn filling_and_rejected_reserved_option_and_result_rows_are_hidden() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let option = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
@@ -2622,9 +2516,10 @@ fn missing_reserved_template_fails_without_unwinding() {
 /// unwind or expose the record id as an Option enum id.
 #[test]
 fn reserved_option_wrong_kind_fails_without_unwinding() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
+    let field = param_shape(&registry, "T", &name("T"));
     registry.type_templates[0].body =
-        TemplateBody::Struct(vec![(CompilerSpellingId::VALUE, name("T"))].into());
+        TemplateBody::Struct(Some(vec![(CompilerSpellingId::VALUE, field)].into()));
     let mut draft = fresh_draft();
     let registry_before = stable_snapshot(&registry);
     let draft_before = draft.encode().expect("empty draft encodes");
@@ -2651,11 +2546,10 @@ fn reserved_option_wrong_kind_fails_without_unwinding() {
 #[test]
 fn resolve_garg_reports_exact_missing_option_and_result_templates() {
     for (reserved, head) in [(Reserved::Option, "Option"), (Reserved::Result, "Result")] {
-        let templates = reserved_templates()
-            .into_iter()
-            .filter(|template| template.reserved != Some(reserved))
-            .collect();
-        let mut registry = registry(templates);
+        let mut registry = reserved_registry(Vec::new());
+        registry
+            .type_templates
+            .retain(|template| template.reserved != Some(reserved));
         let args = match reserved {
             Reserved::Option => vec![name("int")],
             Reserved::Result => vec![name("int"), name("string")],
@@ -2665,7 +2559,7 @@ fn resolve_garg_reports_exact_missing_option_and_result_templates() {
         let before = stable_snapshot(&registry);
         let draft_before = draft.encode().expect("empty draft encodes");
         assert_eq!(
-            registry.resolve_garg(&mut draft, &annotation, site(2)),
+            registry.resolve_garg(&mut draft, &annotation, FileRef::admitted(0), site(2)),
             Err(ResolveError::Invariant(
                 GenericInvariant::ReservedTemplateMissing(reserved)
             ))
@@ -2680,13 +2574,13 @@ fn resolve_garg_reports_exact_missing_option_and_result_templates() {
 #[test]
 fn resolve_garg_reports_exact_wrong_option_and_result_template_kinds() {
     for (reserved, head) in [(Reserved::Option, "Option"), (Reserved::Result, "Result")] {
-        let mut templates = reserved_templates();
-        let template = templates
+        let mut registry = reserved_registry(Vec::new());
+        let template = registry
+            .type_templates
             .iter()
             .position(|candidate| candidate.reserved == Some(reserved))
             .expect("reserved template exists");
-        templates[template].body = TemplateBody::Struct(Vec::new().into());
-        let mut registry = registry(templates);
+        registry.type_templates[template].body = TemplateBody::Struct(Some(Vec::new().into()));
         let args = match reserved {
             Reserved::Option => vec![name("int")],
             Reserved::Result => vec![name("int"), name("string")],
@@ -2702,7 +2596,7 @@ fn resolve_garg_reports_exact_wrong_option_and_result_template_kinds() {
         let before = stable_snapshot(&registry);
         let draft_before = draft.encode().expect("empty draft encodes");
         assert_eq!(
-            registry.resolve_garg(&mut draft, &annotation, site(2)),
+            registry.resolve_garg(&mut draft, &annotation, FileRef::admitted(0), site(2)),
             Err(expected)
         );
         assert_eq!(stable_snapshot(&registry), before);
@@ -2750,12 +2644,12 @@ fn map_key_resolution_validates_metadata_before_semantic_refusal() {
             _ => unreachable!("the hostile family table is closed"),
         };
         let expected = GenericInvariant::TypeArgumentTargetMissing(arg);
-        let subst = vec![(fixture::spelling_id("K"), arg)];
+        let shape = param_shape(&registry, "K", &annotation);
         let owner_before = stable_snapshot(&registry);
         let draft_before = draft_snapshot(&draft);
 
         let (resolved, builds) = count_metadata_directory_builds(|| {
-            registry.resolve_garg_env(&mut draft, &annotation, &subst, site(2))
+            registry.resolve_garg_shape(&mut draft, shape, &[arg], site(2))
         });
         assert!(matches!(
             resolved,
@@ -2788,11 +2682,16 @@ fn map_key_resolution_validates_metadata_before_semantic_refusal() {
         "Plain",
         Vec::new(),
     );
-    let subst = vec![(fixture::spelling_id("K"), GArg::Struct(declared))];
+    let shape = param_shape(&declared_registry, "K", &annotation);
     let owner_before = stable_snapshot(&declared_registry);
     let draft_before = draft_snapshot(&declared_draft);
     let (refused, builds) = count_metadata_directory_builds(|| {
-        declared_registry.resolve_garg_env(&mut declared_draft, &annotation, &subst, site(3))
+        declared_registry.resolve_garg_shape(
+            &mut declared_draft,
+            shape,
+            &[GArg::Struct(declared)],
+            site(3),
+        )
     });
     assert_eq!(
         refused,
@@ -2805,8 +2704,9 @@ fn map_key_resolution_validates_metadata_before_semantic_refusal() {
     let mut registry = registry(Vec::new());
     let mut draft = fresh_draft();
     let valid = apply("Map", vec![name("int"), name("string")]);
-    let (resolved, builds) =
-        count_metadata_directory_builds(|| registry.resolve_garg(&mut draft, &valid, site(4)));
+    let (resolved, builds) = count_metadata_directory_builds(|| {
+        registry.resolve_garg(&mut draft, &valid, FileRef::admitted(0), site(4))
+    });
     assert_eq!(resolved, Ok(GArg::Collection(coll(0))));
     assert_eq!(builds, 1, "an admitted Map retains one metadata proof");
 }
@@ -2816,14 +2716,14 @@ fn missing_nominal_map_key_stops_before_resolving_a_fresh_value() {
     let make_registry = registry;
     let annotation = apply("Map", vec![name("K"), apply("List", vec![name("int")])]);
     let missing = GArg::Nominal(NominalId(0));
-    let subst = vec![(fixture::spelling_id("K"), missing)];
     let mut registry = make_registry(Vec::new());
     let mut draft = fresh_draft();
+    let shape = param_shape(&registry, "K", &annotation);
     let owner_before = stable_snapshot(&registry);
     let draft_before = draft_snapshot(&draft);
 
     let (resolved, builds) = count_metadata_directory_builds(|| {
-        registry.resolve_garg_env(&mut draft, &annotation, &subst, site(5))
+        registry.resolve_garg_shape(&mut draft, shape, &[missing], site(5))
     });
     assert_eq!(
         resolved,
@@ -2859,11 +2759,12 @@ fn missing_nominal_map_key_stops_before_resolving_a_fresh_value() {
         supports: SupportSet::default(),
     });
     let mut declared_draft = fresh_draft();
+    let shape = param_shape(&declared, "K", &annotation);
     assert_eq!(
-        declared.resolve_garg_env(
+        declared.resolve_garg_shape(
             &mut declared_draft,
-            &annotation,
-            &[(fixture::spelling_id("K"), GArg::Nominal(NominalId(0)))],
+            shape,
+            &[GArg::Nominal(NominalId(0))],
             site(6),
         ),
         Ok(GArg::Collection(coll(1))),
@@ -3155,7 +3056,7 @@ fn record_id_with_enum_body_fails_every_ready_boundary_exactly() {
 
 #[test]
 fn enum_id_with_struct_body_fails_every_ready_boundary_exactly() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let enum_id = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
@@ -3355,9 +3256,7 @@ fn durable_metadata_expands_a_shared_value_at_its_shortest_depth() {
 #[test]
 fn durable_prevalidation_reaches_nested_and_phantom_generic_arguments() {
     for fields in [vec![("value", name("T"))], Vec::new()] {
-        let mut templates = reserved_templates();
-        templates.push(template("Outer", fields));
-        let mut registry = registry(templates);
+        let mut registry = reserved_registry(vec![template("Outer", fields)]);
         let mut draft = fresh_draft();
         let inner = registry
             .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
@@ -3514,7 +3413,7 @@ store ^holders[id: int]: Holder
 
 #[test]
 fn value_cycle_invariant_precedes_and_preserves_source_diagnostics() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let enum_id = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))

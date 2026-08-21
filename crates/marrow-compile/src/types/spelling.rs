@@ -26,6 +26,7 @@
 //! option type".
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
@@ -302,13 +303,25 @@ pub(crate) struct CompilerSpellings<'src> {
     /// minted only from declarations, and a module that did not decode was never
     /// parsed.
     files: Vec<Option<(&'src FileIdentity, &'src str)>>,
+    rows: RefCell<SpellingRows>,
+    generation: GenerationBudget,
+}
+
+/// The append-only minting state, behind one cell.
+///
+/// Interior-mutable for the same reason the collection owner is: normalizing a type
+/// expression mints a coordinate on first use, and the passes that normalize hold the
+/// registry through a shared reference. One cell rather than three keeps a mint
+/// atomic — a span row and the entry that addresses it are written under one borrow,
+/// so no reader can observe an entry pointing at a row that does not exist yet.
+#[derive(Default)]
+struct SpellingRows {
     spans: SpanTable,
     entries: Vec<SpellingEntry>,
     /// Content hash to candidate rows. A lookup-only index: the row it names is
     /// confirmed by the byte compare before it is returned, so a collision costs a
     /// comparison rather than a wrong answer.
     index: HashMap<u64, Vec<u32>>,
-    generation: GenerationBudget,
 }
 
 impl<'src> CompilerSpellings<'src> {
@@ -318,9 +331,7 @@ impl<'src> CompilerSpellings<'src> {
     ) -> Self {
         Self {
             files,
-            spans: SpanTable::default(),
-            entries: Vec::new(),
-            index: HashMap::new(),
+            rows: RefCell::default(),
             generation,
         }
     }
@@ -329,12 +340,27 @@ impl<'src> CompilerSpellings<'src> {
     /// none, at any point in any compilation.
     #[cfg(test)]
     pub(crate) fn dynamic_rows(&self) -> usize {
-        self.entries.len()
+        self.rows.borrow().entries.len()
     }
 
+    /// The number of rows in the shared span table.
     #[cfg(test)]
-    pub(crate) fn spans(&self) -> &SpanTable {
-        &self.spans
+    pub(crate) fn span_rows(&self) -> usize {
+        self.rows.borrow().spans.len()
+    }
+
+    /// Append `span` to the shared span table and return its row.
+    ///
+    /// The occurrence anchors index the same table the spelling rows do, because an
+    /// anchor and a spelling row are both coordinates and a second span table would
+    /// be a second place for one project's spans to live.
+    pub(crate) fn push_span(&self, span: SourceSpan) -> Option<SpanRow> {
+        self.rows.borrow_mut().spans.push(span)
+    }
+
+    /// The span at `row`, or `None` when the row is not this table's.
+    pub(crate) fn span(&self, row: SpanRow) -> Option<SourceSpan> {
+        self.rows.borrow().spans.get(row)
     }
 
     /// The source slice `span` names in `file`, or `None` when the coordinate does
@@ -344,28 +370,32 @@ impl<'src> CompilerSpellings<'src> {
         source.get(span.start_byte..span.end_byte)
     }
 
+    /// The bytes of dynamic `row`, read from the coordinate its entry holds.
+    ///
+    /// The one projection both the id reader and the intern probe consume, taken
+    /// under a borrow the caller already holds: a second copy of it is how a lookup
+    /// and a render stop agreeing about what a row says.
+    fn raw_at(&self, rows: &SpellingRows, row: usize) -> &'src str {
+        rows.entries
+            .get(row)
+            .and_then(|entry| self.slice(entry.file, rows.spans.get(entry.span)?))
+            .or_else(|| beyond_this_table(row))
+            .unwrap_or_default()
+    }
+
     /// The bytes of `id`, projected through the normalized view.
     ///
     /// Reserved ids project their static text; dynamic ids project their source
     /// slice. One projection, so a caller cannot tell the two apart by accident and
     /// cannot render one of them a second way.
-    pub(crate) fn spelling(&self, id: CompilerSpellingId) -> Spelling<'_> {
+    pub(crate) fn spelling(&self, id: CompilerSpellingId) -> Spelling<'src> {
         match id.row() {
             None => Spelling {
                 raw: RESERVED_SPELLINGS[(id.0.get() - 1) as usize],
             },
-            Some(row) => {
-                let raw = self
-                    .entries
-                    .get(row)
-                    .and_then(|entry| {
-                        let span = self.spans.get(entry.span)?;
-                        self.slice(entry.file, span)
-                    })
-                    .or_else(|| beyond_this_table(row))
-                    .unwrap_or_default();
-                Spelling { raw }
-            }
+            Some(row) => Spelling {
+                raw: self.raw_at(&self.rows.borrow(), row),
+            },
         }
     }
 
@@ -381,7 +411,7 @@ impl<'src> CompilerSpellings<'src> {
     /// An unsliceable coordinate answers the empty view, which is
     /// [`Self::spelling`]'s own answer for a row it cannot address; a second answer
     /// to that question would be a second house rule.
-    pub(crate) fn written(&self, file: FileRef, span: SourceSpan) -> Spelling<'_> {
+    pub(crate) fn written(&self, file: FileRef, span: SourceSpan) -> Spelling<'src> {
         Spelling {
             raw: self.slice(file, span).unwrap_or_default(),
         }
@@ -413,10 +443,16 @@ impl<'src> CompilerSpellings<'src> {
             }
             position += 1;
         }
-        let candidates = self.index.get(&view.content_hash())?;
+        let rows = self.rows.borrow();
+        let candidates = rows.index.get(&view.content_hash())?;
         candidates.iter().copied().find_map(|row| {
-            let id = CompilerSpellingId::at_row(row as usize)?;
-            self.spelling(id).content_eq(view).then_some(id)
+            let row = row as usize;
+            let id = CompilerSpellingId::at_row(row)?;
+            Spelling {
+                raw: self.raw_at(&rows, row),
+            }
+            .content_eq(view)
+            .then_some(id)
         })
     }
 
@@ -428,7 +464,7 @@ impl<'src> CompilerSpellings<'src> {
     /// fresh row charges exactly one minted unit: a row is a coordinate, so its cost
     /// does not depend on how many bytes the name has.
     pub(crate) fn intern(
-        &mut self,
+        &self,
         file: FileRef,
         span: SourceSpan,
     ) -> Result<CompilerSpellingId, SpellingRefusal> {
@@ -451,14 +487,15 @@ impl<'src> CompilerSpellings<'src> {
             },
         )?;
         let hash = view.content_hash();
-        let span_row = self.spans.push(span).ok_or(SpellingRefusal::Coordinate)?;
-        let row = self.entries.len();
+        let mut rows = self.rows.borrow_mut();
+        let span_row = rows.spans.push(span).ok_or(SpellingRefusal::Coordinate)?;
+        let row = rows.entries.len();
         let id = CompilerSpellingId::at_row(row).ok_or(SpellingRefusal::Coordinate)?;
-        self.entries.push(SpellingEntry {
+        rows.entries.push(SpellingEntry {
             file,
             span: span_row,
         });
-        self.index
+        rows.index
             .entry(hash)
             .or_default()
             .push(u32::try_from(row).map_err(|_| SpellingRefusal::Coordinate)?);
@@ -549,24 +586,27 @@ pub(crate) mod fixture {
                 .collect(),
             GenerationBudget::default(),
         );
-        for (row, held) in corpus.iter().enumerate() {
-            let span = SourceSpan {
-                start_byte: 0,
-                end_byte: held.len(),
-                line: 1,
-                column: 1,
-            };
-            let span_row = spellings
-                .spans
-                .push(span)
-                .expect("the fixture corpus is inside the span domain");
-            debug_assert_eq!(span_row, SpanRow(row as u32));
-            spellings.entries.push(SpellingEntry {
-                file: FileRef::at(row).expect("the fixture corpus is inside the file domain"),
-                span: span_row,
-            });
-            let hash = Spelling { raw: held }.content_hash();
-            spellings.index.entry(hash).or_default().push(row as u32);
+        {
+            let rows = spellings.rows.get_mut();
+            for (row, held) in corpus.iter().enumerate() {
+                let span = SourceSpan {
+                    start_byte: 0,
+                    end_byte: held.len(),
+                    line: 1,
+                    column: 1,
+                };
+                let span_row = rows
+                    .spans
+                    .push(span)
+                    .expect("the fixture corpus is inside the span domain");
+                debug_assert_eq!(span_row, SpanRow(row as u32));
+                rows.entries.push(SpellingEntry {
+                    file: FileRef::at(row).expect("the fixture corpus is inside the file domain"),
+                    span: span_row,
+                });
+                let hash = Spelling { raw: held }.content_hash();
+                rows.index.entry(hash).or_default().push(row as u32);
+            }
         }
         spellings
     }

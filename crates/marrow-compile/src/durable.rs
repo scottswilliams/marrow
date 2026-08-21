@@ -37,9 +37,7 @@ use marrow_image::{
     SemanticTarget, ValueShapeNodeId, ValueShapeView, bounds,
 };
 use marrow_project::{FileIdentity, IdentityAnchor, IdentityKind, IdentityLedger};
-use marrow_syntax::{
-    FieldDecl, GroupDecl, ResourceDecl, ResourceMember, SourceSpan, StoreDecl, TypeExpr,
-};
+use marrow_syntax::{FieldDecl, GroupDecl, ResourceDecl, ResourceMember, SourceSpan, StoreDecl};
 
 use crate::analysis::FileRef;
 use crate::compile::admitted;
@@ -52,10 +50,13 @@ use crate::demand::{DurableNaming, PathSigil};
 use crate::diag::{DiagnosticCollector, IdentityGap, SourceDiagnostic, StagedDiagnostics};
 use crate::scalar::ScalarType;
 use crate::types::{
-    BuildError, GArg, GenericInvariant, RecordInfo, TypeMetadataSession, TypeRegistry,
+    BuildError, GArg, GenericInvariant, InternRefusal, ParamEnv, RecordInfo, TypeMetadataSession,
+    TypeRegistry,
 };
 
+mod descriptors;
 mod rows;
+use descriptors::{build_executable_branches, build_executable_groups};
 
 use rows::{
     IndexArgReach, IndexArgRow, IndexRow, IndexTable, KeyOwner, KeyTable, LayerNamespace,
@@ -1183,19 +1184,22 @@ fn build_one(
     }
     // Resolve each root key column's scalar in declared tuple order. A singleton
     // root has no columns.
-    let key_scalars = match resolve_key_scalars(file, keys, records) {
+    // A root's key columns are written in the store declaration, so they normalize
+    // against the store's own file rather than the bound resource's.
+    let key_scalars = match resolve_key_scalars(file, declared.at, keys, records) {
         Ok(scalars) => scalars,
-        Err(row) => return refuse(diagnostics, *row),
+        Err(KeyScalarRefusal::Row(row)) => return refuse(diagnostics, *row),
+        Err(KeyScalarRefusal::Invariant(invariant)) => return Err(invariant),
     };
     // The declaration and the record it was built from are read from one row, so a
     // store cannot reach a record whose declaration the durable build does not hold.
     // The refused and absent arms report the same row at the same span: a name that is
     // written but binds no admitted resource is not a resource of this project either
     // way, and steering the refused case to its own cause is a separate change.
-    let (resource, record) = match row.binding {
+    let (resource, record, resource_at) = match row.binding {
         StoreResourceBinding::Accepted(bound) => {
             let bound = directory.row(bound);
-            (bound.decl, bound.record)
+            (bound.decl, bound.record, bound.at)
         }
         StoreResourceBinding::Refused | StoreResourceBinding::Absent => {
             return refuse(
@@ -1239,6 +1243,7 @@ fn build_one(
     // carrying the `(kind, path)` gap the mint action consumes.
     let mut resolver = IdentityResolver::new(
         declared,
+        resource_at,
         store.span,
         identity_build.ledger,
         identity_build.reported_gaps,
@@ -1469,7 +1474,7 @@ fn build_one(
     let executable = keyed && all_fields_executable && members_flat;
     let (branches, groups) = if executable {
         (
-            build_executable_branches(records, resource, &captured.branches),
+            build_executable_branches(records, resource_at, resource, &captured.branches),
             build_executable_groups(&record.groups, &captured.groups),
         )
     } else {
@@ -1529,14 +1534,31 @@ fn build_one(
 /// per refused store, never per admitted column.
 fn resolve_key_scalars(
     file: &FileIdentity,
+    at: FileRef,
     keys: &KeyTable<'_>,
     records: &TypeRegistry,
-) -> Result<Vec<ScalarType>, Box<SourceDiagnostic>> {
+) -> Result<Vec<ScalarType>, KeyScalarRefusal> {
     let span = keys.span();
     let mut scalars = Vec::with_capacity(keys.rows().len());
     for column in keys.rows() {
-        let Some(key) = scalar_of(&records.expand(column.ty)) else {
-            return Err(Box::new(unsupported(file, span, "this key type")));
+        // A key column is a scalar spelling or it is not a key. Normalizing it
+        // charges nothing in the first case, and in the second the shape it produces
+        // is refused below whether or not the charge succeeded — so a crossed budget
+        // and a refused shape reach the reader as the same true statement about the
+        // column, and only an exhausted arena is a coherence failure.
+        let scalar = match records.intern(column.ty, at, ParamEnv::default()) {
+            Ok(shape) => records.shape_scalar(shape),
+            Err(InternRefusal::Spelling(_)) => None,
+            Err(InternRefusal::Arena) => {
+                return Err(KeyScalarRefusal::Invariant(GenericInvariant::Normalization));
+            }
+        };
+        let Some(key) = scalar else {
+            return Err(KeyScalarRefusal::Row(Box::new(unsupported(
+                file,
+                span,
+                "this key type",
+            ))));
         };
         // The closed orderable durable-key scalar set (frozen at C04): int, string,
         // bool, bytes, date, and instant. `duration` is a span, not an identity, so
@@ -1550,17 +1572,28 @@ fn resolve_key_scalars(
                 | ScalarType::Date
                 | ScalarType::Instant
         ) {
-            return Err(Box::new(SourceDiagnostic::at(
+            return Err(KeyScalarRefusal::Row(Box::new(SourceDiagnostic::at(
                 Code::CheckType.as_str(),
                 file,
                 span,
                 "a durable key column must be an orderable durable-key scalar (int, string, bool, bytes, date, or instant)"
                     .to_string(),
-            )));
+            ))));
         }
         scalars.push(key);
     }
     Ok(scalars)
+}
+
+/// Why a key tuple's scalars could not be resolved.
+///
+/// The two arms report at different boundaries and must not be collapsed: a row is a
+/// statement about the program at the tuple's span, while a normalization failure is
+/// the compiler running out of room and belongs at the compile-invariant boundary,
+/// where it aborts the durable build instead of describing a key type.
+enum KeyScalarRefusal {
+    Row(Box<SourceDiagnostic>),
+    Invariant(GenericInvariant),
 }
 
 /// Resolves durable `(kind, path)` anchors against the committed ledger, pushing a
@@ -1576,6 +1609,10 @@ fn resolve_key_scalars(
 struct IdentityResolver<'a> {
     declared: DeclarationSite<'a>,
     file: &'a FileIdentity,
+    /// The file the bound resource declaration was written in. Every member type
+    /// annotation this walk normalizes came from there, which is not where the
+    /// store that reaches them was written.
+    resource_at: FileRef,
     span: SourceSpan,
     ledger: Option<&'a IdentityLedger>,
     refusal: Option<DeclarationRefusalSummary>,
@@ -1616,6 +1653,7 @@ enum ValueNode {
 impl<'a> IdentityResolver<'a> {
     fn new(
         declared: DeclarationSite<'a>,
+        resource_at: FileRef,
         span: SourceSpan,
         ledger: Option<&'a IdentityLedger>,
         reported_identity_gaps: &'a mut BTreeSet<IdentityAnchor>,
@@ -1624,6 +1662,7 @@ impl<'a> IdentityResolver<'a> {
         Self {
             declared,
             file: declared.file,
+            resource_at,
             span,
             ledger,
             refusal: None,
@@ -2103,10 +2142,16 @@ impl<'a> IdentityResolver<'a> {
             self.refuse(DurableRefusal::Admission { row });
             return Vec::new();
         }
-        let scalars = match resolve_key_scalars(self.file, keys, records) {
+        // A branch's key columns are written in the resource declaration, which is
+        // where their annotations' spans address bytes.
+        let scalars = match resolve_key_scalars(self.file, self.resource_at, keys, records) {
             Ok(scalars) => scalars,
-            Err(row) => {
+            Err(KeyScalarRefusal::Row(row)) => {
                 self.refuse(DurableRefusal::Admission { row: *row });
+                return Vec::new();
+            }
+            Err(KeyScalarRefusal::Invariant(invariant)) => {
+                self.invariant.get_or_insert(invariant);
                 return Vec::new();
             }
         };
@@ -2186,7 +2231,19 @@ impl<'a> IdentityResolver<'a> {
             });
             return None;
         }
-        let Some(scalar) = scalar_of(&records.expand(&field.ty)) else {
+        let scalar = match records.intern(&field.ty, self.resource_at, ParamEnv::default()) {
+            Ok(shape) => records.shape_scalar(shape),
+            // A charge refusal leaves a member that is not a scalar, which is the
+            // statement this site already makes; an exhausted arena is the
+            // normalization owner failing and aborts the graph.
+            Err(InternRefusal::Spelling(_)) => None,
+            Err(InternRefusal::Arena) => {
+                self.invariant
+                    .get_or_insert(GenericInvariant::Normalization);
+                return None;
+            }
+        };
+        let Some(scalar) = scalar else {
             self.refuse(DurableRefusal::Member {
                 subject: "a non-scalar field of a group or branch",
                 span: field.span,
@@ -2734,124 +2791,6 @@ fn member_flat_at_root(
             .members_of(member.path())?
             .iter()
             .all(|inner| matches!(inner.shape(), DeclarationMemberShape::Field { .. }))),
-    }
-}
-
-/// The executable root-level group descriptors of a flat-executable root, in declaration
-/// order. Each group's materialized record and its scalar/widened leaves come from the
-/// registry `GroupInfo` (`groups`), and its canonical declaration path from `paths` — both
-/// in the same declaration order, so a group descriptor and its path align by position.
-/// Called only when the caller has proven the root flat-executable, so every group is a
-/// storable-value-field group.
-fn build_executable_groups(
-    groups: &[crate::types::GroupInfo],
-    paths: &[CanonicalDeclarationPathSelector],
-) -> Vec<DurableGroup> {
-    groups
-        .iter()
-        .zip(paths)
-        .map(|(group, path)| DurableGroup {
-            name: group.name.clone(),
-            record: group.type_id,
-            path: path.clone(),
-            fields: group
-                .fields
-                .iter()
-                .map(|leaf| DurableGroupLeaf {
-                    name: leaf.name.clone(),
-                    ty: leaf.ty,
-                    required: leaf.required,
-                })
-                .collect(),
-        })
-        .collect()
-}
-
-/// The executable branch descriptors of a flat-executable root, in declaration order,
-/// recursively. Each branch's materialized record type and its whole-payload, per-field,
-/// and nested-branch sites come from `top_branches`, and its simple name, key, field plan,
-/// and nested branches from the source resource declaration — all in the same declaration
-/// order, so a branch path indexes both the sealed branch tree and this one identically.
-/// Called only when the caller has proven the root flat-executable, so every branch is a
-/// scalar-field keyed branch (its nested members are scalar fields and simple
-/// branches).
-fn build_executable_branches(
-    records: &TypeRegistry,
-    resource: &ResourceDecl,
-    top_branches: &[BranchSites],
-) -> Vec<DurableBranch> {
-    build_branches(records, &resource.members, top_branches)
-}
-
-/// Build the [`DurableBranch`] descriptors for the keyed branches among `members`, zipped
-/// positionally against their captured `sites`, recursing into each branch's own members
-/// and captured nested-branch sites. The source keyed groups and the captured `BranchSites`
-/// are both in declaration order, so the zip pairs each branch with its own sites.
-fn build_branches(
-    records: &TypeRegistry,
-    members: &[ResourceMember],
-    sites: &[BranchSites],
-) -> Vec<DurableBranch> {
-    members
-        .iter()
-        .filter_map(|member| match member {
-            ResourceMember::Group(group) if !group.keys.is_empty() => Some(group),
-            _ => None,
-        })
-        .zip(sites)
-        .map(|(group, sites)| {
-            #[expect(
-                clippy::expect_used,
-                reason = "checker-classified type: key columns admitted to an executable branch were classified as orderable key scalars during checking, so expansion yields a scalar"
-            )]
-            let key = group
-                .keys
-                .iter()
-                .map(|column| {
-                    scalar_of(&records.expand(&column.ty))
-                        .expect("an executable branch key column is an orderable key scalar")
-                })
-                .collect();
-            let fields = group
-                .members
-                .iter()
-                .filter_map(|member| match member {
-                    ResourceMember::Field(field) => Some(field),
-                    _ => None,
-                })
-                .zip(&sites.fields)
-                .map(|(field, path)| {
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "checker-classified type: fields admitted to an executable branch were classified as scalars during checking, so expansion yields a scalar"
-                    )]
-                    let scalar = scalar_of(&records.expand(&field.ty))
-                        .expect("an executable branch field is a scalar");
-                    DurableBranchField {
-                        name: field.name.clone(),
-                        scalar,
-                        required: field.required,
-                        path: path.clone(),
-                    }
-                })
-                .collect();
-            let branches = build_branches(records, &group.members, &sites.branches);
-            DurableBranch {
-                name: group.name.clone(),
-                key,
-                record: sites.record,
-                path: sites.path.clone(),
-                fields,
-                branches,
-            }
-        })
-        .collect()
-}
-
-fn scalar_of(ty: &TypeExpr) -> Option<ScalarType> {
-    match ty {
-        TypeExpr::Name { text, .. } => ScalarType::from_spelling(text),
-        _ => None,
     }
 }
 

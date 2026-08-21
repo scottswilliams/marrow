@@ -81,6 +81,9 @@ fn stage_label(stage: CompileStage) -> &'static str {
 
 fn private_generic_cause_label(cause: GenericInvariant) -> &'static str {
     match cause {
+        GenericInvariant::Normalization => "normalization",
+        GenericInvariant::TemplateMembersUnfilled(_) => "template members unfilled",
+        GenericInvariant::ReservedPrefixDrift => "reserved prefix drift",
         GenericInvariant::ProofClone(cause) => match cause {
             ProofCloneError::UnstableFillState => "unstable proof clone",
             ProofCloneError::LimitOwnerNotOpen => "closed limit owner",

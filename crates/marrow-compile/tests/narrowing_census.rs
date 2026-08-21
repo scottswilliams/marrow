@@ -429,6 +429,65 @@ fn sanctioned_narrowing_sites() -> Vec<NarrowingSite> {
 /// makes it useful: a new site cannot arrive silently, and the adjudication happens where
 /// the change is made.
 const SANCTIONED_NARROWING: &[(&str, &str, &str)] = &[
+    // The binding column's three image families. The word is unpacked back into the
+    // carrier its family names, and the index it carries was packed from that same
+    // carrier one write earlier — a record row is `MAX_TYPES`-bounded and an enum row
+    // `MAX_ENUMS`-bounded, each by its own reserve site's located diagnostic, and both
+    // bounds are asserted at compile time beside the family shift. The `ok()?` arm is
+    // therefore the closed coherence answer, not a source outcome.
+    (
+        "marrow-compile",
+        "types/admission.rs",
+        "2 => Some(Self::Struct(TypeId::from_index(u16::try_from(index).ok()?))),",
+    ),
+    (
+        "marrow-compile",
+        "types/admission.rs",
+        "3 => Some(Self::Enum(EnumId::from_index(u16::try_from(index).ok()?))),",
+    ),
+    (
+        "marrow-compile",
+        "types/admission.rs",
+        "u16::try_from(index).ok()?,",
+    ),
+    // The two list positions the binding column records. Each is a position in a list
+    // whose length is the project's declaration population, which the generation
+    // budget bounds by `MAX_MINTED_UNITS` — a crossing is reported as that budget's
+    // own located row before either list can reach the carrier.
+    (
+        "marrow-compile",
+        "types/build.rs",
+        "DeclarationBinding::Nominal(NominalId(built.len() as u32)),",
+    ),
+    (
+        "marrow-compile",
+        "types/build.rs",
+        "registry.type_templates.len() as u32",
+    ),
+    // The arena's dense handles and child slices. Every one is a checked conversion
+    // whose refusal is the arena's own exhaustion answer, and a project that reaches
+    // the `u32` domain has crossed the generation bound many times over. Two sites
+    // share the first line — the shape handle's and the anchor handle's.
+    (
+        "marrow-compile",
+        "types/shape.rs",
+        "let at = u32::try_from(at).ok()?;",
+    ),
+    (
+        "marrow-compile",
+        "types/shape.rs",
+        "let at = u32::try_from(at).ok()?;",
+    ),
+    (
+        "marrow-compile",
+        "types/shape.rs",
+        "let base = u32::try_from(self.children.len()).map_err(|_| ArenaExhausted)?;",
+    ),
+    (
+        "marrow-compile",
+        "types/shape.rs",
+        "let len = u32::try_from(children.len()).map_err(|_| ArenaExhausted)?;",
+    ),
     (
         "marrow-compile",
         "analysis.rs",

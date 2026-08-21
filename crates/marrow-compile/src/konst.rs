@@ -9,7 +9,7 @@
 use marrow_codes::Code;
 use marrow_project::FileIdentity;
 use marrow_syntax::{
-    ConstDecl, Expression, LiteralKind, SourceSpan, TypeExpr, UnaryOp, decode_string_literal,
+    ConstDecl, Expression, LiteralKind, SourceSpan, UnaryOp, decode_string_literal,
 };
 
 use crate::analysis::FileRef;
@@ -21,7 +21,7 @@ use crate::decl::{
 use crate::diag::{DiagnosticCollector, SourceDiagnostic};
 use crate::lower::parse_int;
 use crate::scalar::ScalarType;
-use crate::types::TypeRegistry;
+use crate::types::{ParamEnv, TypeRegistry};
 
 /// A folded module-constant value: one scalar literal.
 #[derive(Debug, Clone)]
@@ -167,10 +167,14 @@ fn evaluate(
     };
     let value = literal_value(declared, expression, diagnostics)?;
     if let Some(annotation) = &decl.ty {
-        let annotated = match types.expand(annotation) {
-            TypeExpr::Name { text, .. } => ScalarType::from_spelling(&text),
-            _ => None,
-        };
+        // A constant's declared type is a scalar spelling or it is not a constant
+        // type. Normalizing a scalar spelling charges nothing, so a normalization
+        // that cannot complete is over an annotation this arm refuses either way,
+        // and the refusal below is the same true statement in both cases.
+        let annotated = types
+            .intern(annotation, declared.at, ParamEnv::default())
+            .ok()
+            .and_then(|shape| types.shape_scalar(shape));
         match annotated {
             Some(scalar) if scalar == value.scalar() => {}
             Some(scalar) => {

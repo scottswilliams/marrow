@@ -20,53 +20,100 @@ fn name(text: &str) -> TypeExpr {
     }
 }
 
-fn struct_template(template_name: &str, params: &[&str]) -> TypeTemplate {
-    TypeTemplate {
-        name: fixture::spelling_id(template_name),
-        file: Some(crate::test_file_identity("src/main.mw")),
-        name_span: SourceSpan::default(),
+/// A hand-built template, written the way a declaration writes one: member types as
+/// source expressions, normalized into the fixture registry's own arena when the
+/// registry is built.
+struct FixtureTemplate {
+    name: &'static str,
+    params: Vec<&'static str>,
+    reserved: Option<Reserved>,
+    members: FixtureMembers,
+}
+
+enum FixtureMembers {
+    Struct(Vec<(String, TypeExpr)>),
+    Enum(Vec<(String, TypeExpr)>),
+}
+
+fn struct_template(template_name: &'static str, params: &[&'static str]) -> FixtureTemplate {
+    FixtureTemplate {
+        name: template_name,
+        params: params.to_vec(),
         reserved: None,
-        type_params: params
-            .iter()
-            .map(|param| (fixture::spelling_id(param), None))
-            .collect(),
-        body: TemplateBody::Struct(
+        members: FixtureMembers::Struct(
             params
                 .iter()
-                .map(|param| {
-                    (
-                        fixture::spelling_id(&param.to_ascii_lowercase()),
-                        name(param),
-                    )
-                })
+                .map(|param| (param.to_ascii_lowercase(), name(param)))
                 .collect(),
         ),
     }
 }
 
-fn enum_template(template_name: &str, param: &str) -> TypeTemplate {
-    TypeTemplate {
-        name: fixture::spelling_id(template_name),
-        file: Some(crate::test_file_identity("src/main.mw")),
-        name_span: SourceSpan::default(),
+fn enum_template(template_name: &'static str, param: &'static str) -> FixtureTemplate {
+    FixtureTemplate {
+        name: template_name,
+        params: vec![param],
         reserved: None,
-        type_params: vec![(fixture::spelling_id(param), None)],
-        body: TemplateBody::Enum(
-            vec![TemplateVariant {
-                name: fixture::spelling_id("item"),
-                payload: vec![TemplatePayload {
-                    name: CompilerSpellingId::VALUE,
-                    ty: name(param),
-                }],
-            }]
-            .into(),
-        ),
+        members: FixtureMembers::Enum(vec![("value".to_string(), name(param))]),
     }
 }
 
-fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
+fn test_registry(templates: Vec<FixtureTemplate>) -> TypeRegistry<'static> {
+    let names: Vec<&str> = templates.iter().map(|t| t.name).collect();
+    let mut registry = empty_registry(AdmissionDirectory::fixture_templates(0, &names));
+    let file = FileRef::at(0).expect("the fixture file coordinate is inside the domain");
+    for fixture_template in templates {
+        let params: Vec<CompilerSpellingId> = fixture_template
+            .params
+            .iter()
+            .map(|param| fixture::spelling_id(param))
+            .collect();
+        let env = ParamEnv::of(&params);
+        let body = match &fixture_template.members {
+            FixtureMembers::Struct(fields) => TemplateBody::Struct(Some(
+                fields
+                    .iter()
+                    .map(|(field, ty)| {
+                        (
+                            fixture::spelling_id(field),
+                            registry
+                                .intern(ty, file, env)
+                                .expect("a fixture member normalizes"),
+                        )
+                    })
+                    .collect(),
+            )),
+            FixtureMembers::Enum(payload) => TemplateBody::Enum(Some(
+                vec![TemplateVariant {
+                    name: fixture::spelling_id("item"),
+                    payload: payload
+                        .iter()
+                        .map(|(field, ty)| TemplatePayload {
+                            name: fixture::spelling_id(field),
+                            ty: registry
+                                .intern(ty, file, env)
+                                .expect("a fixture member normalizes"),
+                        })
+                        .collect(),
+                }]
+                .into(),
+            )),
+        };
+        registry.type_templates.push(TypeTemplate {
+            name: fixture::spelling_id(fixture_template.name),
+            file: Some(crate::test_file_identity("src/main.mw")),
+            name_span: SourceSpan::default(),
+            reserved: fixture_template.reserved,
+            type_params: params.iter().map(|name| (*name, None)).collect(),
+            body,
+        });
+    }
+    registry
+}
+
+fn empty_registry(admission: AdmissionDirectory) -> TypeRegistry<'static> {
     TypeRegistry {
-        admission: AdmissionDirectory::crossed(),
+        admission,
         spellings: fixture::table(),
         named: DeclarationLedger::new(
             DeclarationNamespace::NamedType,
@@ -77,11 +124,13 @@ fn test_registry(templates: Vec<TypeTemplate>) -> TypeRegistry<'static> {
             DeclarationBudget::default(),
         ),
         aliases: BTreeMap::new(),
+        alias_rows: AliasRows::new(),
+        arena: RefCell::default(),
         nominals: Vec::new(),
         structs: Vec::new(),
         enums: Vec::new(),
         records: Vec::new(),
-        type_templates: templates,
+        type_templates: Vec::new(),
         generics: RefCell::default(),
         collections: RefCell::default(),
         collection_index: RefCell::default(),
@@ -1484,6 +1533,12 @@ fn invariant_family_tag(invariant: GenericInvariant) -> u8 {
             let _ = (kind, cache_index, draft_index);
             14
         }
+        GenericInvariant::Normalization => 23,
+        GenericInvariant::TemplateMembersUnfilled(template) => {
+            let _ = template;
+            24
+        }
+        GenericInvariant::ReservedPrefixDrift => 25,
         GenericInvariant::DeclarationIndexDrift => 19,
         GenericInvariant::FunctionIndexDomain => 21,
         GenericInvariant::BodyPassReopened => 22,

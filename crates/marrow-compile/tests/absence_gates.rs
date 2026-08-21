@@ -463,11 +463,13 @@ fn no_phase_runs_on_an_empty_diagnostic_set() {
 const PROFILE_GUARD_ALLOWLIST: &[(&str, &str)] = &[
     ("analysis.rs", "debug_assert!("),
     ("analysis/facts.rs", "debug_assert!("),
-    // The admission directory's five. Three are pure reads of state both profiles
-    // hold — the kind a reservation is written against, and that a winner's
-    // settlement slot is still `Pending`. The two `reserved_once` sites read a
-    // value the *unconditional* statement above them produced, so the reservation
-    // is written in both profiles and only the complaint is conditional.
+    // The admission directory's six. Four are pure reads of state both profiles
+    // hold — the kind a reservation is written against, that a winner's settlement
+    // slot is still `Pending`, and that its binding slot is still vacant. The two
+    // `reserved_once` sites read a value the *unconditional* statement above them
+    // produced, so the reservation is written in both profiles and only the
+    // complaint is conditional.
+    ("types/admission.rs", "debug_assert!("),
     ("types/admission.rs", "debug_assert!("),
     ("types/admission.rs", "debug_assert!("),
     ("types/admission.rs", "debug_assert!("),
@@ -1686,6 +1688,11 @@ const SHARED_RECEIVER_INTERIOR_MUTATORS: &[(&str, &str)] = &[
         "the transfer is reached through a scope that yields a shared registry borrow",
     ),
     (
+        "append_anchor",
+        "the occurrence stream is appended by passes that hold only `&self`, for the \
+         same reason the collection owner mints on first use through one",
+    ),
+    (
         "enter_template_proof",
         "a proof opens while the resolution that requested it holds the shared borrow",
     ),
@@ -1883,4 +1890,69 @@ fn the_declare_pass_decides_a_declared_name_from_one_table() {
             "the declare pass must read the directory it takes (`{reader}`)",
         );
     }
+}
+
+/// `FunctionAnnotationLegacyExpand`, the retained alias-expansion bridge, keeps the
+/// census the R-2/A5 boundary ruling fixed for it.
+///
+/// Two parts, because the bridge has two boundaries and each fails a different way.
+/// The **caller** census says which sites still resolve a written annotation the old
+/// way: exactly the two that resolve one under a *function* type-parameter
+/// environment, plus the expansion's own definition and its two recursive arms. The
+/// **field** census says nothing else can reach the retained expansion those callers
+/// run on: `ExpandedAlias`'s legacy target is private and has one reader, the bridge
+/// itself.
+///
+/// A new entry in either is a second representation of what a type annotation means,
+/// and it fails here rather than at A5 — where the deletion this bridge is scheduled
+/// for would silently stop being a deletion.
+///
+/// Counted per file rather than per line so an edit above a site does not rewrite the
+/// gate, and exact rather than bounded so a site that *moves* into an already-listed
+/// file is still a new site.
+#[test]
+fn the_legacy_alias_expansion_bridge_keeps_its_census() {
+    let census = |needle: &str| -> BTreeMap<String, usize> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (path, _) in occurrences(needle) {
+            *counts.entry(src_relative(&path)).or_default() += 1;
+        }
+        counts
+    };
+
+    let callers = census("function_annotation_legacy_expand");
+    assert_eq!(
+        callers,
+        BTreeMap::from([
+            // The definition and its two recursive arms.
+            ("types/mod.rs".to_string(), 3),
+            // `resolve_type`, whose annotation is resolved under `TypeEnv`.
+            ("lower/types.rs".to_string(), 1),
+            // `lower_generic_call`, whose parameter type is the callee's own.
+            ("lower/exprs.rs".to_string(), 1),
+        ]),
+        "the retained alias-expansion bridge gained or lost a caller; it is deleted \
+         at A5 with function-signature normalization and admits no new one before then",
+    );
+
+    let readers = census("legacy_expansion(");
+    assert_eq!(
+        readers,
+        BTreeMap::from([
+            // The accessor itself, beside the private field.
+            ("types/build.rs".to_string(), 1),
+            // The bridge, its one reader.
+            ("types/mod.rs".to_string(), 1),
+        ]),
+        "the retained legacy alias expansion gained a reader outside its bridge",
+    );
+
+    // The isolation boundary itself: the field the readers above run on is private to
+    // the alias builder. A gate over readers is worth nothing if the field they read
+    // through can be reached directly.
+    let build = production_code_of("types/build.rs");
+    assert!(
+        build.contains("pub(super) struct ExpandedAlias {\n    ty: TypeExpr,\n}"),
+        "the retained legacy expansion must stay a private field with one accessor",
+    );
 }

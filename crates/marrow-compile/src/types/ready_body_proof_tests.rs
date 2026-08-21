@@ -1,7 +1,6 @@
 //! The ready-body proof and matcher family, sharing the instantiation-state
 //! fixtures through `super::*`.
 
-use super::build::{ExpandedAlias, TerminalCoordinate};
 use super::spelling::fixture;
 use super::*;
 use crate::analysis::FileRef;
@@ -194,7 +193,7 @@ fn ready_body_nested_template_contract_fails_every_selected_boundary_exactly() {
         let expected = match fault {
             Fault::TemplateKind => {
                 registry.type_templates[inner_template].body =
-                    TemplateBody::Enum(Vec::new().into());
+                    TemplateBody::Enum(Some(Vec::new().into()));
                 GenericInvariant::TemplateKindMismatch {
                     template: inner_template,
                     expected: TypeInstKind::Enum,
@@ -258,19 +257,24 @@ fn ready_body_matcher_visits_deep_borrowed_template_once_per_node() {
         .mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(22))
         .expect("the shallow seed row mints Ready");
     let depth = MAX_INSTANTIATIONS;
-    let mut expected = name("T");
+    // A `List<List<...<T>>>` chain built directly in the arena. The node chain is
+    // what the matcher walks, and building it here rather than as a written
+    // expression is the point of the arena: a shape this deep costs one node per
+    // level and needs no recursive construction, traversal, or destructor.
+    let mut expected = param_shape(&registry, "T", &name("T"));
     let mut actual = GArg::Scalar(ScalarType::Int);
     {
         let mut collections = registry.collections.borrow_mut();
+        let mut arena = registry.arena.borrow_mut();
         collections.reserve(depth);
         for index in 0..depth {
             collections.push(CollSpec::List { elem: actual });
             actual = GArg::Collection(coll(index as u16));
-            expected = apply("List", vec![expected]);
+            expected = arena.list(expected).expect("the arena admits the chain");
         }
     }
     registry.type_templates[0].body =
-        TemplateBody::Struct(vec![(CompilerSpellingId::VALUE, expected)].into());
+        TemplateBody::Struct(Some(vec![(CompilerSpellingId::VALUE, expected)].into()));
     registry.generics.borrow_mut().type_insts[0].state =
         TypeInstState::Ready(InstBody::Struct(vec![("value".to_string(), actual)]));
     let owner_before = stable_snapshot(&registry);
@@ -288,53 +292,32 @@ fn ready_body_matcher_visits_deep_borrowed_template_once_per_node() {
     );
     assert_eq!(stable_snapshot(&registry), owner_before);
     assert_eq!(draft_snapshot(&draft), draft_before);
-
-    // Remove the hostile deep template iteratively so the test also avoids a
-    // recursive destructor after proving the production matcher is iterative.
-    let body = std::mem::replace(
-        &mut registry.type_templates[0].body,
-        TemplateBody::Struct(vec![(CompilerSpellingId::VALUE, name("T"))].into()),
-    );
-    let TemplateBody::Struct(mut fields) = body else {
-        panic!("Deep remains struct-shaped")
-    };
-    // Moved out of the shared entries rather than cloned: the replaced body holds the
-    // only handle to them, and a deep type expression is as hostile to a recursive
-    // `Clone` as it is to a recursive `Drop`.
-    let entries = Rc::get_mut(&mut fields).expect("the replaced body is the only handle");
-    let mut current = std::mem::replace(&mut entries[0].1, name("T"));
-    loop {
-        match current {
-            TypeExpr::Apply { mut args, .. } => {
-                current = args.pop().expect("each List has one argument");
-            }
-            TypeExpr::Name { .. } => break,
-            TypeExpr::Optional { .. } | TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => {
-                panic!("the deep matcher fixture contains only List and T")
-            }
-        }
-    }
 }
 
 #[test]
 fn ready_body_matcher_preserves_alias_precedence_over_template_parameters() {
-    let mut alias = BTreeMap::new();
-    // The matcher reads the expansion only; the terminal coordinate rides on the
-    // row for the diagnostic path and is a fixture default here.
-    alias.insert(
-        "Alias".to_string(),
-        ExpandedAlias {
-            ty: name("int"),
-            terminal: TerminalCoordinate {
-                at: FileRef::admitted(0),
-                span: SourceSpan::default(),
-            },
-        },
-    );
+    // A template whose one parameter is spelled exactly like a declared alias. The
+    // alias wins where the member is normalized, so the Ready body holds the alias's
+    // target and not the argument the instantiation was minted with.
     let mut alias_template = template("AliasBox", vec![("value", name("Alias"))]);
     alias_template.type_params = vec![(fixture::spelling_id("Alias"), None)];
-    let mut registry = registry(vec![alias_template]);
-    registry.aliases = alias;
+    let mut registry = registry(Vec::new());
+    let target = {
+        let span = registry
+            .spellings()
+            .push_span(SourceSpan::default())
+            .expect("the fixture span table admits a row");
+        let mut arena = registry.arena.borrow_mut();
+        let shape = arena
+            .scalar(ScalarType::Int)
+            .expect("the arena admits a scalar");
+        let anchor = arena
+            .anchor_at(shape, FileRef::admitted(0), span, None)
+            .expect("the arena admits an anchor");
+        AliasRow { shape, anchor }
+    };
+    registry.alias_rows.insert("Alias".to_string(), target);
+    intern_fixture_templates(&mut registry, vec![alias_template]);
     let mut draft = fresh_draft();
     let id = registry
         .mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Text)], site(23))
@@ -352,8 +335,9 @@ fn ready_body_matcher_preserves_alias_precedence_over_template_parameters() {
                 == &vec![("value".to_string(), GArg::Scalar(ScalarType::Int))]
     ));
     assert_eq!(
-        visits, 2,
-        "the alias name and expanded scalar are visited once"
+        visits, 1,
+        "the member resolved to the alias's target where it was normalized, so the \
+         matcher visits one node rather than a name and its expansion"
     );
     assert_eq!(builds, 1);
     assert_eq!(stable_snapshot(&registry), owner_before);
@@ -413,12 +397,12 @@ fn ready_enum_payload_targets_are_checked_before_shape_or_durable_projection() {
 
 #[test]
 fn ready_template_id_mismatch_is_typed_after_body_id_validation() {
-    let mut registry = registry(reserved_templates());
+    let mut registry = reserved_registry(Vec::new());
     let mut draft = fresh_draft();
     let enum_id = registry
         .instantiate_reserved_option(&mut draft, GArg::Scalar(ScalarType::Int), site(2))
         .expect("Option row mints ready");
-    registry.type_templates[0].body = TemplateBody::Struct(Vec::new().into());
+    registry.type_templates[0].body = TemplateBody::Struct(Some(Vec::new().into()));
     let expected = GenericInvariant::TemplateKindMismatch {
         template: 0,
         expected: TypeInstKind::Struct,

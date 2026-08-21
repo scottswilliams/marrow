@@ -32,6 +32,12 @@ pub(super) struct ResourceDeclId(usize);
 pub(super) struct ResourceRow<'a> {
     pub(super) decl: &'a ResourceDecl,
     pub(super) record: &'a RecordInfo,
+    /// The file the resource declaration — and therefore every member type
+    /// annotation this row's consumers normalize — was written in. A store's own
+    /// file is a different answer: a store in one file may bind a resource declared
+    /// in another, and normalizing a member annotation against the store's file
+    /// would address bytes the reader never wrote there.
+    pub(super) at: FileRef,
 }
 
 /// Every `resource` declaration the type registry admitted, addressed by
@@ -55,12 +61,16 @@ impl<'a> ResourceDirectory<'a> {
     ) -> Self {
         let mut rows = Vec::new();
         let mut by_spelling = BTreeMap::new();
-        for (_, _, decl) in resources {
+        for (at, _, decl) in resources {
             let Some(record) = records.by_name(&decl.name) else {
                 continue;
             };
             let id = ResourceDeclId(rows.len());
-            rows.push(ResourceRow { decl, record });
+            rows.push(ResourceRow {
+                decl,
+                record,
+                at: *at,
+            });
             // A repeated resource name is refused by the declare pass, which keeps the
             // first declaration; answering the spelling with the first row is the same
             // choice, spelled once.

@@ -91,7 +91,7 @@ fn the_reserved_prefix_allocates_no_row_and_charges_nothing() {
     let generation = GenerationBudget::default();
     let spellings = CompilerSpellings::new(Vec::new(), generation.clone());
     assert_eq!(spellings.dynamic_rows(), 0);
-    assert_eq!(spellings.spans().len(), 0);
+    assert_eq!(spellings.span_rows(), 0);
     assert_eq!(generation.minted_units(), 0);
     for id in [CompilerSpellingId::OPTION, CompilerSpellingId::VALUE] {
         assert!(!spellings.spelling(id).render().is_empty());
@@ -230,7 +230,7 @@ fn a_forced_hash_collision_is_resolved_by_the_byte_compare() {
     // for any content is the wrong row. Planting it behind the real row would let an
     // index that skipped the byte compare still pass by accident.
     let alpha_row = 0_u32;
-    for candidates in spellings.index.values_mut() {
+    for candidates in spellings.rows.get_mut().index.values_mut() {
         candidates.retain(|row| *row != alpha_row);
         candidates.insert(0, alpha_row);
     }
@@ -298,7 +298,7 @@ fn the_row_and_handle_layouts_are_pinned() {
 /// table never invents bytes for a row it cannot address.
 #[test]
 fn a_coordinate_outside_the_decoded_corpus_refuses() {
-    let mut spellings = CompilerSpellings::new(vec![None], GenerationBudget::default());
+    let spellings = CompilerSpellings::new(vec![None], GenerationBudget::default());
     let refusal = spellings.intern(
         FileRef::admitted(0),
         SourceSpan {
@@ -339,7 +339,7 @@ fn the_reserved_templates_hold_only_reserved_ids() {
         0,
         "the reserved vocabulary mints no source row"
     );
-    assert_eq!(registry.spellings().spans().len(), 0);
+    assert_eq!(registry.spellings().span_rows(), 0);
 
     let templates = &registry.type_templates;
     assert_eq!(templates.len(), 2);
@@ -355,8 +355,8 @@ fn the_reserved_templates_hold_only_reserved_ids() {
             .collect::<Vec<_>>(),
         vec![CompilerSpellingId::T]
     );
-    let TemplateBody::Enum(variants) = &option.body else {
-        panic!("Option is an enum template")
+    let TemplateBody::Enum(Some(variants)) = &option.body else {
+        panic!("Option is a filled enum template")
     };
     assert_eq!(
         variants.iter().map(|v| v.name).collect::<Vec<_>>(),
@@ -375,8 +375,8 @@ fn the_reserved_templates_hold_only_reserved_ids() {
             .collect::<Vec<_>>(),
         vec![CompilerSpellingId::T, CompilerSpellingId::E]
     );
-    let TemplateBody::Enum(variants) = &result.body else {
-        panic!("Result is an enum template")
+    let TemplateBody::Enum(Some(variants)) = &result.body else {
+        panic!("Result is a filled enum template")
     };
     assert_eq!(
         variants.iter().map(|v| v.name).collect::<Vec<_>>(),
@@ -448,8 +448,8 @@ fn a_user_template_mints_rows_addressing_its_own_source() {
         assert!(!id.is_reserved(), "`{expected}` is a source spelling");
         assert_eq!(registry.spellings().spelling(id).render(), expected);
     }
-    let TemplateBody::Struct(fields) = &info.body else {
-        panic!("Holder is a struct template")
+    let TemplateBody::Struct(Some(fields)) = &info.body else {
+        panic!("Holder is a filled struct template")
     };
     assert_eq!(registry.spellings().spelling(fields[0].0).render(), "kept");
     assert!(!fields[0].0.is_reserved());
@@ -457,5 +457,5 @@ fn a_user_template_mints_rows_addressing_its_own_source() {
     // Three fresh rows — the template name, its parameter, and its field — and three
     // span rows beside them, each addressing the declaration's own bytes.
     assert_eq!(registry.spellings().dynamic_rows(), 3);
-    assert_eq!(registry.spellings().spans().len(), 3);
+    assert_eq!(registry.spellings().span_rows(), 3);
 }

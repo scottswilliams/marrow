@@ -726,13 +726,9 @@ impl TypeMetadataView<'_> {
     ) -> Result<(), GenericInvariant> {
         let template = self.registry.template_for_args(inst.template, &inst.args)?;
         let mismatch = || GenericInvariant::ReadyBodyShapeMismatch(inst.id);
-        // The parameter positions, in declaration order. A lookup scans them, so a
-        // repeated parameter name still binds the first position exactly as the
-        // keyed map it replaces did.
-        let param_indices: Vec<CompilerSpellingId> =
-            template.type_params.iter().map(|(name, _)| *name).collect();
         match (&template.body, body) {
-            (TemplateBody::Struct(expected), InstBody::Struct(actual)) => {
+            (TemplateBody::Struct(_), InstBody::Struct(actual)) => {
+                let expected = template.body.struct_fields(inst.template)?;
                 if expected.len() != actual.len() {
                     return Err(mismatch());
                 }
@@ -744,10 +740,9 @@ impl TypeMetadataView<'_> {
                         .spellings()
                         .matches(*expected_name, actual_name)
                         || !self.ready_body_arg_matches(
-                            expected_ty,
+                            *expected_ty,
                             *actual_arg,
                             &inst.args,
-                            &param_indices,
                             scratch,
                         )?
                     {
@@ -755,7 +750,8 @@ impl TypeMetadataView<'_> {
                     }
                 }
             }
-            (TemplateBody::Enum(expected), InstBody::Enum(actual)) => {
+            (TemplateBody::Enum(_), InstBody::Enum(actual)) => {
+                let expected = template.body.enum_variants(inst.template)?;
                 if expected.len() != actual.len() {
                     return Err(mismatch());
                 }
@@ -776,10 +772,9 @@ impl TypeMetadataView<'_> {
                             .spellings()
                             .matches(expected_field.name, actual_name)
                             || !self.ready_body_arg_matches(
-                                &expected_field.ty,
+                                expected_field.ty,
                                 *actual_arg,
                                 &inst.args,
-                                &param_indices,
                                 scratch,
                             )?
                         {
@@ -794,65 +789,43 @@ impl TypeMetadataView<'_> {
         Ok(())
     }
 
-    fn ready_body_arg_matches<'a>(
-        &'a self,
-        expected: &'a TypeExpr,
+    /// Whether the argument a Ready body holds is what the template's normalized
+    /// member denotes under `args`.
+    ///
+    /// A shape walk, so every question is an identity comparison: a member that is a
+    /// type parameter carries its own position, an alias was resolved to its target
+    /// where the target was interned, and a member that names a declaration carries
+    /// the occurrence that won the name. None of those is recovered from a spelling
+    /// here, because comparing a stored name against a rendered one is how a Ready
+    /// body and the template it came from stop being the same fact.
+    fn ready_body_arg_matches(
+        &self,
+        expected: ShapeId,
         actual: GArg,
         args: &[GArg],
-        param_indices: &[CompilerSpellingId],
         scratch: &MetadataScratch,
     ) -> Result<bool, GenericInvariant> {
-        let mut pending: Vec<(&TypeExpr, GArg)> = vec![(expected, actual)];
+        let mut pending: Vec<(ShapeId, GArg)> = vec![(expected, actual)];
         while let Some((expected, actual)) = pending.pop() {
             #[cfg(test)]
             READY_BODY_MATCH_VISITS.with(|count| count.set(count.get() + 1));
-            match expected {
-                TypeExpr::Name { text, .. } => {
-                    if let Some(expanded) = self.registry.aliases.get(text).map(|row| &row.ty) {
-                        pending.push((expanded, actual));
-                        continue;
-                    }
-                    if let Some(index) = param_indices
-                        .iter()
-                        .position(|name| self.registry.spellings().matches(*name, text))
-                    {
-                        if args.get(index).copied() != Some(actual) {
-                            return Ok(false);
-                        }
-                        continue;
-                    }
-                    if let Some(scalar) = ScalarType::from_spelling(text) {
-                        if actual != GArg::Scalar(scalar) {
-                            return Ok(false);
-                        }
-                        continue;
-                    }
-                    let matches = match actual {
-                        GArg::Nominal(id) => self
-                            .registry
-                            .nominals
-                            .get(id.0 as usize)
-                            .is_some_and(|info| info.name.as_str() == text.as_str()),
-                        GArg::Struct(id) => scratch.declared_struct(id).is_some_and(|row| {
-                            self.registry.structs[row].name.as_str() == text.as_str()
-                        }),
-                        GArg::Enum(id) => scratch.declared_enum(id).is_some_and(|row| {
-                            self.registry.enums[row].name.as_str() == text.as_str()
-                        }),
-                        GArg::Scalar(_) | GArg::Group(_) | GArg::Collection(_) | GArg::Param(_) => {
-                            false
-                        }
-                    };
-                    if !matches {
+            match self.registry.shape_of(expected)? {
+                Shape::Param(index) => {
+                    if args.get(index.position()).copied() != Some(actual) {
                         return Ok(false);
                     }
                 }
-                TypeExpr::Apply {
-                    head, args: nested, ..
-                } if head == "List" => {
-                    let [expected_elem] = nested.as_slice() else {
+                Shape::Scalar(scalar) => {
+                    if actual != GArg::Scalar(scalar) {
                         return Ok(false);
-                    };
+                    }
+                }
+                Shape::Named(decl) => {
+                    if !self.registry.binding_denotes(decl, actual) {
+                        return Ok(false);
+                    }
+                }
+                Shape::List(expected_elem) => {
                     let GArg::Collection(index) = actual else {
                         return Ok(false);
                     };
@@ -863,12 +836,10 @@ impl TypeMetadataView<'_> {
                     };
                     pending.push((expected_elem, elem));
                 }
-                TypeExpr::Apply {
-                    head, args: nested, ..
-                } if head == "Map" => {
-                    let [expected_key, expected_value] = nested.as_slice() else {
-                        return Ok(false);
-                    };
+                Shape::Map {
+                    key: expected_key,
+                    value: expected_value,
+                } => {
                     let GArg::Collection(index) = actual else {
                         return Ok(false);
                     };
@@ -880,9 +851,7 @@ impl TypeMetadataView<'_> {
                     pending.push((expected_value, value));
                     pending.push((expected_key, key));
                 }
-                TypeExpr::Apply {
-                    head, args: nested, ..
-                } => {
+                Shape::Applied { head, children } => {
                     let id = match actual {
                         GArg::Struct(id) => TypeInstId::Record(id),
                         GArg::Enum(id) => TypeInstId::Enum(id),
@@ -908,19 +877,22 @@ impl TypeMetadataView<'_> {
                             actual: expected_kind,
                         });
                     }
+                    let nested = self.registry.shape_slice(children);
                     if !self
                         .registry
-                        .spellings()
-                        .matches(nested_template.name, head.as_str())
+                        .head_denotes(head, nested_inst.template, nested_template)
                         || nested.len() != nested_inst.args.len()
                     {
                         return Ok(false);
                     }
                     for (expected, actual) in nested.iter().zip(&nested_inst.args).rev() {
-                        pending.push((expected, *actual));
+                        pending.push((*expected, *actual));
                     }
                 }
-                TypeExpr::Optional { .. } | TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => {
+                Shape::Optional(_)
+                | Shape::UnresolvedName
+                | Shape::UnresolvedRoot(_)
+                | Shape::Unsupported(_) => {
                     return Ok(false);
                 }
             }

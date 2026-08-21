@@ -119,7 +119,7 @@ pub(super) fn resolve_type(
     env: TypeEnv,
     site: MintSite<'_>,
 ) -> Result<LTy, ResolveError> {
-    let expanded = records.expand(annotation);
+    let expanded = records.function_annotation_legacy_expand(annotation);
     resolve_expanded(records, draft, durable, &expanded, env, site)
 }
 
@@ -557,6 +557,305 @@ fn unify_apply_with(
             Ok(())
         }
     }
+}
+
+/// Infer a template's type arguments from one member's normalized type and the
+/// argument written at it.
+///
+/// The shape twin of [`unify_type_param`], for the two construction-inference sites
+/// whose expectation is a template member. A member normalized into the arena carries
+/// its own parameter positions and its own alias resolution, so the walk binds
+/// `subst[i]` directly instead of matching a name written in one declaration against
+/// a list rendered out of another. `type_params` is read for prose alone.
+pub(super) fn unify_shape_param(
+    records: &TypeRegistry,
+    type_params: &[(String, Option<TypeConstraint>)],
+    shape: ShapeId,
+    got: LTy,
+    subst: &mut [Option<GArg>],
+) -> Result<(), UnifyError> {
+    records.with_metadata_session(|metadata| {
+        if let Some(arg) = got.to_bare().as_garg() {
+            metadata.validate_type_arguments(&[arg])?;
+        }
+        unify_shape_with(records, metadata, type_params, shape, got, subst)
+    })
+}
+
+/// The name a parameter position was declared with, for prose only.
+fn param_spelling(type_params: &[(String, Option<TypeConstraint>)], at: TypeParamIndex) -> &str {
+    type_params
+        .get(at.position())
+        .map_or("_", |(name, _)| name.as_str())
+}
+
+fn unify_shape_with(
+    records: &TypeRegistry,
+    metadata: &mut TypeMetadataSession<'_>,
+    type_params: &[(String, Option<TypeConstraint>)],
+    shape: ShapeId,
+    got: LTy,
+    subst: &mut [Option<GArg>],
+) -> Result<(), UnifyError> {
+    match records.shape_projection(shape)? {
+        ShapeProjection::Param(index) => {
+            unify_shape_binding(records, metadata, type_params, index, got, subst)
+        }
+        ShapeProjection::Scalar(scalar) => {
+            unify_shape_exact(records, metadata, LTy::bare_scalar(scalar), got)
+        }
+        ShapeProjection::Nominal(id) => unify_shape_exact(
+            records,
+            metadata,
+            LTy::Nominal {
+                id,
+                optional: false,
+            },
+            got,
+        ),
+        ShapeProjection::Struct(ty) => unify_shape_exact(
+            records,
+            metadata,
+            LTy::Struct {
+                ty,
+                optional: false,
+            },
+            got,
+        ),
+        ShapeProjection::Enum(ty) => unify_shape_exact(
+            records,
+            metadata,
+            LTy::Enum {
+                ty,
+                optional: false,
+            },
+            got,
+        ),
+        ShapeProjection::Record(ty) => unify_shape_exact(
+            records,
+            metadata,
+            LTy::Record {
+                ty,
+                optional: false,
+            },
+            got,
+        ),
+        ShapeProjection::Optional(inner) => {
+            if !got.is_optional() {
+                return Err(UnifyError::Mismatch(format!(
+                    "expected an optional argument, found `{}`",
+                    got.spelling_in(records, metadata)?
+                )));
+            }
+            unify_shape_with(records, metadata, type_params, inner, got.to_bare(), subst)
+        }
+        ShapeProjection::List(elem) => {
+            let LTy::Collection {
+                idx,
+                optional: false,
+            } = got
+            else {
+                return Err(UnifyError::Mismatch(format!(
+                    "expected a List, found `{}`",
+                    got.spelling_in(records, metadata)?
+                )));
+            };
+            match metadata.collection_spec(idx)? {
+                CollSpec::List { elem: got_elem } => unify_shape_with(
+                    records,
+                    metadata,
+                    type_params,
+                    elem,
+                    garg_to_lty(got_elem),
+                    subst,
+                ),
+                CollSpec::Map { .. } => Err(UnifyError::Mismatch(format!(
+                    "expected a List, found `{}`",
+                    got.spelling_in(records, metadata)?
+                ))),
+            }
+        }
+        ShapeProjection::Map { key, value } => {
+            let LTy::Collection {
+                idx,
+                optional: false,
+            } = got
+            else {
+                return Err(UnifyError::Mismatch(format!(
+                    "expected a Map, found `{}`",
+                    got.spelling_in(records, metadata)?
+                )));
+            };
+            match metadata.collection_spec(idx)? {
+                CollSpec::Map {
+                    key: got_key,
+                    value: got_value,
+                } => {
+                    unify_shape_with(
+                        records,
+                        metadata,
+                        type_params,
+                        key,
+                        garg_to_lty(got_key),
+                        subst,
+                    )?;
+                    unify_shape_with(
+                        records,
+                        metadata,
+                        type_params,
+                        value,
+                        garg_to_lty(got_value),
+                        subst,
+                    )
+                }
+                CollSpec::List { .. } => Err(UnifyError::Mismatch(format!(
+                    "expected a Map, found `{}`",
+                    got.spelling_in(records, metadata)?
+                ))),
+            }
+        }
+        ShapeProjection::Applied { template, children } => unify_shape_application(
+            records,
+            metadata,
+            type_params,
+            template,
+            &children,
+            got,
+            subst,
+        ),
+        // The malformed collection forms keep the sentence the head's own arity rule
+        // writes: the head is known, so the report names what it takes rather than
+        // calling the whole annotation unsupported.
+        ShapeProjection::CollectionArity(CollectionKind::List) => Err(UnifyError::Mismatch(
+            "`List` takes one type argument".to_string(),
+        )),
+        ShapeProjection::CollectionArity(CollectionKind::Map) => Err(UnifyError::Mismatch(
+            "`Map` takes two type arguments".to_string(),
+        )),
+        ShapeProjection::Unsupported => Err(UnifyError::Mismatch(
+            "this parameter type is not supported for generic inference".to_string(),
+        )),
+    }
+}
+
+/// Match an argument against the one concrete type a member shape denotes.
+fn unify_shape_exact(
+    records: &TypeRegistry,
+    metadata: &mut TypeMetadataSession<'_>,
+    expected: LTy,
+    got: LTy,
+) -> Result<(), UnifyError> {
+    if expected == got {
+        return Ok(());
+    }
+    Err(UnifyError::Mismatch(format!(
+        "expected `{}`, found `{}`",
+        expected.spelling_in(records, metadata)?,
+        got.spelling_in(records, metadata)?
+    )))
+}
+
+/// Bind one type-parameter position to the argument written at it.
+fn unify_shape_binding(
+    records: &TypeRegistry,
+    metadata: &mut TypeMetadataSession<'_>,
+    type_params: &[(String, Option<TypeConstraint>)],
+    index: TypeParamIndex,
+    got: LTy,
+    subst: &mut [Option<GArg>],
+) -> Result<(), UnifyError> {
+    let name = param_spelling(type_params, index);
+    if got.is_optional() {
+        return Err(UnifyError::Mismatch(format!(
+            "type parameter `{name}` matches a bare value, but the argument is `{}`",
+            got.spelling_in(records, metadata)?
+        )));
+    }
+    let arg = got.as_garg().ok_or_else(|| {
+        UnifyError::Mismatch(format!(
+            "`{}` is not a value type that can instantiate `{name}`",
+            got.spelling(records)
+        ))
+    })?;
+    let Some(slot) = subst.get_mut(index.position()) else {
+        return Err(UnifyError::Mismatch(format!(
+            "type parameter `{name}` is outside this template's parameter list"
+        )));
+    };
+    match *slot {
+        None => *slot = Some(arg),
+        Some(previous) if previous == arg => {}
+        Some(previous) => {
+            let previous = garg_to_lty(previous).spelling_in(records, metadata)?;
+            let current = garg_to_lty(arg).spelling_in(records, metadata)?;
+            return Err(UnifyError::Mismatch(format!(
+                "type parameter `{name}` is inferred as both `{previous}` and `{current}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Unify an applied member shape against an argument: the argument must instantiate
+/// the same template, and each argument shape unifies positionally.
+///
+/// In its own frame: an application recurses once per nesting level, and the mint
+/// depth bound multiplies whatever the frame holds.
+fn unify_shape_application(
+    records: &TypeRegistry,
+    metadata: &mut TypeMetadataSession<'_>,
+    type_params: &[(String, Option<TypeConstraint>)],
+    template: usize,
+    children: &[ShapeId],
+    got: LTy,
+    subst: &mut [Option<GArg>],
+) -> Result<(), UnifyError> {
+    let head = records.template_name(template).render().into_owned();
+    if children.len() != records.template_type_params(template).len() {
+        return Err(UnifyError::Mismatch(format!(
+            "`{head}` takes {} type argument(s)",
+            records.template_type_params(template).len()
+        )));
+    }
+    let inst_id = match got {
+        LTy::Struct {
+            ty,
+            optional: false,
+        } => TypeInstId::Record(ty),
+        LTy::Enum {
+            ty,
+            optional: false,
+        } => TypeInstId::Enum(ty),
+        _ => {
+            return Err(UnifyError::Mismatch(format!(
+                "expected a {head}, found `{}`",
+                got.spelling_in(records, metadata)?
+            )));
+        }
+    };
+    let Some((got_template, got_args)) = metadata.instantiation_of(inst_id)? else {
+        return Err(UnifyError::Mismatch(format!(
+            "expected a {head}, found `{}`",
+            got.spelling_in(records, metadata)?
+        )));
+    };
+    if got_template != template {
+        return Err(UnifyError::Mismatch(format!(
+            "expected a {head}, found `{}`",
+            got.spelling_in(records, metadata)?
+        )));
+    }
+    for (child, got_arg) in children.iter().zip(&got_args) {
+        unify_shape_with(
+            records,
+            metadata,
+            type_params,
+            *child,
+            garg_to_lty(*got_arg),
+            subst,
+        )?;
+    }
+    Ok(())
 }
 
 /// Resolve a concrete named type (a scalar spelling or a declared nominal/struct/

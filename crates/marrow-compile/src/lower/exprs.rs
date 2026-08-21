@@ -1517,7 +1517,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return None;
             }
             let got = self.lower_expr(&argument.value)?;
-            let expanded = self.records.expand(&param.ty);
+            let expanded = self.records.function_annotation_legacy_expand(&param.ty);
             if let Err(error) = unify_type_param(
                 self.records,
                 &template.type_params,
@@ -2301,8 +2301,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return None;
             };
             let got = self.lower_expr(&argument.value)?;
-            let expanded = self.records.expand(field_ty);
-            if let Err(error) = unify_type_param(self.records, &params, &expanded, got, &mut subst)
+            if let Err(error) = unify_shape_param(self.records, &params, *field_ty, got, &mut subst)
             {
                 self.reject_unification(
                     error,
@@ -2414,8 +2413,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return None;
             };
             let got = self.lower_expr(&argument.value)?;
-            let expanded = self.records.expand(field_ty);
-            if let Err(error) = unify_type_param(self.records, &params, &expanded, got, &mut subst)
+            if let Err(error) = unify_shape_param(self.records, &params, *field_ty, got, &mut subst)
             {
                 self.reject_unification(
                     error,

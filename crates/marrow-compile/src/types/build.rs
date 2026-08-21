@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::decl::Declared;
+use crate::types::generation::MAX_MINTED_UNITS;
 
 /// Settle the occurrence that claimed its name with what the ledger recorded.
 ///
@@ -11,6 +12,15 @@ use crate::decl::Declared;
 /// no slot for it to write and no second answer for the name to carry. That is the
 /// whole of the once-written rule — it is not checked here because it is not a state
 /// a caller can express.
+/// The ordinal the next registered template will occupy.
+///
+/// Read from the owner rather than counted alongside it: the reserved toolchain
+/// generics occupy the first rows, and a second count of them is a second answer to
+/// which row a template is.
+fn template_ordinal(registry: &TypeRegistry<'_>) -> u32 {
+    registry.type_templates.len() as u32
+}
+
 fn settle_claim(admission: &mut AdmissionDirectory, admitted: NameAdmission, declared: Declared) {
     if let NameAdmission::Winner(winner) = admitted {
         admission.settle(winner, declared.into());
@@ -29,15 +39,6 @@ fn settle_claim(admission: &mut AdmissionDirectory, admitted: NameAdmission, dec
 /// at, and a fabricated coordinate would let a diagnostic name a place that does
 /// not exist.
 pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
-    let param = |name: &str| TypeExpr::Name {
-        text: name.to_string(),
-        segment_spans: Vec::new(),
-        span: SourceSpan::default(),
-    };
-    let payload = |ty: TypeExpr| TemplatePayload {
-        name: CompilerSpellingId::VALUE,
-        ty,
-    };
     vec![
         TypeTemplate {
             name: CompilerSpellingId::OPTION,
@@ -45,19 +46,7 @@ pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
             name_span: SourceSpan::default(),
             reserved: Some(Reserved::Option),
             type_params: vec![(CompilerSpellingId::T, None)],
-            body: TemplateBody::Enum(
-                vec![
-                    TemplateVariant {
-                        name: CompilerSpellingId::NONE,
-                        payload: Vec::new(),
-                    },
-                    TemplateVariant {
-                        name: CompilerSpellingId::SOME,
-                        payload: vec![payload(param("T"))],
-                    },
-                ]
-                .into(),
-            ),
+            body: TemplateBody::Enum(None),
         },
         TypeTemplate {
             name: CompilerSpellingId::RESULT,
@@ -65,21 +54,96 @@ pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
             name_span: SourceSpan::default(),
             reserved: Some(Reserved::Result),
             type_params: vec![(CompilerSpellingId::T, None), (CompilerSpellingId::E, None)],
-            body: TemplateBody::Enum(
-                vec![
-                    TemplateVariant {
-                        name: CompilerSpellingId::OK,
-                        payload: vec![payload(param("T"))],
-                    },
-                    TemplateVariant {
-                        name: CompilerSpellingId::ERR,
-                        payload: vec![payload(param("E"))],
-                    },
-                ]
-                .into(),
-            ),
+            body: TemplateBody::Enum(None),
         },
     ]
+}
+
+/// The reserved prefix's fixed row count: 2 declaration rows (`Option`, `Result`),
+/// 4 variant rows (`none`, `some`, `ok`, `err`), 3 payload rows (`some.value`,
+/// `ok.value`, `err.value`), and the 2 global parameter shapes those payloads denote.
+/// Zero edges, zero spans, zero anchors — the graph is fixed at compile time and
+/// points at no source.
+pub(super) const RESERVED_PREFIX_UNITS: u64 = 11;
+
+/// The prefix fits inside the bound it is debited against, so the toolchain's own
+/// vocabulary can never be the charge that crosses a program's budget.
+const _: () = assert!(RESERVED_PREFIX_UNITS <= MAX_MINTED_UNITS);
+
+/// Normalize the reserved graph's members, consuming the prepaid prefix.
+///
+/// The two global parameter shapes are interned directly rather than by normalizing a
+/// written `T`/`E`: a reserved template has no source, and fabricating a file and span
+/// so its payload could take the ordinary interning door would let a diagnostic name a
+/// place that does not exist.
+///
+/// The rows are drawn against the atomic debit taken before any source mint, never
+/// charged a second time. Both halves of that are checked here rather than assumed:
+/// the graph must append exactly the prepaid count, and the budget must not have moved
+/// while it did.
+pub(super) fn intern_reserved_prefix(
+    registry: &mut TypeRegistry<'_>,
+) -> Result<(), GenericInvariant> {
+    let before = registry.generation.minted_units();
+    let mut rows: u64 = 0;
+    let (param_t, param_e) = {
+        let mut arena = registry.arena.borrow_mut();
+        let param_t = arena
+            .param(TypeParamIndex::from_position(0))
+            .map_err(|_| GenericInvariant::Normalization)?;
+        let param_e = arena
+            .param(TypeParamIndex::from_position(1))
+            .map_err(|_| GenericInvariant::Normalization)?;
+        rows += 2;
+        (param_t, param_e)
+    };
+    let payload = |ty: ShapeId| TemplatePayload {
+        name: CompilerSpellingId::VALUE,
+        ty,
+    };
+    let option = vec![
+        TemplateVariant {
+            name: CompilerSpellingId::NONE,
+            payload: Vec::new(),
+        },
+        TemplateVariant {
+            name: CompilerSpellingId::SOME,
+            payload: vec![payload(param_t)],
+        },
+    ];
+    let result = vec![
+        TemplateVariant {
+            name: CompilerSpellingId::OK,
+            payload: vec![payload(param_t)],
+        },
+        TemplateVariant {
+            name: CompilerSpellingId::ERR,
+            payload: vec![payload(param_e)],
+        },
+    ];
+    for variants in [&option, &result] {
+        rows += 1;
+        rows += variants.len() as u64;
+        rows += variants
+            .iter()
+            .map(|variant| variant.payload.len() as u64)
+            .sum::<u64>();
+    }
+    for (reserved, variants) in [(Reserved::Option, option), (Reserved::Result, result)] {
+        // Located by its reserved tag rather than by a literal row, so the prefix's
+        // fixed order is stated in one place and a reorder cannot silently give one
+        // reserved generic the other's members.
+        let row = registry
+            .type_templates
+            .iter()
+            .position(|template| template.reserved == Some(reserved))
+            .ok_or(GenericInvariant::ReservedTemplateMissing(reserved))?;
+        registry.type_templates[row].body = TemplateBody::Enum(Some(variants.into()));
+    }
+    if rows != RESERVED_PREFIX_UNITS || registry.generation.minted_units() != before {
+        return Err(GenericInvariant::ReservedPrefixDrift);
+    }
+    Ok(())
 }
 
 /// Register every generic `struct`/`enum` (one carrying type parameters) as a
@@ -89,12 +153,13 @@ pub(super) fn reserved_templates() -> Vec<TypeTemplate> {
 /// structurally unadmitted member (a group, key, `required` keyword, optional field,
 /// or category/nested enum member) is a `check.unsupported`; a defective template is
 /// dropped so no `Name<Args>` use resolves against it.
-pub(super) fn register_type_templates(
+pub(super) fn register_type_templates<'a>(
     registry: &mut TypeRegistry,
-    structs: &[(FileRef, FileIdentity, &StructDecl)],
-    enums: &[(FileRef, FileIdentity, &EnumDecl)],
+    structs: &'a [(FileRef, FileIdentity, &'a StructDecl)],
+    enums: &'a [(FileRef, FileIdentity, &'a EnumDecl)],
     diagnostics: &mut DiagnosticCollector,
-) -> Result<(), DeclareError> {
+) -> Result<Vec<PendingTemplateBody<'a>>, DeclareError> {
+    let mut pending: Vec<PendingTemplateBody<'a>> = Vec::new();
     let name_taken = |registry: &TypeRegistry<'_>, name: &str| -> bool {
         ScalarType::from_spelling(name).is_some()
             || registry.aliases.contains_key(name)
@@ -242,13 +307,22 @@ pub(super) fn register_type_templates(
             DeclarationOccurrence::Accepted(NamedTypeKind::Template),
         )?;
         registry.admission.settle(winner, recorded.into());
+        registry.admission.bind(
+            winner,
+            DeclarationBinding::Template(template_ordinal(registry)),
+        );
+        pending.push(PendingTemplateBody {
+            template: registry.type_templates.len(),
+            at: *at,
+            members: PendingMembers::Struct(fields),
+        });
         registry.type_templates.push(TypeTemplate {
             name: name_id,
             file: Some(file.clone()),
             name_span: decl.name_span,
             reserved: None,
             type_params,
-            body: TemplateBody::Struct(fields.into()),
+            body: TemplateBody::Struct(None),
         });
     }
     for ((at, file, decl), decl_id) in enums.iter().zip(enum_ids.iter().copied()) {
@@ -360,9 +434,9 @@ pub(super) fn register_type_templates(
         );
         if let Some(variants) = variants.as_ref() {
             for variant in variants {
-                for payload in &variant.payload {
+                for (_, ty) in &variant.payload {
                     if let Some(row) =
-                        unknown_template_member(registry, &decl.type_params, &payload.ty, file)
+                        unknown_template_member(registry, &decl.type_params, ty, file)
                     {
                         refuse_first(&mut refusal, diagnostics, declared, row);
                     }
@@ -390,14 +464,97 @@ pub(super) fn register_type_templates(
             DeclarationOccurrence::Accepted(NamedTypeKind::Template),
         )?;
         registry.admission.settle(winner, recorded.into());
+        registry.admission.bind(
+            winner,
+            DeclarationBinding::Template(template_ordinal(registry)),
+        );
+        pending.push(PendingTemplateBody {
+            template: registry.type_templates.len(),
+            at: *at,
+            members: PendingMembers::Enum(variants),
+        });
         registry.type_templates.push(TypeTemplate {
             name: name_id,
             file: Some(file.clone()),
             name_span: decl.name_span,
             reserved: None,
             type_params,
-            body: TemplateBody::Enum(variants.into()),
+            body: TemplateBody::Enum(None),
         });
+    }
+    Ok(pending)
+}
+
+/// One registered template's written members, retained from registration until the
+/// fill point normalizes them.
+///
+/// Borrowed, never copied. A template registers before any binding its members may
+/// name is admitted, so its members cannot be normalized where it is registered; the
+/// declaration lists outlive the build, so the annotations are read where they were
+/// parsed rather than cloned into the registry and walked a second time.
+pub(super) struct PendingTemplateBody<'a> {
+    template: usize,
+    at: FileRef,
+    members: PendingMembers<'a>,
+}
+
+enum PendingMembers<'a> {
+    Struct(Vec<(CompilerSpellingId, &'a TypeExpr)>),
+    Enum(Vec<PendingVariant<'a>>),
+}
+
+/// One variant of a registered enum template before its payload is normalized.
+pub(super) struct PendingVariant<'a> {
+    name: CompilerSpellingId,
+    payload: Vec<(CompilerSpellingId, &'a TypeExpr)>,
+}
+
+/// Normalize every registered template's members into the shape arena.
+///
+/// Runs at the fill point, after the reserved graph and the alias rows: a member may
+/// name an alias, and a member's head may name any declaration the passes above
+/// admitted, so this is the first line at which a template body can carry a binding
+/// every consumer below reads the same way. Members are interned under the template's
+/// own parameter list, so a use of a type parameter normalizes to its position and no
+/// fill re-matches a name.
+pub(super) fn fill_template_bodies(
+    registry: &mut TypeRegistry<'_>,
+    pending: &[PendingTemplateBody<'_>],
+) -> Result<(), InternRefusal> {
+    for body in pending {
+        let params: Vec<CompilerSpellingId> = registry.type_templates[body.template]
+            .type_params
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        let env = ParamEnv::of(&params);
+        let filled = match &body.members {
+            PendingMembers::Struct(fields) => {
+                let mut interned = Vec::with_capacity(fields.len());
+                for (name, ty) in fields {
+                    interned.push((*name, registry.intern(ty, body.at, env)?));
+                }
+                TemplateBody::Struct(Some(interned.into()))
+            }
+            PendingMembers::Enum(variants) => {
+                let mut interned = Vec::with_capacity(variants.len());
+                for variant in variants {
+                    let mut payload = Vec::with_capacity(variant.payload.len());
+                    for (name, ty) in &variant.payload {
+                        payload.push(TemplatePayload {
+                            name: *name,
+                            ty: registry.intern(ty, body.at, env)?,
+                        });
+                    }
+                    interned.push(TemplateVariant {
+                        name: variant.name,
+                        payload,
+                    });
+                }
+                TemplateBody::Enum(Some(interned.into()))
+            }
+        };
+        registry.type_templates[body.template].body = filled;
     }
     Ok(())
 }
@@ -523,15 +680,15 @@ fn template_type_param_names(
 /// The named field-type expressions of a generic struct template, or `None` if any
 /// member is not the bare `name: Type` form (matching the concrete-struct rule; the
 /// field types themselves are resolved per instantiation).
-fn template_struct_fields(
+fn template_struct_fields<'a>(
     registry: &mut TypeRegistry<'_>,
     at: FileRef,
     file: &FileIdentity,
-    decl: &StructDecl,
+    decl: &'a StructDecl,
     diagnostics: &mut DiagnosticCollector,
     declared: DeclarationSite<'_>,
     refusal: &mut Option<DeclarationRefusalSummary>,
-) -> Option<Vec<(CompilerSpellingId, TypeExpr)>> {
+) -> Option<Vec<(CompilerSpellingId, &'a TypeExpr)>> {
     let mut fields = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
@@ -607,7 +764,7 @@ fn template_struct_fields(
             ok = false;
             continue;
         };
-        fields.push((name, field.ty.clone()));
+        fields.push((name, &field.ty));
     }
     ok.then_some(fields)
 }
@@ -615,15 +772,15 @@ fn template_struct_fields(
 /// The variants (name plus named payload leaves) of a generic enum template, or
 /// `None` if any member is a `category` or a nested member (a generic enum is flat;
 /// its payload field types are resolved per instantiation).
-fn template_enum_variants(
+fn template_enum_variants<'a>(
     registry: &mut TypeRegistry<'_>,
     at: FileRef,
     file: &FileIdentity,
-    decl: &EnumDecl,
+    decl: &'a EnumDecl,
     diagnostics: &mut DiagnosticCollector,
     declared: DeclarationSite<'_>,
     refusal: &mut Option<DeclarationRefusalSummary>,
-) -> Option<Vec<TemplateVariant>> {
+) -> Option<Vec<PendingVariant<'a>>> {
     let mut variants = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
@@ -688,10 +845,7 @@ fn template_enum_variants(
                 ok = false;
                 continue;
             };
-            payload.push(TemplatePayload {
-                name,
-                ty: field.ty.clone(),
-            });
+            payload.push((name, &field.ty));
         }
         let Some(name) = intern_declared_name(
             registry,
@@ -704,7 +858,7 @@ fn template_enum_variants(
             ok = false;
             continue;
         };
-        variants.push(TemplateVariant { name, payload });
+        variants.push(PendingVariant { name, payload });
     }
     ok.then_some(variants)
 }
@@ -717,7 +871,7 @@ fn template_enum_variants(
 /// declaration list for a name match answers with the *first* homonym rather than
 /// with this row, and it can only be written at all while the pass still borrows
 /// the declaration list for its whole length.
-struct RawAlias<'a> {
+pub(super) struct RawAlias<'a> {
     declared: DeclarationSite<'a>,
     ty: TypeExpr,
     /// The claim this occurrence took on its name. It rides on the row because the
@@ -749,17 +903,39 @@ pub(super) struct TerminalCoordinate {
 /// so adding a `FileRef` rounds the pair to 32 rather than packing to 28.
 const _: () = assert!(size_of::<TerminalCoordinate>() == 32);
 
-/// One alias's finished target: the alias-free expansion, and the coordinate its
-/// terminal was written at.
+/// One alias's retained legacy expansion, held until A5 for the one bridge that still
+/// consumes it.
 ///
-/// The two halves answer different questions and neither substitutes for the other.
-/// The expansion says what the alias *denotes*, and its spans point wherever the
-/// chain's last hop happened to be written. The coordinate says what the reader
-/// *wrote* at the end of that chain, which is the text a diagnostic about an
-/// unresolvable target must render.
+/// What the alias *denotes* and where its terminal was *written* both moved to the
+/// alias row the fill point appends: the row's shape is the denotation and its anchor
+/// addresses the terminal through the arena, so a chain's reported coordinate and the
+/// coordinate the arena holds for that occurrence cannot differ. Keeping a second
+/// coordinate here would be the duplicate answer the arena exists to delete.
+///
+/// `ty` is private and has exactly one reader, [`Self::legacy_expansion`], which
+/// exactly one caller consumes:
+/// [`TypeRegistry::function_annotation_legacy_expand`]. The field, its reader, and
+/// that bridge are deleted together at A5, and this record goes with them.
 pub(super) struct ExpandedAlias {
-    pub(super) ty: TypeExpr,
-    pub(super) terminal: TerminalCoordinate,
+    ty: TypeExpr,
+}
+
+/// The retained record is the expansion and nothing else: 96 bytes, down from the 128
+/// it carried with its own terminal coordinate. The anchor the accounting of record
+/// prices at `+8 B` per retained winner is the [`AliasRow`]'s, written once at the
+/// fill point, so the retained set carries no stride delta at all.
+const _: () = assert!(size_of::<TypeExpr>() == 96);
+const _: () = assert!(size_of::<ExpandedAlias>() == 96);
+
+impl ExpandedAlias {
+    /// The retained alias-free expansion, for the one bridge that still consumes it.
+    ///
+    /// See [`TypeRegistry::function_annotation_legacy_expand`] for the census, the
+    /// isolation boundary, the absence test, and the deletion condition. No other
+    /// reader of this field exists, and the absence test is what keeps it that way.
+    pub(super) fn legacy_expansion(&self) -> &TypeExpr {
+        &self.ty
+    }
 }
 
 /// Resolve the alias declarations to an alias-free name → target map. A
@@ -771,7 +947,7 @@ pub(super) fn build_alias_table<'a>(
     aliases: &'a [(FileRef, FileIdentity, &'a AliasDecl)],
     admission: &mut AdmissionDirectory,
     diagnostics: &mut DiagnosticCollector,
-) -> Result<BTreeMap<String, ExpandedAlias>, DeclareError> {
+) -> Result<(BTreeMap<String, ExpandedAlias>, AcyclicAliases<'a>), DeclareError> {
     let alias_ids: Vec<TypeDeclId> = admission.alias_ids().collect();
     let mut raw: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
     for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
@@ -844,16 +1020,22 @@ pub(super) fn build_alias_table<'a>(
     // is what lets each one be reported from the row that entered the table: the
     // row carries its own declaration site, so the report needs no lookup back
     // into the declaration list and no assertion that such a lookup would hit.
-    let cyclic_membership = alias_cycle_membership(&raw);
+    let (cyclic_membership, dependency_order) = alias_cycle_membership(&raw);
+    let names: Vec<String> = raw.keys().cloned().collect();
     let mut acyclic: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
     let mut cyclic: Vec<(String, RawAlias<'a>)> = Vec::new();
-    for ((name, row), is_cyclic) in raw.into_iter().zip(cyclic_membership) {
+    for ((name, row), is_cyclic) in raw.into_iter().zip(cyclic_membership.iter().copied()) {
         if is_cyclic {
             cyclic.push((name, row));
         } else {
             acyclic.insert(name, row);
         }
     }
+    let order: Vec<String> = dependency_order
+        .into_iter()
+        .filter(|node| !cyclic_membership[*node])
+        .filter_map(|node| names.get(node).cloned())
+        .collect();
     #[cfg(test)]
     bump_alias_cycle(|counts| counts.cyclic_aliases += cyclic.len());
     for (name, row) in cyclic {
@@ -873,16 +1055,117 @@ pub(super) fn build_alias_table<'a>(
     let expanded: BTreeMap<String, ExpandedAlias> = acyclic
         .iter()
         .map(|(name, row)| {
-            let (ty, terminal) = expand_in(&acyclic, &row.ty, row.declared.at);
-            (name.clone(), ExpandedAlias { ty, terminal })
+            (
+                name.clone(),
+                ExpandedAlias {
+                    ty: expand_in(&acyclic, &row.ty),
+                },
+            )
         })
         .collect();
-    Ok(expanded)
+    Ok((
+        expanded,
+        AcyclicAliases {
+            rows: acyclic,
+            order,
+        },
+    ))
+}
+
+/// The acyclic alias partition, retained from intake to validation.
+///
+/// The rows are what the fill point interns and what validation reports from: a row
+/// carries the site its declaration was written at, and recovering that afterwards by
+/// searching the declaration list answers with the first homonym rather than with this
+/// row. `order` is dependency-first over `rows`, taken from the cycle partition's own
+/// finishing order so the graph is walked once for both questions.
+pub(super) struct AcyclicAliases<'a> {
+    pub(super) rows: BTreeMap<String, RawAlias<'a>>,
+    order: Vec<String>,
+}
+
+/// Intern every acyclic alias target into the arena, and install the rows.
+///
+/// The partition is walked in dependency order, so a target naming another alias
+/// finds that alias's row already interned and resolves to it in one lookup. A chain
+/// of any length therefore costs one traversal in total rather than one traversal per
+/// member of it, which is the whole reason the expanded copy is no longer built.
+pub(super) fn intern_alias_rows(
+    registry: &mut TypeRegistry<'_>,
+    acyclic: &AcyclicAliases<'_>,
+) -> Result<(), InternRefusal> {
+    let mut rows = AliasRows::new();
+    for name in &acyclic.order {
+        let Some(raw) = acyclic.rows.get(name) else {
+            continue;
+        };
+        let here = raw.declared.at;
+        let shape = registry.intern_target(&raw.ty, here, &rows)?;
+        let terminal = terminal_of(&acyclic.rows, &raw.ty, here);
+        let anchor = registry.append_anchor(shape, terminal)?;
+        rows.insert(name.clone(), AliasRow { shape, anchor });
+    }
+    // Every retained alias now has a row, and every row an anchor addressing that
+    // row's own shape and carrying no head spelling — an alias terminal is a name or
+    // an application written whole, never an occurrence whose head bytes live apart
+    // from its span. Validation reads both halves, so the fill is checked total here
+    // rather than at the first alias that turns out to have neither.
+    if registry.aliases.keys().any(|name| !rows.contains_key(name)) {
+        return Err(InternRefusal::Arena);
+    }
+    for row in rows.values() {
+        let held = registry
+            .arena
+            .borrow()
+            .anchor(row.anchor)
+            .ok_or(InternRefusal::Arena)?;
+        if held.shape() != row.shape || held.spelling().is_some() {
+            return Err(InternRefusal::Arena);
+        }
+    }
+    registry.alias_rows = rows;
+    Ok(())
+}
+
+/// Where an alias chain bottoms out: the file and span of the occurrence the last hop
+/// actually wrote.
+///
+/// The traversal twin of [`expand_in`], answering only the coordinate half. `here` is
+/// the file the expression being walked was written in; it is not derivable from the
+/// expression, and the walk crosses files because the `Name` arm descends into a
+/// target written wherever the alias it names was declared.
+fn terminal_of(
+    table: &BTreeMap<String, RawAlias<'_>>,
+    ty: &TypeExpr,
+    here: FileRef,
+) -> TerminalCoordinate {
+    match ty {
+        TypeExpr::Name { text, span, .. } => match table.get(text) {
+            Some(row) => terminal_of(table, &row.ty, row.declared.at),
+            None => TerminalCoordinate {
+                at: here,
+                span: *span,
+            },
+        },
+        // The peel at `validate_alias_targets` reads the *inner* of an optional
+        // target, so the terminal must be the inner's for the two to agree.
+        TypeExpr::Optional { inner, .. } => terminal_of(table, inner, here),
+        // An applied form is its own terminal: it is never a name a chain bottoms out
+        // at, and its arguments are alternatives rather than a continuation.
+        TypeExpr::Apply { span, .. } => TerminalCoordinate {
+            at: here,
+            span: *span,
+        },
+        TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => TerminalCoordinate {
+            at: here,
+            span: ty.span(),
+        },
+    }
 }
 
 /// Classify cyclic aliases with two iterative graph passes. Node indices follow
 /// the alias table's sorted key order; graph order never owns diagnostics.
-fn alias_cycle_membership(table: &BTreeMap<String, RawAlias<'_>>) -> Vec<bool> {
+fn alias_cycle_membership(table: &BTreeMap<String, RawAlias<'_>>) -> (Vec<bool>, Vec<usize>) {
     let node_count = table.len();
     let node_by_name: BTreeMap<&str, usize> = table
         .keys()
@@ -907,6 +1190,10 @@ fn alias_cycle_membership(table: &BTreeMap<String, RawAlias<'_>>) -> Vec<bool> {
     }
 
     let finishing_order = alias_graph_finishing_order(&adjacency);
+    // Postorder over the reference graph is dependency-first: a row is emitted after
+    // every row it names. The fill point interns in this order, which is what lets a
+    // hop resolve to a row that already exists instead of demanding one mid-walk.
+    let dependency_order = finishing_order.clone();
     let mut assigned = vec![false; node_count];
     let mut cyclic = vec![false; node_count];
     let mut stack = Vec::new();
@@ -945,7 +1232,7 @@ fn alias_cycle_membership(table: &BTreeMap<String, RawAlias<'_>>) -> Vec<bool> {
         }
     }
 
-    cyclic
+    (cyclic, dependency_order)
 }
 
 /// Iterative depth-first postorder for the first Kosaraju pass.
@@ -1001,76 +1288,34 @@ fn referenced_names<'t>(ty: &'t TypeExpr, visit: &mut impl FnMut(&'t str)) {
     }
 }
 
-/// Expand a target over an acyclic raw table (build-time twin of
-/// [`TypeRegistry::expand`], which reads the finished alias-free map), carrying the
-/// coordinate of the terminal the expansion bottoms out at.
+/// Expand a target over an acyclic raw table: every name that is an alias is replaced
+/// by its own already-expanded target, structurally.
 ///
-/// `here` is the file the expression currently being walked was written in. It is
-/// not derivable from the expression: no [`TypeExpr`] variant carries file identity,
-/// and this walk crosses files — the `Name` arm below descends into a *target*
-/// written wherever the alias it names was declared, while the spans it copies are
-/// verbatim. Threading the file down is what keeps the terminal's `(file, span)` a
-/// pair that addresses real bytes rather than the using alias's file at the defining
-/// alias's offsets.
-fn expand_in(
-    table: &BTreeMap<String, RawAlias<'_>>,
-    ty: &TypeExpr,
-    here: FileRef,
-) -> (TypeExpr, TerminalCoordinate) {
+/// The build-time producer of the retained legacy expansion the function-annotation
+/// bridge consumes, and nothing else — where the expansion *bottoms out* is answered
+/// by [`terminal_of`], whose coordinate the fill point puts on the alias row's anchor.
+fn expand_in(table: &BTreeMap<String, RawAlias<'_>>, ty: &TypeExpr) -> TypeExpr {
     match ty {
-        // The hop. The file context becomes the defining alias's, because that is
-        // where `row.ty`'s spans were written.
-        TypeExpr::Name { text, span, .. } => match table.get(text) {
-            Some(row) => expand_in(table, &row.ty, row.declared.at),
-            None => (
-                ty.clone(),
-                TerminalCoordinate {
-                    at: here,
-                    span: *span,
-                },
-            ),
+        TypeExpr::Name { text, .. } => match table.get(text) {
+            Some(row) => expand_in(table, &row.ty),
+            None => ty.clone(),
         },
-        // The peel at `validate_alias_targets` reads the *inner* of an optional
-        // target, so the terminal must be the inner's for the two to agree.
-        TypeExpr::Optional { inner, span } => {
-            let (inner, terminal) = expand_in(table, inner, here);
-            (
-                TypeExpr::Optional {
-                    inner: Box::new(inner),
-                    span: *span,
-                },
-                terminal,
-            )
-        }
-        // An applied form is its own terminal: it is never a name a chain bottoms
-        // out at, and its arguments are alternatives rather than a continuation.
+        TypeExpr::Optional { inner, span } => TypeExpr::Optional {
+            inner: Box::new(expand_in(table, inner)),
+            span: *span,
+        },
         TypeExpr::Apply {
             head,
             head_span,
             args,
             span,
-        } => (
-            TypeExpr::Apply {
-                head: head.clone(),
-                head_span: *head_span,
-                args: args
-                    .iter()
-                    .map(|arg| expand_in(table, arg, here).0)
-                    .collect(),
-                span: *span,
-            },
-            TerminalCoordinate {
-                at: here,
-                span: *span,
-            },
-        ),
-        TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => (
-            ty.clone(),
-            TerminalCoordinate {
-                at: here,
-                span: ty.span(),
-            },
-        ),
+        } => TypeExpr::Apply {
+            head: head.clone(),
+            head_span: *head_span,
+            args: args.iter().map(|arg| expand_in(table, arg)).collect(),
+            span: *span,
+        },
+        TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => ty.clone(),
     }
 }
 
@@ -1082,68 +1327,66 @@ pub(super) fn validate_alias_targets(
     registry: &mut TypeRegistry,
     aliases: &[(FileRef, FileIdentity, &AliasDecl)],
     diagnostics: &mut DiagnosticCollector,
-) -> Result<(), DeclareError> {
+) -> Result<(), BuildError> {
     let alias_ids: Vec<TypeDeclId> = registry.admission.alias_ids().collect();
     let mut refused: Vec<String> = Vec::new();
     for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
-        let Some(row) = registry.aliases.get(&decl.name) else {
+        let Some(row) = registry.alias_rows.get(&decl.name).copied() else {
             continue; // duplicate or cyclic: already reported
         };
-        let expanded = &row.ty;
-        let terminal = row.terminal;
         let declared = DeclarationSite {
             name: &decl.name,
             file,
             at: *at,
             span: decl.span,
         };
-        let head = match expanded {
-            TypeExpr::Optional { inner, .. } => inner.as_ref(),
-            other => other,
+        // One optional deep is an admitted target; the shape beneath it is what must
+        // name a value type. Peeling here rather than in the classifier keeps the
+        // no-nested-optional rule in the one place that owns it.
+        let head = match registry.shape_of(row.shape)? {
+            Shape::Optional(inner) => inner,
+            _ => row.shape,
         };
-        let refusal = match head {
-            TypeExpr::Name { text, .. } => {
-                if ScalarType::from_spelling(text).is_none()
-                    && registry.by_name(text).is_none()
-                    && registry.nominal_by_name(text).is_none()
-                    && registry.struct_by_name(text).is_none()
-                    && registry.enum_by_name(text).is_none()
-                {
-                    // The target names nothing this alias can expand to. Whether that
-                    // is a genuine absence or a declaration this project wrote and the
-                    // compiler refused is the ledger's answer, never this pass's: a
-                    // refused target is steered to its own cause, because telling the
-                    // reader the name is unknown when it is declared two lines above
-                    // is the fabricated absence the declaration ledger exists to kill.
-                    Some(match registry.named.lookup(text.as_str())? {
-                        Binding::Refused(_, summary) => refuse_row(
-                            diagnostics,
-                            declared,
-                            declaration_refused(file, decl.span, summary),
-                        ),
-                        // The target text is rendered from the coordinate the
-                        // terminal was *written* at, projected through the one
-                        // normalized spelling view — not from the expansion's own
-                        // `text`, which is a parser-normalized copy and therefore a
-                        // second answer to the question of what a name looks like.
-                        // Reading it here costs nothing: the view borrows retained
-                        // source and mints no row.
-                        Binding::Accepted(_) | Binding::Absent => refuse(
-                            diagnostics,
-                            declared,
-                            Code::CheckType.as_str(),
-                            format!(
-                                "alias `{}` does not name a known type: `{}`",
-                                decl.name,
-                                registry.spellings.written(terminal.at, terminal.span)
-                            ),
-                        ),
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => Some(refuse_row(
+        let refusal = match registry.shape_of(head)? {
+            Shape::Scalar(_) => None,
+            Shape::Named(target) => match registry.named_shape(target) {
+                NamedShape::Nominal(_)
+                | NamedShape::Struct(_)
+                | NamedShape::Enum(_)
+                | NamedShape::Record(_) => None,
+                // The declaration exists and this project refused it: steer the alias
+                // to that cause, because telling the reader the name is unknown when
+                // it is declared two lines above is the fabricated absence the
+                // declaration ledger exists to kill.
+                NamedShape::Refused(id) => Some(refuse_row(
+                    diagnostics,
+                    declared,
+                    declaration_refused(file, decl.span, registry.named.refusal(id)?),
+                )),
+                // A bare template name, or an alias name validation already evicted:
+                // written, and not a type an alias can denote.
+                NamedShape::NotAValueType => Some(alias_target_absent(
+                    registry,
+                    diagnostics,
+                    declared,
+                    decl,
+                    row,
+                )?),
+            },
+            Shape::UnresolvedName => Some(alias_target_absent(
+                registry,
+                diagnostics,
+                declared,
+                decl,
+                row,
+            )?),
+            Shape::Param(_)
+            | Shape::Optional(_)
+            | Shape::List(_)
+            | Shape::Map { .. }
+            | Shape::Applied { .. }
+            | Shape::UnresolvedRoot(_)
+            | Shape::Unsupported(_) => Some(refuse_row(
                 diagnostics,
                 declared,
                 unsupported(
@@ -1167,14 +1410,47 @@ pub(super) fn validate_alias_targets(
         let recorded = registry.named.declare(decl.name.clone(), occurrence)?;
         settle_claim(&mut registry.admission, admitted, recorded);
     }
-    // A refused alias leaves the expansion table, so a use of its name stops
-    // expanding to the target that could not be resolved and reaches the ledger
+    // A refused alias's provisional row is evicted, so a use of its name stops
+    // resolving to the target that could not be resolved and reaches the ledger
     // instead. Without this the use would resolve the unknown *target* spelling and
-    // be told that name is missing, blaming a name the source never wrote.
+    // be told that name is missing, blaming a name the source never wrote. An
+    // accepted alias keeps the row the fill point appended: there is no second
+    // append, copy, or charge at acceptance.
     for name in refused {
         registry.aliases.remove(&name);
+        registry.alias_rows.remove(&name);
     }
     Ok(())
+}
+
+/// Refuse an alias whose target names nothing this project declares.
+///
+/// The target text is rendered from the coordinate the terminal was *written* at,
+/// reached through the row's own occurrence anchor — so the coordinate the diagnostic
+/// reports and the coordinate the arena holds for that occurrence cannot differ, and
+/// neither is the parser-normalized copy that would be a second answer to what a name
+/// looks like. Reading it costs nothing: the view borrows retained source and mints
+/// no row.
+fn alias_target_absent(
+    registry: &TypeRegistry<'_>,
+    diagnostics: &mut DiagnosticCollector,
+    declared: DeclarationSite<'_>,
+    decl: &AliasDecl,
+    row: AliasRow,
+) -> Result<DeclarationRefusalSummary, BuildError> {
+    let terminal = registry
+        .anchor_coordinate(row.anchor)
+        .map_err(|_| BuildError::Invariant(GenericInvariant::Normalization))?;
+    Ok(refuse(
+        diagnostics,
+        declared,
+        Code::CheckType.as_str(),
+        format!(
+            "alias `{}` does not name a known type: `{}`",
+            decl.name,
+            registry.spellings.written(terminal.at, terminal.span)
+        ),
+    ))
 }
 
 /// Resolve the nominal type declarations against the aliases already installed
@@ -1186,6 +1462,7 @@ pub(super) fn validate_alias_targets(
 /// half-checked.
 pub(super) fn build_nominals(
     registry: &mut TypeRegistry,
+    acyclic: &AcyclicAliases<'_>,
     nominals: &[(FileRef, FileIdentity, &NominalDecl)],
     diagnostics: &mut DiagnosticCollector,
 ) -> Result<Vec<NominalInfo>, DeclareError> {
@@ -1245,7 +1522,12 @@ pub(super) fn build_nominals(
                 continue;
             }
         };
-        let refused = match scalar_of(&registry.expand(base)) {
+        // The one consumer that runs before the fill point, so it reads the raw
+        // partition's own expansion rather than the arena: no shape exists yet for
+        // an annotation written here, and minting one early would put a nominal
+        // base ahead of the alias rows in the charge order.
+        let base_expansion = expand_in(&acyclic.rows, base);
+        let refused = match scalar_of(&base_expansion) {
             Some(ScalarType::Int) => None,
             Some(other) => Some(refuse_row(
                 diagnostics,
@@ -1299,6 +1581,10 @@ pub(super) fn build_nominals(
             DeclarationOccurrence::Accepted(NamedTypeKind::Nominal),
         )?;
         registry.admission.settle(winner, recorded.into());
+        registry.admission.bind(
+            winner,
+            DeclarationBinding::Nominal(NominalId(built.len() as u32)),
+        );
         built.push(NominalInfo {
             name: decl.name.clone(),
             lo,
@@ -1492,6 +1778,9 @@ pub(super) fn declare_structs<'a>(
         let type_id = draft.reserve_record_type(name_id)?;
         registry.admission.reserve_record(*decl_id, type_id);
         registry
+            .admission
+            .bind(winner, DeclarationBinding::Struct(type_id));
+        registry
             .coordinates
             .declare(type_id, *at, file, decl.name_span);
         registry.structs.push(StructInfo {
@@ -1607,7 +1896,22 @@ fn struct_fields(
             );
             continue;
         }
-        if matches!(registry.expand(&field.ty), TypeExpr::Optional { .. }) {
+        // Normalized once for the whole field. The optional refusal and the
+        // resolution below both read this one shape, so the field's spelling
+        // content is classified once and charged once rather than at each question.
+        let field_shape = match registry.intern(&field.ty, declared.at, ParamEnv::default()) {
+            Ok(shape) => shape,
+            // A crossing here is the shared instantiation limit, which the
+            // monomorphization owner reports once on its own.
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation)) => {
+                limited = true;
+                continue;
+            }
+            Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
+                return Err(GenericInvariant::Normalization);
+            }
+        };
+        if registry.shape_is_optional(field_shape) {
             refuse_first(
                 &mut refusal,
                 diagnostics,
@@ -1631,9 +1935,9 @@ fn struct_fields(
             continue;
         }
         seen.push(field.name.clone());
-        let field_ty = match registry.resolve_garg(
+        let field_ty = match registry.resolve_shape(
             draft,
-            &field.ty,
+            field_shape,
             MintSite {
                 file,
                 span: field.ty.span(),
@@ -1774,6 +2078,9 @@ pub(super) fn declare_enums<'a>(
         let name_id = draft.intern_string(&decl.name)?;
         let enum_id = draft.reserve_enum_type(name_id)?;
         registry.admission.reserve_enum(*decl_id, enum_id);
+        registry
+            .admission
+            .bind(winner, DeclarationBinding::Enum(enum_id));
         registry.enums.push(EnumInfo {
             enum_id,
             name: decl.name.clone(),
@@ -1933,7 +2240,7 @@ fn enum_payload(
     member: &EnumMember,
     diagnostics: &mut DiagnosticCollector,
     refusal: &mut Option<DeclarationRefusalSummary>,
-) -> Result<Option<EnumPayload>, DeclarationIndexDrift> {
+) -> Result<Option<EnumPayload>, BuildError> {
     let file = declared.file;
     if member.payload.len() > marrow_image::bounds::MAX_PAYLOAD_FIELDS {
         refuse_first(
@@ -1958,7 +2265,18 @@ fn enum_payload(
     let mut seen: Vec<String> = Vec::new();
     let mut ok = true;
     for field in &member.payload {
-        if matches!(registry.expand(&field.ty), TypeExpr::Optional { .. }) {
+        // One normalization answers both questions this loop asks of a payload
+        // field: whether it is optional, and which scalar it denotes.
+        let field_shape = match registry.intern(&field.ty, declared.at, ParamEnv::default()) {
+            Ok(shape) => shape,
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation)) => {
+                return Ok(None);
+            }
+            Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
+                return Err(BuildError::Invariant(GenericInvariant::Normalization));
+            }
+        };
+        if registry.shape_is_optional(field_shape) {
             refuse_first(
                 refusal,
                 diagnostics,
@@ -1984,7 +2302,7 @@ fn enum_payload(
             continue;
         }
         seen.push(field.name.clone());
-        let Some(scalar) = scalar_of(&registry.expand(&field.ty)) else {
+        let Some(scalar) = registry.shape_scalar(field_shape) else {
             // A payload naming a declaration this project refused is steered to
             // that cause; only a genuinely unknown or unadmitted spelling is
             // described as an unsupported payload type.
@@ -2069,6 +2387,9 @@ pub(super) fn declare_records<'a>(
         let name_id = draft.intern_string(&resource.name)?;
         let type_id = draft.reserve_record_type(name_id)?;
         registry.admission.reserve_record(decl_id, type_id);
+        registry
+            .admission
+            .bind(winner, DeclarationBinding::Resource(type_id));
         registry
             .coordinates
             .declare(type_id, *at, file, resource.name_span);
@@ -2305,6 +2626,7 @@ fn resource_member(
         match registry.resolve_garg(
             draft,
             &field.ty,
+            at.at,
             MintSite {
                 file,
                 span: field.ty.span(),

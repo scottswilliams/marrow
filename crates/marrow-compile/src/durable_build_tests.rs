@@ -70,6 +70,7 @@ mod generic_enum_shape_tests {
         let mut reported_identity_gaps = BTreeSet::new();
         let mut resolver = IdentityResolver::new(
             test_declared(),
+            FileRef::admitted(0),
             SourceSpan::default(),
             None,
             &mut reported_identity_gaps,
@@ -148,6 +149,7 @@ mod generic_enum_shape_tests {
         let mut reported_identity_gaps = BTreeSet::new();
         let mut resolver = IdentityResolver::new(
             test_declared(),
+            FileRef::admitted(0),
             SourceSpan::default(),
             None,
             &mut reported_identity_gaps,
@@ -215,6 +217,7 @@ mod generic_enum_shape_tests {
         let mut reported_identity_gaps = BTreeSet::new();
         let mut resolver = IdentityResolver::new(
             test_declared(),
+            FileRef::admitted(0),
             SourceSpan::default(),
             None,
             &mut reported_identity_gaps,
@@ -285,6 +288,7 @@ store ^holders[id: int]: Holder
         let mut reported_identity_gaps = BTreeSet::new();
         let mut resolver = IdentityResolver::new(
             test_declared(),
+            FileRef::admitted(0),
             SourceSpan::default(),
             None,
             &mut reported_identity_gaps,

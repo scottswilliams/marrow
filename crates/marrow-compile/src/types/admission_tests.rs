@@ -7,6 +7,7 @@
 
 use marrow_syntax::{Declaration, parse_source};
 
+use super::super::{DiagnosticCollector, NominalId, TypeRegistry};
 use super::*;
 use crate::test_main_file_identity;
 
@@ -476,4 +477,128 @@ fn the_owned_name_payload_is_bounded_by_its_source() {
          {average_name} against {}",
         VALUE_SHAPE_NODE - per_unit,
     );
+}
+
+/// The binding column agrees with the per-kind tables in both directions.
+///
+/// The column is a projection: it exists so a consumer holding a declaration answers
+/// "what does this name bind" in one read instead of scanning five tables. A
+/// projection that disagrees with what it projects is worse than no projection, and
+/// the disagreement is invisible from either side alone — a bound row addressing a
+/// table position that no longer exists reads as a live binding, and a table row no
+/// declaration binds reads as a live type. Both directions are checked here, over one
+/// module that writes all five families.
+#[test]
+fn every_binding_agrees_with_its_per_kind_table_in_both_directions() {
+    const SOURCE: &str = "\
+type Small: int in 0..9
+
+struct Dense {
+    n: int
+}
+
+enum Choice {
+    yes
+    no
+}
+
+struct Boxed<T> {
+    held: T
+}
+
+resource Row {
+    n: int
+}
+
+store ^root: Row
+";
+    let lists = lists(SOURCE);
+    let mut owner = marrow_image::ImageDraft::new();
+    let mut draft = crate::compile::admitted(&mut owner);
+    let mut diagnostics = DiagnosticCollector::new();
+    let registry = TypeRegistry::build(
+        &mut draft,
+        crate::test_spelling_sources(SOURCE),
+        &lists.aliases,
+        &lists.nominals,
+        &lists.structs,
+        &lists.enums,
+        &lists.resources,
+        &mut diagnostics,
+        crate::decl::DeclarationBudget::default(),
+        GenerationBudget::default(),
+    )
+    .expect("the fixture module stays within the ledger budget");
+
+    // Forward: every bound declaration addresses a live row of its own family.
+    let mut bound: Vec<DeclarationBinding> = Vec::new();
+    // The whole domain the two columns are indexed by, read from the directory the
+    // gate is about rather than re-derived from the declaration lists.
+    let occurrences = (0..registry.admission.directory.len()).filter_map(TypeDeclId::at);
+    for occurrence in occurrences {
+        let Some(binding) = registry.admission.binding(occurrence) else {
+            continue;
+        };
+        let live = match binding {
+            DeclarationBinding::Nominal(id) => (id.0 as usize) < registry.nominals.len(),
+            DeclarationBinding::Struct(ty) => registry.struct_by_type(ty).is_some(),
+            DeclarationBinding::Enum(id) => registry.enum_by_id(id).is_some(),
+            DeclarationBinding::Resource(ty) => registry.record_by_type(ty).is_some(),
+            DeclarationBinding::Template(at) => (at as usize) < registry.type_templates.len(),
+        };
+        assert!(live, "a bound declaration addresses no row: {binding:?}");
+        bound.push(binding);
+    }
+
+    // Backward: every row of every family is bound by some declaration. The reserved
+    // templates are the one exception, and they are named rather than skipped: the
+    // toolchain writes no declaration for them, which is exactly why they carry a
+    // reserved tag instead of a binding.
+    let missing: Vec<String> = registry
+        .nominals
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            !bound.contains(&DeclarationBinding::Nominal(NominalId(*index as u32)))
+        })
+        .map(|(_, info)| format!("nominal {}", info.name))
+        .chain(
+            registry
+                .structs
+                .iter()
+                .filter(|info| !bound.contains(&DeclarationBinding::Struct(info.type_id)))
+                .map(|info| format!("struct {}", info.name)),
+        )
+        .chain(
+            registry
+                .enums
+                .iter()
+                .filter(|info| !bound.contains(&DeclarationBinding::Enum(info.enum_id)))
+                .map(|info| format!("enum {}", info.name)),
+        )
+        .chain(
+            registry
+                .records
+                .iter()
+                .filter(|info| !bound.contains(&DeclarationBinding::Resource(info.type_id)))
+                .map(|info| format!("resource {}", info.name)),
+        )
+        .chain(
+            registry
+                .type_templates
+                .iter()
+                .enumerate()
+                .filter(|(_, template)| template.reserved.is_none())
+                .filter(|(index, _)| !bound.contains(&DeclarationBinding::Template(*index as u32)))
+                .map(|(index, _)| format!("template {index}")),
+        )
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "a per-kind row is bound by no declaration: {missing:?}",
+    );
+
+    // The gate proves nothing on a registry with no rows to disagree about.
+    assert_eq!(bound.len(), 5, "one module writes all five bound families");
+    assert!(diagnostics.is_empty());
 }

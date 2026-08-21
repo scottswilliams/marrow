@@ -42,13 +42,14 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
+use super::generation::MAX_MINTED_UNITS;
 use marrow_image::bounds::{MAX_ENUMS, MAX_TYPES};
 use marrow_image::{EnumId, TypeId};
 use marrow_project::FileIdentity;
 use marrow_syntax::{AliasDecl, EnumDecl, NominalDecl, ResourceDecl, StructDecl};
 
-use super::NamedTypeKind;
 use super::generation::{GenerationBudget, GenerationCrossed, GenerationSite};
+use super::{NamedTypeKind, NominalId};
 use crate::analysis::FileRef;
 use crate::decl::{DeclarationRefusalId, Declared};
 
@@ -276,6 +277,74 @@ impl BindingSettlement {
     }
 }
 
+/// What one written declaration's name resolves to, once its owner has minted or
+/// reserved it.
+///
+/// Five families over one dense column. It is not the physical reservation restated:
+/// a reservation answers *which image row* a declaration took, exists only for the
+/// kinds that take one, and is read backwards through the reverse arrays; a binding
+/// answers *what a use of this name resolves to* and exists for all five families,
+/// including the nominals and templates that reserve no image row at all. The
+/// successor proof and every shape-resolving consumer read this one, which is what
+/// replaces the per-kind name searches those consumers used to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DeclarationBinding {
+    Nominal(NominalId),
+    Struct(TypeId),
+    Enum(EnumId),
+    Resource(TypeId),
+    Template(u32),
+}
+
+/// The family tag rides above `MAX_MINTED_UNITS`, which bounds every per-kind row
+/// index: `MAX_TYPES` and `MAX_ENUMS` are 4,096, and the nominal and template
+/// populations are bounded by the generation budget itself. A packed word therefore
+/// costs four bytes per declaration where a tagged pair would cost eight.
+const BINDING_FAMILY_SHIFT: u32 = 20;
+
+/// The word an unwritten slot holds. No family tag is zero, so a binding written into
+/// the column can never be read back as an absent one.
+const UNBOUND_BINDING: u32 = 0;
+
+const _: () = assert!(MAX_MINTED_UNITS == 1_u64 << BINDING_FAMILY_SHIFT);
+const _: () = assert!(MAX_TYPES < 1 << BINDING_FAMILY_SHIFT);
+const _: () = assert!(MAX_ENUMS < 1 << BINDING_FAMILY_SHIFT);
+
+impl DeclarationBinding {
+    /// The packed column word. Never zero: an unbound slot is zero, so a family tag
+    /// starts at one and a written binding can never be read as an absent one.
+    ///
+    /// Total. The image families are bounded by the assertions above, and the nominal
+    /// and template rows are positions in lists whose length is the declaration
+    /// population, which the generation budget bounds by `MAX_MINTED_UNITS` — the same
+    /// number the tag rides above.
+    fn packed(self) -> u32 {
+        let (family, index) = match self {
+            Self::Nominal(id) => (1_u32, id.0),
+            Self::Struct(ty) => (2, ty.index()),
+            Self::Enum(id) => (3, id.index()),
+            Self::Resource(ty) => (4, ty.index()),
+            Self::Template(at) => (5, at),
+        };
+        (family << BINDING_FAMILY_SHIFT) | (index & ((1 << BINDING_FAMILY_SHIFT) - 1))
+    }
+
+    /// The binding a packed word addresses, or `None` for an unbound slot.
+    fn unpacked(word: u32) -> Option<Self> {
+        let index = word & ((1 << BINDING_FAMILY_SHIFT) - 1);
+        match word >> BINDING_FAMILY_SHIFT {
+            1 => Some(Self::Nominal(NominalId(index))),
+            2 => Some(Self::Struct(TypeId::from_index(u16::try_from(index).ok()?))),
+            3 => Some(Self::Enum(EnumId::from_index(u16::try_from(index).ok()?))),
+            4 => Some(Self::Resource(TypeId::from_index(
+                u16::try_from(index).ok()?,
+            ))),
+            5 => Some(Self::Template(index)),
+            _ => None,
+        }
+    }
+}
+
 /// One declaration list's dense span of occurrence ids.
 #[derive(Clone, Copy, Default)]
 struct ListSpan {
@@ -299,6 +368,12 @@ pub(crate) struct AdmissionDirectory {
     rows: BTreeMap<Rc<str>, DeclaredName>,
     directory: Vec<AdmittedDecl>,
     settlement: Vec<BindingSettlement>,
+    /// What each written declaration binds, co-indexed with `settlement`. Written
+    /// once, by the occurrence that claimed the name, at the point its owner mints
+    /// or reserves the row; a declaration the compiler later refuses keeps its
+    /// binding, because the settlement column is what says a use may not resolve
+    /// through it.
+    bindings: Vec<u32>,
     by_record: Vec<Option<TypeDeclId>>,
     by_enum: Vec<Option<TypeDeclId>>,
     resources: ListSpan,
@@ -402,6 +477,7 @@ impl AdmissionDirectory {
             rows: taking.rows,
             directory: taking.directory,
             settlement: vec![BindingSettlement::Pending; occurrences],
+            bindings: vec![UNBOUND_BINDING; occurrences],
             by_record: vec![None; MAX_TYPES],
             by_enum: vec![None; MAX_ENUMS],
             resources: resource_span,
@@ -421,6 +497,7 @@ impl AdmissionDirectory {
             rows: BTreeMap::new(),
             directory: Vec::new(),
             settlement: Vec::new(),
+            bindings: Vec::new(),
             by_record: vec![None; MAX_TYPES],
             by_enum: vec![None; MAX_ENUMS],
             resources: ListSpan::default(),
@@ -429,6 +506,45 @@ impl AdmissionDirectory {
             aliases: ListSpan::default(),
             nominals: ListSpan::default(),
         }
+    }
+
+    /// A directory admitting `templates` as generic declarations, one occurrence
+    /// each, in the order given, each one accepted and bound to its own template row.
+    ///
+    /// For the hand-built fixture registries, which construct templates directly
+    /// rather than through the declaration passes. A template body's member names are
+    /// classified against this directory exactly as a compiled project's are, so a
+    /// fixture whose member names another fixture template must admit it here: the
+    /// alternative is a fixture whose bodies normalize differently from a project's,
+    /// which would make every proof over them a proof about the fixture.
+    #[cfg(test)]
+    pub(super) fn fixture_templates(base: usize, templates: &[&str]) -> Self {
+        let mut directory = Self::crossed();
+        for (row, name) in templates.iter().enumerate() {
+            let row = base + row;
+            let shared: Rc<str> = Rc::from(*name);
+            let occurrence = TypeDeclId::at(directory.directory.len());
+            directory.directory.push(AdmittedDecl {
+                name: Rc::clone(&shared),
+                reservation: ReservationSlot::default(),
+                kind: NamedTypeKind::Template,
+            });
+            directory.settlement.push(BindingSettlement::Pending);
+            directory.bindings.push(UNBOUND_BINDING);
+            let declared = directory.rows.entry(shared).or_insert(DeclaredName {
+                kinds: AdmittedKinds::default(),
+                winner: Cell::new(None),
+            });
+            declared.kinds.insert(AdmittedKinds::GENERIC_STRUCT);
+            let Some(occurrence) = occurrence else {
+                continue;
+            };
+            declared.winner.set(Some(occurrence));
+            let winner = WinnerId(occurrence);
+            directory.settle(winner, BindingSettlement::Accepted);
+            directory.bind(winner, DeclarationBinding::Template(row as u32));
+        }
+        directory
     }
 
     /// The occurrence ids of the resource declarations, in declaration order.
@@ -485,6 +601,16 @@ impl AdmissionDirectory {
         self.rows.get(name).map(|row| row.kinds).unwrap_or_default()
     }
 
+    /// The occurrence that claimed `name`, whatever it went on to settle as.
+    ///
+    /// Settlement is deliberately not consulted. This is the answer shape identity is
+    /// interned against, and a declaration's settlement changes during a build: a
+    /// classifier that read it would normalize one text to two different shapes
+    /// depending on when it was asked.
+    pub(super) fn winner_of(&self, name: &str) -> Option<TypeDeclId> {
+        self.rows.get(name).and_then(|row| row.winner.get())
+    }
+
     /// Claim `occurrence`'s name for it, or report that an earlier occurrence
     /// already took it.
     ///
@@ -518,6 +644,33 @@ impl AdmissionDirectory {
     /// Infallible and once-per-winner: every declare arm that writes a settlement
     /// leaves its loop immediately afterwards, so a winner reaches exactly one of
     /// them. The assertion records that invariant without a release-path branch.
+    /// Record what the claiming occurrence's name binds.
+    ///
+    /// Winners only, and once: the owner that mints or reserves the row writes it in
+    /// the same statement sequence that mints it, so a second write would be two
+    /// owners disagreeing about one declaration.
+    pub(crate) fn bind(&mut self, winner: WinnerId, binding: DeclarationBinding) {
+        let WinnerId(id) = winner;
+        if let Some(slot) = self.bindings.get_mut(id.row()) {
+            debug_assert!(
+                *slot == UNBOUND_BINDING,
+                "a winning occurrence binds its name once, where its owner mints the row",
+            );
+            *slot = binding.packed();
+        }
+    }
+
+    /// What the declaration at `occurrence` binds, or `None` before its owner has
+    /// minted the row.
+    pub(crate) fn binding(&self, occurrence: TypeDeclId) -> Option<DeclarationBinding> {
+        DeclarationBinding::unpacked(self.bindings.get(occurrence.row()).copied()?)
+    }
+
+    /// What the declaration at `occurrence` settled as.
+    pub(crate) fn settlement_of(&self, occurrence: TypeDeclId) -> Option<BindingSettlement> {
+        self.settlement.get(occurrence.row()).copied()
+    }
+
     pub(crate) fn settle(&mut self, winner: WinnerId, verdict: BindingSettlement) {
         let WinnerId(id) = winner;
         if let Some(slot) = self.settlement.get_mut(id.row()) {
