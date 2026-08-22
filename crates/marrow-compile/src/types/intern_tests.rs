@@ -249,3 +249,50 @@ fn a_fill_point_minted_crossing_terminates_before_any_consumer_of_the_arena() {
         marrow_codes::Code::CheckGenerationLimit.as_str()
     );
 }
+
+/// The alias population law holds at install, refuses one-sided divergence, and is
+/// falsifiable: a row removed without its name is the write production cannot make,
+/// and the law observes it.
+#[test]
+fn the_alias_population_law_refuses_a_one_sided_write() {
+    let registry = built("alias Amount = int\n\nstruct S {\n    value: Amount\n}\n");
+    assert!(
+        registry.aliases.populations_agree(),
+        "the production build installs and evicts in pairs"
+    );
+    assert!(registry.aliases.contains("Amount"));
+
+    let mut ledger = {
+        let mut declared = std::collections::BTreeSet::new();
+        declared.insert("Amount".to_string());
+        AliasLedger::declared(declared)
+    };
+    let row = *registry
+        .aliases
+        .rows()
+        .get("Amount")
+        .expect("the accepted alias holds its row");
+
+    // Install refuses in both directions: a declared name without a row, and a row
+    // without a declared name.
+    assert!(ledger.install(AliasRows::new()).is_err());
+    let mut extra = AliasRows::new();
+    extra.insert("Amount".to_string(), row);
+    extra.insert("Ghost".to_string(), row);
+    assert!(ledger.install(extra).is_err());
+    let mut exact = AliasRows::new();
+    exact.insert("Amount".to_string(), row);
+    ledger.install(exact).expect("exactly-equal keys install");
+    assert!(ledger.populations_agree());
+
+    // The one-sided write, planted through the falsification hook: the law flips.
+    ledger.desync_for_falsification("Amount");
+    assert!(
+        !ledger.populations_agree(),
+        "a row removed without its name must be observable"
+    );
+
+    // The paired eviction keeps the law.
+    ledger.evict("Amount");
+    assert!(ledger.populations_agree());
+}

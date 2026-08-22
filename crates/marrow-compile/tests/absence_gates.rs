@@ -1920,6 +1920,13 @@ fn the_legacy_alias_expansion_bridge_is_gone() {
              annotation has one denotation and one classifier: {found:?}",
         );
     }
+    // The unifier's concrete-name resolver went with it. Its name collides with the
+    // registry's live `named_type` lookup, so the absence is scoped to the file that
+    // held the deleted one rather than swept tree-wide.
+    assert!(
+        !production_code_of("lower/types.rs").contains("fn named_type("),
+        "`named_type` in `lower/types.rs` is deleted with the expression unifier it served",
+    );
 }
 
 /// The compiler's crossings into the image string pool, censused per file, with the

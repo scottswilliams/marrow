@@ -1062,14 +1062,11 @@ pub(super) fn intern_alias_rows(
         let anchor = registry.append_anchor(shape, terminal)?;
         rows.insert(name.clone(), AliasRow { shape, anchor });
     }
-    // Every retained alias now has a row, and every row an anchor addressing that
-    // row's own shape and carrying no head spelling — an alias terminal is a name or
-    // an application written whole, never an occurrence whose head bytes live apart
-    // from its span. Validation reads both halves, so the fill is checked total here
-    // rather than at the first alias that turns out to have neither.
-    if registry.aliases.iter().any(|name| !rows.contains_key(name)) {
-        return Err(InternRefusal::Arena);
-    }
+    // Every row's anchor addresses that row's own shape and carries no head
+    // spelling — an alias terminal is a name or an application written whole, never
+    // an occurrence whose head bytes live apart from its span. Validation reads
+    // both halves, so the fill is checked total here rather than at the first alias
+    // that turns out to have neither.
     for row in rows.values() {
         let held = registry
             .arena
@@ -1080,7 +1077,12 @@ pub(super) fn intern_alias_rows(
             return Err(InternRefusal::Arena);
         }
     }
-    registry.alias_rows = rows;
+    // The install is where the population law holds or nothing does: the row keys
+    // and the declared names must be exactly equal, in both directions.
+    registry
+        .aliases
+        .install(rows)
+        .map_err(|_| InternRefusal::Arena)?;
     Ok(())
 }
 
@@ -1248,9 +1250,10 @@ fn referenced_names<'t>(ty: &'t TypeExpr, visit: &mut impl FnMut(&'t str)) {
 /// Expand a target over an acyclic raw table: every name that is an alias is replaced
 /// by its own already-expanded target, structurally.
 ///
-/// The build-time producer of the retained legacy expansion the function-annotation
-/// bridge consumes, and nothing else — where the expansion *bottoms out* is answered
-/// by [`terminal_of`], whose coordinate the fill point puts on the alias row's anchor.
+/// One consumer: the nominal base-type classifier, which runs before the fill point
+/// and so reads the raw partition's own expansion rather than the arena — where the
+/// expansion *bottoms out* is answered by [`terminal_of`], whose coordinate the fill
+/// point puts on the alias row's anchor.
 fn expand_in(table: &BTreeMap<String, RawAlias<'_>>, ty: &TypeExpr) -> TypeExpr {
     match ty {
         TypeExpr::Name { text, .. } => match table.get(text) {
@@ -1288,7 +1291,7 @@ pub(super) fn validate_alias_targets(
     let alias_ids: Vec<TypeDeclId> = registry.admission.alias_ids().collect();
     let mut refused: Vec<String> = Vec::new();
     for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
-        let Some(row) = registry.alias_rows.get(&decl.name).copied() else {
+        let Some(row) = registry.aliases.rows().get(&decl.name).copied() else {
             continue; // duplicate or cyclic: already reported
         };
         let declared = DeclarationSite {
@@ -1374,8 +1377,12 @@ pub(super) fn validate_alias_targets(
     // accepted alias keeps the row the fill point appended: there is no second
     // append, copy, or charge at acceptance.
     for name in refused {
-        registry.aliases.remove(&name);
-        registry.alias_rows.remove(&name);
+        registry.aliases.evict(&name);
+    }
+    // The population law again, after the last write validation makes: eviction is
+    // paired inside the owner, so a disagreement here is the owner itself broken.
+    if !registry.aliases.populations_agree() {
+        return Err(BuildError::Invariant(GenericInvariant::Normalization));
     }
     Ok(())
 }

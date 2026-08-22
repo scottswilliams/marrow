@@ -1727,7 +1727,6 @@ fn run_semantic(
     let (generics, generic_owner) = match GenericRegistry::build(
         &records,
         &generic_functions,
-        &generation,
         &mut diagnostics,
         budget.clone(),
     ) {

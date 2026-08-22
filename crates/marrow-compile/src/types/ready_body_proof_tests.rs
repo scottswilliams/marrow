@@ -316,7 +316,7 @@ fn ready_body_matcher_preserves_alias_precedence_over_template_parameters() {
             .expect("the arena admits an anchor");
         AliasRow { shape, anchor }
     };
-    registry.alias_rows.insert("Alias".to_string(), target);
+    registry.aliases.fixture_install("Alias", target);
     intern_fixture_templates(&mut registry, vec![alias_template]);
     let mut draft = fresh_draft();
     let id = registry

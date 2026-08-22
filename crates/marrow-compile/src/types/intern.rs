@@ -28,7 +28,7 @@
 //! during a build; identity may not.
 
 use std::cell::RefMut;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use marrow_syntax::TypeExpr;
 
@@ -101,6 +101,90 @@ impl<'p> ParamEnv<'p> {
 /// re-walking its target, which is what keeps a chain of aliases one lookup deep at
 /// every use instead of one traversal per hop.
 pub(crate) type AliasRows = BTreeMap<String, AliasRow>;
+
+/// The alias population, behind one owner for its two coupled halves: the names the
+/// alias declarations won, and the interned row each name resolved to at the fill
+/// point.
+///
+/// The halves answer one question — which names this project's aliases stand for,
+/// and what each stands for — and after the fill they must agree exactly: a name
+/// without a row would be answered "never written" where its ledger cause is owed,
+/// and a row without a name would resolve a spelling the source lost. Held as two
+/// separately writable collections they can drift one write at a time; this owner
+/// pairs every install with the population law and every eviction with its name, so
+/// the only writes that exist keep the two halves one fact.
+pub(crate) struct AliasLedger {
+    /// The names the alias declarations won, present from declaration on. Between
+    /// declaration and the fill point this is the only populated half.
+    declared: BTreeSet<String>,
+    /// The interned rows: installed whole at the fill point, evicted beside their
+    /// names by validation.
+    rows: AliasRows,
+}
+
+/// The two alias populations stopped agreeing. Every production write is paired, so
+/// this is a compiler coherence failure, not a property of the program.
+#[derive(Debug)]
+pub(crate) struct AliasPopulationsDisagree;
+
+impl AliasLedger {
+    /// The ledger over the names the alias build declared, with no rows yet.
+    pub(crate) fn declared(names: BTreeSet<String>) -> Self {
+        Self {
+            declared: names,
+            rows: AliasRows::new(),
+        }
+    }
+
+    /// Whether `name` is a name an alias declaration won.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.declared.contains(name)
+    }
+
+    /// The interned rows, for the normalization walk and the target projections.
+    pub(crate) fn rows(&self) -> &AliasRows {
+        &self.rows
+    }
+
+    /// Install the fill point's rows, refused unless the row keys and the declared
+    /// names are exactly equal — the population law, checked in both directions at
+    /// the one write that could break it.
+    pub(crate) fn install(&mut self, rows: AliasRows) -> Result<(), AliasPopulationsDisagree> {
+        if !self.declared.iter().eq(rows.keys()) {
+            return Err(AliasPopulationsDisagree);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// Evict a refused alias from both halves, so a use of its name reaches the
+    /// declaration ledger and its own cause rather than resolving the target
+    /// spelling the compiler refused.
+    pub(crate) fn evict(&mut self, name: &str) {
+        self.declared.remove(name);
+        self.rows.remove(name);
+    }
+
+    /// The population law, for the check validation runs after its evictions.
+    pub(crate) fn populations_agree(&self) -> bool {
+        self.declared.iter().eq(self.rows.keys())
+    }
+
+    /// A paired fixture install, for tests that stage an alias without running the
+    /// alias build.
+    #[cfg(test)]
+    pub(crate) fn fixture_install(&mut self, name: &str, row: AliasRow) {
+        self.declared.insert(name.to_string());
+        self.rows.insert(name.to_string(), row);
+    }
+
+    /// Remove one row and not its name — the one-sided write production cannot
+    /// express, so the population law's falsification test can observe it refuse.
+    #[cfg(test)]
+    pub(crate) fn desync_for_falsification(&mut self, name: &str) {
+        self.rows.remove(name);
+    }
+}
 
 /// Everything normalizing one expression reads and writes.
 ///

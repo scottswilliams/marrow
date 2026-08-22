@@ -1,9 +1,10 @@
 //! The project named-type registry: transparent aliases and the record type.
 //!
 //! This is the single owner of what a source type name denotes. A transparent
-//! `alias Name = Type` denotes exactly its expansion — it mints no identity and
-//! no constructor — so every annotation classification calls [`TypeRegistry::expand`]
-//! before reading the spelling. A nominal `type Name: int in lo..hi` mints a
+//! `alias Name = Type` denotes exactly its target's normalized shape — it mints no
+//! identity and no constructor — so a written alias name resolves through the row
+//! the fill point interned, one lookup at any chain length, and classification
+//! reads the arena rather than a rebuilt spelling. A nominal `type Name: int in lo..hi` mints a
 //! distinct type: the registry owns its identity — name, inclusive interval, and
 //! `supports` capability set — while the image records only its base scalar, so
 //! the interval is carried by the guard instructions the compiler emits, not by
@@ -63,7 +64,7 @@ mod shape;
 use resolve::NamedShape;
 pub(crate) use resolve::ShapeProjection;
 mod spelling;
-use intern::{AliasRows, Interner};
+use intern::{AliasLedger, AliasRows, Interner};
 pub(crate) use intern::{InternRefusal, ParamEnv};
 pub(crate) use shape::ShapeId;
 use shape::{AliasRow, AnchorId, ChildSpan, Shape, ShapeArena, ShapeHead, UnsupportedShape};
@@ -1398,17 +1399,11 @@ pub(crate) struct TypeRegistry<'src> {
     /// compiler refused answers `Refused` at the lookups that would otherwise
     /// report the record as having no such field.
     members: DeclarationLedger<MemberKey, FieldInfo>,
-    /// `alias name -> alias-free expanded target, plus the coordinate its terminal
-    /// was written at`. Cyclic aliases are reported at build and never enter this
-    /// map.
-    aliases: BTreeSet<String>,
-    /// What each accepted alias name denotes, and where its terminal was written.
-    ///
-    /// Written at the fill point, once every name an alias target may reference is
-    /// admitted, and evicted for the aliases validation refuses. A name declared but
-    /// not interned is absent here and present in the keyset, which is what keeps
-    /// "declared but unresolvable" from being answered as "never written".
-    alias_rows: AliasRows,
+    /// The alias population: the names alias declarations won, and — from the fill
+    /// point on — the interned row each name denotes. One owner for both halves, so
+    /// an install or an eviction cannot touch one without the other; cyclic and
+    /// duplicate aliases are reported at build and never enter it.
+    aliases: AliasLedger,
     /// The compilation's interned shapes and occurrence anchors.
     ///
     /// Interior-mutable for the same reason the collection owner is: a pass holding
@@ -1477,8 +1472,7 @@ impl<'src> TypeRegistry<'src> {
             admission: AdmissionDirectory::crossed(),
             named: DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone()),
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
-            aliases: BTreeSet::new(),
-            alias_rows: AliasRows::new(),
+            aliases: AliasLedger::declared(BTreeSet::new()),
             arena: RefCell::default(),
             nominals: Vec::new(),
             structs: Vec::new(),
@@ -3204,7 +3198,7 @@ impl<'src> TypeRegistry<'src> {
         file: FileRef,
         env: ParamEnv<'_>,
     ) -> Result<ShapeId, InternRefusal> {
-        self.interner(&self.alias_rows).intern(ty, file, env)
+        self.interner(self.aliases.rows()).intern(ty, file, env)
     }
 
     /// Intern the name written at `span` in `file`.
@@ -3230,7 +3224,7 @@ impl<'src> TypeRegistry<'src> {
     /// resolving the target spelling and being told a name the source never wrote is
     /// missing.
     pub(crate) fn alias_target_shape(&self, name: &str) -> Option<ShapeId> {
-        self.alias_rows.get(name).map(|row| row.shape)
+        self.aliases.rows().get(name).map(|row| row.shape)
     }
 
     /// Normalize an alias target against the rows interned so far.
@@ -3354,8 +3348,7 @@ impl<'src> TypeRegistry<'src> {
             admission,
             named,
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
-            aliases: aliases_table,
-            alias_rows: AliasRows::new(),
+            aliases: AliasLedger::declared(aliases_table),
             arena: RefCell::default(),
             nominals: Vec::new(),
             structs: Vec::new(),

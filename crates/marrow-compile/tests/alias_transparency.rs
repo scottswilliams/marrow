@@ -88,6 +88,12 @@ fn an_alias_is_transparent_in_every_annotation_position() {
     );
 
     transparent(
+        "an alias as a Map key",
+        "alias Key = int\n\npub fn get(held: Map<Key, string>): string? {\n    return held[3]\n}\n",
+        "alias Key = int\n\npub fn get(held: Map<int, string>): string? {\n    return held[3]\n}\n",
+    );
+
+    transparent(
         "an alias in a body annotation",
         "alias Amt = int\n\npub fn run(): int {\n    var held: Amt = 3\n    return held\n}\n",
         "alias Amt = int\n\npub fn run(): int {\n    var held: int = 3\n    return held\n}\n",

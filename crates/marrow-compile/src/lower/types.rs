@@ -381,8 +381,8 @@ impl From<LowerInvariant> for UnifyError {
 /// Infer a template's type arguments from one member's normalized type and the
 /// argument written at it.
 ///
-/// The shape twin of [`unify_type_param`], for the two construction-inference sites
-/// whose expectation is a template member. A member normalized into the arena carries
+/// The one unifier of a declared member against an inferred argument, for the two
+/// construction-inference sites whose expectation is a template member. A member normalized into the arena carries
 /// its own parameter positions and its own alias resolution, so the walk binds
 /// `subst[i]` directly instead of matching a name written in one declaration against
 /// a list rendered out of another. `type_params` is read for prose alone.

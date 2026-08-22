@@ -10,8 +10,8 @@ use crate::decl::{
     refuse_covered, refuse_first, refuse_row, repeated_type_param,
 };
 use crate::types::{
-    BodyKey, BuildError, GenerationBudget, GenerationKind, GenerationSite, GenericInvariant,
-    InternRefusal, LimitCause, ParamEnv, ShapeId, SpellingRefusal, narrow_function_index,
+    BodyKey, BuildError, GenerationKind, GenerationSite, GenericInvariant, InternRefusal,
+    LimitCause, ParamEnv, ShapeId, SpellingRefusal, narrow_function_index,
 };
 
 /// Whether a signature owner ran over every declaration or stopped at its own
@@ -610,10 +610,14 @@ impl<'p> GenericRegistry<'p> {
     pub(crate) fn build(
         records: &TypeRegistry,
         functions: &[DeclaredFn<'p>],
-        generation: &GenerationBudget,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
     ) -> Result<(Self, SignatureOwnerOutcome), BuildError> {
+        // One compilation has one generation budget, and this owner reads it from
+        // the registry every charge already spends against: a second budget
+        // parameter would let a caller hand this loop's bound check a different
+        // compilation's counters than its normalization charges.
+        let generation = records.generation();
         let mut templates = Vec::new();
         let mut declarations =
             DeclarationLedger::new(DeclarationNamespace::GenericFunction, budget);
