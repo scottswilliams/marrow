@@ -3,9 +3,9 @@
 //!
 //! The crate's surface is the AST (`ast`), the diagnostic types (`diagnostic`),
 //! the token model (`token`), the canonical string- and bytes-literal decoders (`literal`),
-//! and the public entry points `lex_source`/`parse_source`/`parse_expression`.
-//! Everything else (the lexer and the expression/declaration parsers) is an
-//! internal carve of one pipeline.
+//! and the public entry points `lex_source`/`parse_source`/`parse_expression`/
+//! `parse_declaration_at`. Everything else (the lexer and the expression/declaration
+//! parsers) is an internal carve of one pipeline.
 
 mod ast;
 mod diagnostic;
@@ -154,6 +154,103 @@ pub fn parse_source(source: &str) -> ParsedSource {
         file,
         diagnostics: collector.finish(),
     }
+}
+
+/// A declaration that carries a statement body: the two forms whose bodies are
+/// lowered, and the two [`parse_declaration_at`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyDeclaration {
+    Function(FunctionDecl),
+    Test(TestDecl),
+}
+
+/// Why a byte range does not address one declaration of this source.
+///
+/// Distinct from a syntax diagnostic, which says the source is wrong. These say the
+/// *coordinate* is wrong, so a caller that produced it from its own retained state
+/// learns its state is stale rather than reporting the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclarationRangeRefusal {
+    /// The range runs backwards, past the end of the source, or across a character
+    /// boundary.
+    Range,
+    /// The range does not begin a physical line, which every declaration does.
+    Origin,
+    /// The range's text is not exactly one `fn` or `test` declaration.
+    Shape,
+}
+
+/// One declaration reparsed from a byte range, with the diagnostics that reparse
+/// produced.
+pub struct ParsedDeclaration {
+    pub declaration: BodyDeclaration,
+    pub diagnostics: SyntaxDiagnostics,
+}
+
+impl ParsedDeclaration {
+    /// Whether the reparse produced any diagnostic. A caller reparsing a declaration
+    /// its own earlier parse accepted reads this as staleness: the same bytes parsed
+    /// cleanly once.
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.summary().count() != 0
+    }
+}
+
+/// Parse the one function or test declaration `source` holds at `at`.
+///
+/// `at` is the declaration's header-through-body span as an earlier parse of the same
+/// source reported it, and the spans this returns are that source's own: only the
+/// lines the range covers are lexed, and they are lexed in the file's coordinates, so
+/// nothing is rebased afterwards and no span-bearing node can be missed by a walk that
+/// does not know about it.
+///
+/// Parsing stays total. A malformed declaration comes back with its error nodes and
+/// its diagnostics, exactly as a whole-file parse of the same text reports them; only
+/// a coordinate that does not address one declaration is a [`DeclarationRangeRefusal`].
+///
+/// The heap charge is [`max_parse_bytes`] over the *range's* length: the token slice,
+/// the line table, and the statement-capacity pass all narrow with the range, so a
+/// caller pricing a reparse prices the declaration rather than the file holding it.
+pub fn parse_declaration_at(
+    source: &str,
+    at: SourceSpan,
+) -> Result<ParsedDeclaration, DeclarationRangeRefusal> {
+    if at.start_byte > at.end_byte
+        || at.end_byte > source.len()
+        || !source.is_char_boundary(at.start_byte)
+        || !source.is_char_boundary(at.end_byte)
+    {
+        return Err(DeclarationRangeRefusal::Range);
+    }
+    // A declaration's own span starts at column 1 of its header line, so the byte
+    // before it is a line break when there is one at all. Checking the byte rather
+    // than the reported column tests the source instead of trusting the coordinate.
+    if at.line == 0 || (at.start_byte != 0 && source.as_bytes()[at.start_byte - 1] != b'\n') {
+        return Err(DeclarationRangeRefusal::Origin);
+    }
+    let mut collector = diagnostic::SyntaxDiagnosticCollector::new();
+    let tokens = lexer::lex_range(
+        source,
+        at.start_byte,
+        at.end_byte,
+        at.line,
+        collector.lexer_sink(),
+    );
+    let file = DeclParser::new(source, &tokens, collector.parser_sink()).parse();
+    let [declaration] = Vec::from(file.declarations).try_into().ok().ok_or(
+        // Zero declarations means the range covers no header; more than one means it
+        // covers a neighbour too.
+        DeclarationRangeRefusal::Shape,
+    )?;
+    let declaration = match declaration {
+        Declaration::Function(function) => BodyDeclaration::Function(function),
+        Declaration::Test(test) => BodyDeclaration::Test(test),
+        _ => return Err(DeclarationRangeRefusal::Shape),
+    };
+    Ok(ParsedDeclaration {
+        declaration,
+        diagnostics: collector.finish(),
+    })
 }
 
 pub fn parse_expression(source: &str) -> (Option<Expression>, SyntaxDiagnostics) {

@@ -28,6 +28,28 @@ pub(crate) fn lex_tokens(source: &str, sink: SyntaxSink<'_>) -> Box<[Token]> {
     Lexer::new(source, sink).lex()
 }
 
+/// Lex only the physical lines `start_byte..end_byte` covers, in the whole file's
+/// own coordinates.
+///
+/// `source` stays the entire file and only the line table narrows, so every byte
+/// offset a span carries indexes the string the caller already holds and no second
+/// pass rebases anything. `first_line` is the 1-based line `start_byte` sits on,
+/// which the caller knows from the coordinate it is reparsing; deriving it here
+/// would cost a scan of every preceding byte on each reparse.
+///
+/// `start_byte` is a line start, so a column is still the offset from the line's
+/// first byte and needs no origin term.
+pub(crate) fn lex_range(
+    source: &str,
+    start_byte: usize,
+    end_byte: usize,
+    first_line: u32,
+    sink: SyntaxSink<'_>,
+) -> Box<[Token]> {
+    let lines = split_lines_at(&source[start_byte..end_byte], start_byte, first_line);
+    Lexer::over(source, lines, end_byte, sink).lex()
+}
+
 /// Why scanning an interpolation hole or nested interpolation literal for its
 /// closing delimiter did not succeed.
 enum InterpolationScanError {
@@ -66,18 +88,27 @@ struct Lexer<'a, 'c> {
     /// Set once the brace nesting limit is first crossed, so a run of over-deep
     /// braces reports [`crate::NESTING_LIMIT`] a single time rather than per brace.
     reported_nesting_limit: bool,
+    /// Where the lexed region ends, which is the whole source for a file and the
+    /// range's end for a declaration. The `Eof` sentinel covers no byte, so it sits
+    /// here rather than at the source's own end.
+    eof_byte: usize,
 }
 
 impl<'a, 'c> Lexer<'a, 'c> {
     fn new(source: &'a str, sink: SyntaxSink<'c>) -> Self {
+        Self::over(source, split_lines(source), source.len(), sink)
+    }
+
+    fn over(source: &'a str, lines: Vec<Line<'a>>, eof_byte: usize, sink: SyntaxSink<'c>) -> Self {
         Self {
             source,
-            lines: split_lines(source),
+            lines,
             tokens: Vec::new(),
             sink,
             open_delimiters: 0,
             brace_depth: 0,
             reported_nesting_limit: false,
+            eof_byte,
         }
     }
 
@@ -840,11 +871,12 @@ impl<'a, 'c> Lexer<'a, 'c> {
     }
 
     fn eof_span(&self) -> SourceSpan {
+        let lexed = &self.source[..self.eof_byte];
         let line = self
             .lines
             .last()
             .map(|line| {
-                if self.source.ends_with('\n') {
+                if lexed.ends_with('\n') {
                     line.number + 1
                 } else {
                     line.number
@@ -852,8 +884,8 @@ impl<'a, 'c> Lexer<'a, 'c> {
             })
             .unwrap_or(1);
         SourceSpan {
-            start_byte: self.source.len(),
-            end_byte: self.source.len(),
+            start_byte: self.eof_byte,
+            end_byte: self.eof_byte,
             line,
             column: 1,
         }
@@ -918,27 +950,37 @@ impl<'a> Line<'a> {
 }
 
 fn split_lines(source: &str) -> Vec<Line<'_>> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut number = 1;
+    split_lines_at(source, 0, 1)
+}
 
-    for segment in source.split_inclusive('\n') {
-        let mut text = segment;
-        if let Some(stripped) = text.strip_suffix('\n') {
-            text = stripped;
+/// The physical lines of `text`, numbered from `first_line` and addressed from
+/// `origin_byte`.
+///
+/// The origin is what lets a region of a file carry the file's own coordinates: a
+/// line's `start_byte` is where it begins in the whole source, so a span derived
+/// from it addresses the same bytes a whole-file parse would give it.
+fn split_lines_at(text: &str, origin_byte: usize, first_line: u32) -> Vec<Line<'_>> {
+    let mut lines = Vec::new();
+    let mut start = origin_byte;
+    let mut number = first_line;
+
+    for segment in text.split_inclusive('\n') {
+        let mut line = segment;
+        if let Some(stripped) = line.strip_suffix('\n') {
+            line = stripped;
         }
-        if let Some(stripped) = text.strip_suffix('\r') {
-            text = stripped;
+        if let Some(stripped) = line.strip_suffix('\r') {
+            line = stripped;
         }
-        lines.push(make_line(number, start, text));
+        lines.push(make_line(number, start, line));
         start += segment.len();
         number += 1;
     }
 
-    if source.is_empty() || !source.ends_with('\n') {
-        let text = &source[start..];
-        if !text.is_empty() || source.is_empty() {
-            lines.push(make_line(number, start, text));
+    if text.is_empty() || !text.ends_with('\n') {
+        let tail = &text[start - origin_byte..];
+        if !tail.is_empty() || text.is_empty() {
+            lines.push(make_line(number, start, tail));
         }
     }
 
@@ -954,5 +996,61 @@ fn make_line(number: u32, start_byte: usize, text: &str) -> Line<'_> {
         text,
         indent,
         content: &text[indent..],
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::{Token, TokenKind, lex_range, lex_tokens};
+    use crate::diagnostic::SyntaxDiagnosticCollector;
+
+    fn tokens_over(
+        source: &str,
+        start_byte: usize,
+        end_byte: usize,
+        first_line: u32,
+    ) -> Box<[Token]> {
+        let mut collector = SyntaxDiagnosticCollector::new();
+        lex_range(
+            source,
+            start_byte,
+            end_byte,
+            first_line,
+            collector.lexer_sink(),
+        )
+    }
+
+    /// The `Eof` sentinel covers no byte and sits where the lexed region ends, not
+    /// where the source does. A sentinel at the file's end would claim a coordinate
+    /// outside the range for every finding a parser anchors at end of input.
+    #[test]
+    fn the_end_sentinel_sits_at_the_range_end() {
+        let source = "fn a() {\n}\n\nfn b() {\n}\n";
+        let end = source.find("\n\nfn b").expect("the fixture holds one") + 1;
+        let eof = *tokens_over(source, 0, end, 1)
+            .last()
+            .expect("a token stream ends with its sentinel");
+        assert_eq!(eof.kind, TokenKind::Eof);
+        assert_eq!(eof.span.start_byte, end);
+        assert_eq!(eof.span.end_byte, end);
+        assert_ne!(
+            eof.span.start_byte,
+            source.len(),
+            "the fixture's range ends before the source does",
+        );
+    }
+
+    /// A range covering the whole source lexes to exactly what the file-wide entry
+    /// point produces, sentinel included: one lexer, one answer.
+    #[test]
+    fn a_whole_source_range_lexes_to_the_whole_source_stream() {
+        let source = "fn a(value: int): int {\n    value\n}\n";
+        let mut collector = SyntaxDiagnosticCollector::new();
+        let whole = lex_tokens(source, collector.lexer_sink());
+        assert_eq!(
+            tokens_over(source, 0, source.len(), 1),
+            whole,
+            "the range lexer and the file lexer are the same lexer",
+        );
     }
 }

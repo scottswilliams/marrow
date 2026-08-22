@@ -22,6 +22,8 @@ mod lexer;
 mod parse_call_arg_order_consistency;
 #[path = "cases/parse_control_flow.rs"]
 mod parse_control_flow;
+#[path = "cases/parse_declaration_range.rs"]
+mod parse_declaration_range;
 #[path = "cases/parse_declarations.rs"]
 mod parse_declarations;
 #[path = "cases/parse_enums.rs"]

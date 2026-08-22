@@ -19,6 +19,17 @@ recovery nodes, and syntax diagnostics. It does not resolve names or types.
 and explicit error nodes rather than a partial AST that later passes attempt to
 repair by parsing strings.
 
+`parse_declaration_at` parses the one function or test declaration a byte range
+of a source holds, for a consumer that retained a declaration's coordinate rather
+than its tree. Only the lines the range covers are lexed, and they are lexed in
+the whole file's coordinates — the lexer keeps the entire source and narrows its
+line table, seeded with the range's first byte and line — so the spans it returns
+are the file's own and nothing rebases the finished tree. Parsing stays total, so
+the same error nodes and located rows a whole-file parse reports come back here;
+a coordinate that does not address exactly one such declaration is a typed
+`DeclarationRangeRefusal` instead, separating a stale coordinate from a defect in
+the source.
+
 `lib.rs` publishes what a parse costs: `MAX_PARSE_BYTES_PER_SOURCE_BYTE`, the
 fixed charge that does not scale with length, and `max_parse_bytes`, which
 combines them for a given source length. The rate is a declared cap over every
