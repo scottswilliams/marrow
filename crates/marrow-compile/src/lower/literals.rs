@@ -3,6 +3,7 @@
 //! through the one text-conversion owner.
 
 use super::*;
+use crate::image_strings::ImageStrings;
 
 impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     /// Emit a folded module constant as a constant load of its scalar value.
@@ -10,7 +11,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         let (scalar, minted) = match value {
             ConstScalar::Int(value) => (ScalarType::Int, self.draft.intern_int(*value)),
             ConstScalar::Bool(value) => (ScalarType::Bool, self.draft.intern_bool(*value)),
-            ConstScalar::Text(text) => (ScalarType::Text, self.draft.intern_text(text)),
+            ConstScalar::Text(text) => (ScalarType::Text, self.draft.image_text(text)),
         };
         let Some(const_id) = self.checked_mint(|_| minted) else {
             return LTy::bare_scalar(scalar);
@@ -57,7 +58,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                     ));
                     return None;
                 }
-                (ScalarType::Text, self.draft.intern_text(&decoded))
+                (ScalarType::Text, self.draft.image_text(&decoded))
             }
             // The prototype's `1.second` duration-suffix literal is not in the beta
             // floor: a duration is constructed from a canonical text literal. Point
@@ -132,7 +133,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
             return None;
         }
         if !pushed {
-            let empty = self.checked_mint(|draft| draft.intern_text(""))?;
+            let empty = self.checked_mint(|draft| draft.image_text(""))?;
             self.push(Instr::ConstLoad(empty), span);
         }
         Some(LTy::bare_scalar(ScalarType::Text))
@@ -147,7 +148,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                     self.fail(unsupported(self.file, *span, "this interpolation text"));
                     return false;
                 };
-                let Some(const_id) = self.checked_mint(|draft| draft.intern_text(&decoded)) else {
+                let Some(const_id) = self.checked_mint(|draft| draft.image_text(&decoded)) else {
                     return false;
                 };
                 self.push(Instr::ConstLoad(const_id), *span);

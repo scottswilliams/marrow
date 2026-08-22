@@ -37,6 +37,7 @@ mod decl;
 mod demand;
 mod diag;
 mod durable;
+mod image_strings;
 mod issuance;
 mod konst;
 mod lower;

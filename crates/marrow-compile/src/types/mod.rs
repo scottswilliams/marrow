@@ -2137,7 +2137,7 @@ impl<'src> TypeRegistry<'src> {
             .charge_spelling(template_name.len(), site.into())
             .and_then(|()| charge.charge_minted(1, site.into()))
             .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
-        let name_id = draft.intern_string(&template_name)?;
+        let name_id = self.image_string(draft, template_info.name)?;
         let id = if template_info.is_enum() {
             let enum_id = draft.reserve_enum_type(name_id)?;
             TypeInstId::Enum(enum_id)

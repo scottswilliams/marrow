@@ -1,6 +1,7 @@
 //! The durable-place model and the lowering of durable reads, writes, presence, traversal, and managed-index access.
 
 use super::*;
+use crate::image_strings::ImageStrings;
 
 /// The structural durable shape of a place expression.
 pub(super) enum DurShape {
@@ -2735,7 +2736,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
             self.fail(unsupported(self.file, *lit_span, "this string literal"));
             return None;
         };
-        let const_id = self.checked_mint(|draft| draft.intern_text(&decoded))?;
+        let const_id = self.checked_mint(|draft| draft.image_text(&decoded))?;
         self.push(Instr::Unreachable(const_id), span);
         Some(CallResult::Diverges)
     }
@@ -2780,7 +2781,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
             self.fail(unsupported(self.file, *lit_span, "this string literal"));
             return None;
         };
-        let const_id = self.checked_mint(|draft| draft.intern_text(&decoded))?;
+        let const_id = self.checked_mint(|draft| draft.image_text(&decoded))?;
         self.push(Instr::Todo(const_id), span);
         Some(CallResult::Diverges)
     }

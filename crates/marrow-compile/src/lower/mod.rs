@@ -39,6 +39,7 @@
 //! diagnostic, never a panic. New panic-class sites must fall into one of these
 //! classes and say so, or become a diagnostic.
 
+use crate::image_strings::ImageStrings;
 use std::collections::{BTreeMap, BTreeSet};
 
 use marrow_codes::Code;
@@ -951,8 +952,8 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         if charged.is_err() {
             return Ok(BodyOutcome::Refused);
         }
-        let name_id = self.draft.intern_string(name)?;
-        let source_id = self.draft.intern_string(self.file.as_str())?;
+        let name_id = self.draft.image_name(name)?;
+        let source_id = self.draft.image_name(self.file.as_str())?;
         let code = std::mem::take(&mut self.code);
         let spans = std::mem::take(&mut self.spans);
         let code_spans = std::mem::take(&mut self.full_spans);

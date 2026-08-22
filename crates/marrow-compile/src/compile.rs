@@ -6,6 +6,7 @@
 //! outside the current subset is a typed `check.unsupported` diagnostic, never a
 //! silent drop.
 
+use crate::image_strings::ImageStrings;
 use std::collections::{BTreeMap, BTreeSet};
 
 use marrow_codes::Code;
@@ -2416,7 +2417,7 @@ fn lower_declared_tests(
             });
             {
                 let (_, txn) = batch.parts();
-                let name_id = txn.intern_string(&test.name).map_err(|refusal| {
+                let name_id = txn.image_name(&test.name).map_err(|refusal| {
                     PhaseStop::Invariant(InvariantCause::Generic(GenericInvariant::BuilderDomain(
                         refusal,
                     )))

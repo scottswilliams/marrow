@@ -1956,3 +1956,71 @@ fn the_legacy_alias_expansion_bridge_keeps_its_census() {
         "the retained legacy expansion must stay a private field with one accessor",
     );
 }
+
+/// The compiler's crossings into the image string pool, censused per file, with the
+/// raw doors closed.
+///
+/// Two calls turn a compiler-side spelling into an image string, `intern_string` and
+/// `intern_text`, and they reach the same pool. Which sites cross is not recoverable
+/// downstream: dedup returns before the pool, so a repeated crossing leaves nothing,
+/// and encoding sorts the pool and rewrites every reference, so two distinct
+/// crossings swapped leave the same bytes. A gate over the call sites is therefore
+/// the only place the set is observable at all — which is what makes a spelling table
+/// growing a second path into the image a thing that fails here rather than silently.
+///
+/// Both halves matter and they fail differently. The absence half says no site calls
+/// the draft's interners directly, so the seam is the whole boundary rather than most
+/// of it. The census half says which sites cross it, exactly and per file, so a site
+/// that moves into an already-listed file is still a new site.
+#[test]
+fn the_image_string_pool_keeps_its_production_crossing_census() {
+    let census = |needle: &str| -> BTreeMap<String, usize> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (path, _) in production_occurrences(needle) {
+            *counts.entry(src_relative(&path)).or_default() += 1;
+        }
+        counts
+    };
+
+    // The raw doors are reachable from one file, which is the seam that owns them.
+    for door in ["intern_string(", "intern_text("] {
+        assert_eq!(
+            census(door),
+            BTreeMap::from([("image_strings.rs".to_string(), 1)]),
+            "`{door}` is the image pool's own door and may be called only by the seam",
+        );
+    }
+
+    assert_eq!(
+        census("image_name("),
+        BTreeMap::from([
+            // The seam's own declaration and its implementation.
+            ("image_strings.rs".to_string(), 2),
+            // The test-entry name.
+            ("compile.rs".to_string(), 1),
+            // Store root, index path, group, and field names.
+            ("durable.rs".to_string(), 4),
+            // A lowered function's own name and its source path.
+            ("lower/mod.rs".to_string(), 2),
+            // Struct, field, enum, variant, resource, group anchor, group, record
+            // field, and durable leaf names.
+            ("types/build.rs".to_string(), 9),
+            // Every compiler spelling rendered into the image, for a member name and
+            // for a generic instantiation's own name alike.
+            ("types/resolve.rs".to_string(), 1),
+        ]),
+        "the compiler gained or lost a crossing into the image string pool",
+    );
+
+    assert_eq!(
+        census("image_text("),
+        BTreeMap::from([
+            ("image_strings.rs".to_string(), 2),
+            // Two durable default text constants.
+            ("lower/durable.rs".to_string(), 2),
+            // Text literals, the empty interpolation, and an interpolated part.
+            ("lower/literals.rs".to_string(), 4),
+        ]),
+        "the compiler gained or lost a text-constant crossing into the image string pool",
+    );
+}

@@ -12,6 +12,7 @@
 //! frame on that path holds, and one dispatcher's locals are the sum of every arm's.
 
 use super::*;
+use crate::image_strings::ImageStrings;
 
 /// What a normalized member shape denotes, projected for a consumer outside this
 /// owner. See [`TypeRegistry::shape_projection`].
@@ -420,12 +421,12 @@ impl TypeRegistry<'_> {
     /// minted rather than to a second copy — which is why no cache stands beside it,
     /// and why none may: a cache outside the draft would survive a rolled-back batch
     /// and hand out ids for rows that no longer exist.
-    fn image_string(
+    pub(in crate::types) fn image_string(
         &self,
         draft: &mut DraftTxn<'_>,
         name: CompilerSpellingId,
     ) -> Result<StrId, ResolveError> {
-        Ok(draft.intern_string(&self.spellings.spelling(name).render())?)
+        Ok(draft.image_name(&self.spellings.spelling(name).render())?)
     }
 
     pub(in crate::types) fn fill_type_body(

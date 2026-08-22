@@ -25,6 +25,7 @@
 //! its member tree, and — for the executable subset — its operation sites to the draft, and
 //! exposes the resolved sites the function lowerer emits against.
 
+use crate::image_strings::ImageStrings;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -1383,7 +1384,7 @@ fn build_one(
         .iter()
         .map(|built| built.shape.clone())
         .collect();
-    let root_name = draft.intern_string(&store.root.root)?;
+    let root_name = draft.image_name(&store.root.root)?;
     let admitted = draft.add_root_occurrence(
         plan,
         product,
@@ -2104,7 +2105,7 @@ impl<'a> IdentityResolver<'a> {
                 ));
                 let below = cursor.below(at, &path, Some(&tuple));
                 let record_fields = self.build_member_tree(nodes, below, draft, records, group);
-                let minted = draft.intern_string(&path);
+                let minted = draft.image_name(&path);
                 let Some(record_name) = self.checked_mint(minted) else {
                     return;
                 };
@@ -2115,7 +2116,7 @@ impl<'a> IdentityResolver<'a> {
                 let Some(record) = self.checked_mint(minted) else {
                     return;
                 };
-                let minted = draft.intern_string(&group.name);
+                let minted = draft.image_name(&group.name);
                 let Some(name) = self.checked_mint(minted) else {
                     return;
                 };
@@ -2260,7 +2261,7 @@ impl<'a> IdentityResolver<'a> {
         // The record field mirrors the durable member: same order, same scalar, same
         // required flag. The branch entry's whole-payload read/create/replace flows
         // through this record type.
-        let minted = draft.intern_string(&field.name);
+        let minted = draft.image_name(&field.name);
         let record_field = FieldDef {
             name: self.checked_mint(minted)?,
             ty: ImageType::scalar(scalar.image()),

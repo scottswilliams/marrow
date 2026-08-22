@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::decl::Declared;
+use crate::image_strings::ImageStrings;
 use crate::types::generation::MAX_MINTED_UNITS;
 
 /// Settle the occurrence that claimed its name with what the ledger recorded.
@@ -1774,7 +1775,7 @@ pub(super) fn declare_structs<'a>(
                 continue;
             }
         };
-        let name_id = draft.intern_string(&decl.name)?;
+        let name_id = draft.image_name(&decl.name)?;
         let type_id = draft.reserve_record_type(name_id)?;
         registry.admission.reserve_record(*decl_id, type_id);
         registry
@@ -1958,7 +1959,7 @@ fn struct_fields(
             }
             Err(ResolveError::Invariant(invariant)) => return Err(invariant),
         };
-        let field_name_id = draft.intern_string(&field.name)?;
+        let field_name_id = draft.image_name(&field.name)?;
         field_defs.push(FieldDef {
             name: field_name_id,
             ty: field_ty.image(),
@@ -2075,7 +2076,7 @@ pub(super) fn declare_enums<'a>(
             registry.admission.settle(winner, recorded.into());
             continue;
         }
-        let name_id = draft.intern_string(&decl.name)?;
+        let name_id = draft.image_name(&decl.name)?;
         let enum_id = draft.reserve_enum_type(name_id)?;
         registry.admission.reserve_enum(*decl_id, enum_id);
         registry
@@ -2210,7 +2211,7 @@ fn enum_variants(
         else {
             continue;
         };
-        let name_id = draft.intern_string(&member.name)?;
+        let name_id = draft.image_name(&member.name)?;
         variant_defs.push(VariantDef {
             name: name_id,
             category: false,
@@ -2384,7 +2385,7 @@ pub(super) fn declare_records<'a>(
                 continue;
             }
         };
-        let name_id = draft.intern_string(&resource.name)?;
+        let name_id = draft.image_name(&resource.name)?;
         let type_id = draft.reserve_record_type(name_id)?;
         registry.admission.reserve_record(decl_id, type_id);
         registry
@@ -2531,13 +2532,13 @@ fn fill_record(
                     diagnostics,
                 )?;
                 let anchor = format!("{}.{}", resource.name, group.name);
-                let group_name_id = draft.intern_string(&anchor)?;
+                let group_name_id = draft.image_name(&anchor)?;
                 let group_type_id = draft.add_record_type(RecordTypeDef {
                     name: group_name_id,
                     fields: leaf_defs,
                 })?;
                 group_slot_defs.push(FieldDef {
-                    name: draft.intern_string(&group.name)?,
+                    name: draft.image_name(&group.name)?,
                     ty: ImageType::Record {
                         idx: group_type_id,
                         optional: false,
@@ -2565,7 +2566,7 @@ fn fill_record(
         .iter()
         .map(|field| {
             Ok(FieldDef {
-                name: draft.intern_string(&field.name)?,
+                name: draft.image_name(&field.name)?,
                 ty: field.ty.image(),
                 required: field.required,
             })
@@ -2754,7 +2755,7 @@ fn build_group_leaves(
         .iter()
         .map(|leaf| {
             Ok(FieldDef {
-                name: draft.intern_string(&leaf.name)?,
+                name: draft.image_name(&leaf.name)?,
                 ty: leaf.ty.image(),
                 required: leaf.required,
             })
