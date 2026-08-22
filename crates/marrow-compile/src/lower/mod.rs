@@ -1424,6 +1424,19 @@ mod generic_cache_boundary_tests {
         }
     }
 
+    /// The annotation as the arena normalizes it, under a one-parameter environment
+    /// named `T` — the shape a signature owner would have interned for it.
+    fn interned(records: &TypeRegistry<'_>, annotation: &TypeExpr) -> crate::types::ShapeId {
+        let params = [crate::types::fixture_spelling_id("T")];
+        records
+            .intern(
+                annotation,
+                FileRef::at(0).expect("the fixture file coordinate is inside the domain"),
+                crate::types::ParamEnv::of(&params),
+            )
+            .expect("a fixture annotation normalizes")
+    }
+
     fn generic_enum_registry(draft: &mut DraftTxn<'_>) -> TypeRegistry<'static> {
         let mut diagnostics = DiagnosticCollector::new();
         TypeRegistry::build(
@@ -1516,12 +1529,13 @@ mod generic_cache_boundary_tests {
         };
         let type_params = vec![("T".to_string(), None)];
         let mut subst = vec![None];
+        let shape = interned(&records, &annotation);
 
         let (result, builds) = count_metadata_directory_builds(|| {
-            unify_type_param(
+            unify_shape_param(
                 &records,
                 &type_params,
-                &annotation,
+                shape,
                 LTy::Collection {
                     idx: map,
                     optional: false,
@@ -1562,10 +1576,10 @@ mod generic_cache_boundary_tests {
                     span: span(),
                 };
                 let mut subst = sentinel.clone();
-                let result = unify_type_param(
+                let result = unify_shape_param(
                     &records,
                     &type_params,
-                    &annotation,
+                    interned(&records, &annotation),
                     LTy::Struct {
                         ty: orphan,
                         optional,

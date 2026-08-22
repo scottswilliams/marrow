@@ -123,7 +123,7 @@ fn empty_registry(admission: AdmissionDirectory) -> TypeRegistry<'static> {
             DeclarationNamespace::ResourceMember,
             DeclarationBudget::default(),
         ),
-        aliases: BTreeMap::new(),
+        aliases: BTreeSet::new(),
         alias_rows: AliasRows::new(),
         arena: RefCell::default(),
         nominals: Vec::new(),

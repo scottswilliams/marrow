@@ -1495,7 +1495,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         span: SourceSpan,
     ) -> Option<CallResult> {
         let template: &'a GenericTemplate<'a> = &self.generics.templates[template_index];
-        let params = &template.decl.params;
+        let params = &template.param_shapes;
         if args.len() != params.len() {
             self.fail(SourceDiagnostic::at(
                 Code::CheckType.as_str(),
@@ -1517,14 +1517,9 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return None;
             }
             let got = self.lower_expr(&argument.value)?;
-            let expanded = self.records.function_annotation_legacy_expand(&param.ty);
-            if let Err(error) = unify_type_param(
-                self.records,
-                &template.type_params,
-                &expanded,
-                got,
-                &mut subst,
-            ) {
+            if let Err(error) =
+                unify_shape_param(self.records, &template.type_params, *param, got, &mut subst)
+            {
                 self.reject_unification(
                     error,
                     argument.value.span(),

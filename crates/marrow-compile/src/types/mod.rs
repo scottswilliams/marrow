@@ -19,7 +19,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -66,16 +66,18 @@ use intern::{AliasRows, Interner};
 pub(crate) use intern::{InternRefusal, ParamEnv};
 pub(crate) use shape::ShapeId;
 use shape::{AliasRow, AnchorId, ChildSpan, Shape, ShapeArena, ShapeHead, UnsupportedShape};
+#[cfg(test)]
+pub(crate) use spelling::fixture::spelling_id as fixture_spelling_id;
 pub(crate) use spelling::{CompilerSpellingId, CompilerSpellings, Spelling, SpellingRefusal};
 
 use admission::{
     AdmissionDirectory, BindingSettlement, DeclarationBinding, NameAdmission, TypeDeclId, WinnerId,
 };
 use build::{
-    ExpandedAlias, RESERVED_PREFIX_UNITS, TerminalCoordinate, build_alias_table, build_nominals,
-    declare_enums, declare_records, declare_structs, fill_enums, fill_records, fill_structs,
-    fill_template_bodies, intern_alias_rows, intern_reserved_prefix, register_type_templates,
-    reserved_templates, validate_alias_targets,
+    RESERVED_PREFIX_UNITS, TerminalCoordinate, build_alias_table, build_nominals, declare_enums,
+    declare_records, declare_structs, fill_enums, fill_records, fill_structs, fill_template_bodies,
+    intern_alias_rows, intern_reserved_prefix, register_type_templates, reserved_templates,
+    validate_alias_targets,
 };
 use decl_coords::DeclarationCoordinates;
 use metadata::{DeclaredCounts, RowDirectory, RowDirectoryGuard};
@@ -1396,7 +1398,7 @@ pub(crate) struct TypeRegistry<'src> {
     /// `alias name -> alias-free expanded target, plus the coordinate its terminal
     /// was written at`. Cyclic aliases are reported at build and never enter this
     /// map.
-    aliases: BTreeMap<String, ExpandedAlias>,
+    aliases: BTreeSet<String>,
     /// What each accepted alias name denotes, and where its terminal was written.
     ///
     /// Written at the fill point, once every name an alias target may reference is
@@ -1472,7 +1474,7 @@ impl<'src> TypeRegistry<'src> {
             admission: AdmissionDirectory::crossed(),
             named: DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone()),
             members: DeclarationLedger::new(DeclarationNamespace::ResourceMember, budget),
-            aliases: BTreeMap::new(),
+            aliases: BTreeSet::new(),
             alias_rows: AliasRows::new(),
             arena: RefCell::default(),
             nominals: Vec::new(),
@@ -3198,6 +3200,32 @@ impl<'src> TypeRegistry<'src> {
         self.interner(&self.alias_rows).intern(ty, file, env)
     }
 
+    /// Intern the name written at `span` in `file`.
+    ///
+    /// A declaration's own parameter names reach the table through here, because the
+    /// positions they fix are what an annotation normalizes against and a position is
+    /// only meaningful against interned content: two spellings of one name are one
+    /// row, so a parameter's identity does not depend on which occurrence of it a
+    /// pass happened to read.
+    pub(crate) fn intern_spelling(
+        &self,
+        file: FileRef,
+        span: SourceSpan,
+    ) -> Result<CompilerSpellingId, InternRefusal> {
+        Ok(self.spellings.intern(file, span)?)
+    }
+
+    /// The normalized target an accepted alias name denotes.
+    ///
+    /// `None` for a name no alias won and for one whose target validation refused,
+    /// which are the same answer on purpose: a refused alias's row is evicted so that
+    /// a use of its name reaches the declaration ledger and its own cause, rather than
+    /// resolving the target spelling and being told a name the source never wrote is
+    /// missing.
+    pub(crate) fn alias_target_shape(&self, name: &str) -> Option<ShapeId> {
+        self.alias_rows.get(name).map(|row| row.shape)
+    }
+
     /// Normalize an alias target against the rows interned so far.
     ///
     /// Separate from [`Self::intern`] only in which alias rows it reads: at the fill
@@ -3259,62 +3287,6 @@ impl<'src> TypeRegistry<'src> {
 
     /// `FunctionAnnotationLegacyExpand` — the retained alias-expansion bridge.
     ///
-    /// The alias-free form of a type annotation: every name that is an alias is
-    /// replaced by its expanded target, structurally, so classification reads only
-    /// scalar spellings and declared type names. Diagnostics stay on the caller's
-    /// annotation span — the expansion carries the alias target's spans, which point
-    /// at another declaration.
-    ///
-    /// **Why it survives.** Every other consumer of a written annotation reaches its
-    /// denotation through [`Self::intern`], which classifies a bare name against the
-    /// enclosing declaration's interned type-parameter names. A *function* type
-    /// parameter has no interned name — nothing in the lowerer interns one — so an
-    /// annotation written under a function's type-parameter environment cannot be
-    /// normalized until that owner is cut over.
-    ///
-    /// **Callers**: exactly two, both resolving an annotation under a function
-    /// type-parameter environment — `lower::types::resolve_type` and
-    /// `lower::exprs::lower_generic_call` — plus this expansion's own two recursive
-    /// arms.
-    ///
-    /// **Isolation**: the legacy expansion is `ExpandedAlias`'s private `ty`, readable
-    /// only through `ExpandedAlias::legacy_expansion`, which this function is the only
-    /// caller of.
-    ///
-    /// **Absence test**: `absence_gates::the_legacy_alias_expansion_bridge_keeps_its_census`.
-    ///
-    /// **Deletion condition**: A5, in the same change that lands function-signature
-    /// normalization under its gated physical order and splits retained-signature
-    /// shape consumption from transient charge-free body resolution. This function,
-    /// `ExpandedAlias::legacy_expansion`, and the field behind it are deleted together.
-    pub(crate) fn function_annotation_legacy_expand(&self, ty: &TypeExpr) -> TypeExpr {
-        match ty {
-            TypeExpr::Name { text, .. } => match self.aliases.get(text) {
-                Some(row) => row.legacy_expansion().clone(),
-                None => ty.clone(),
-            },
-            TypeExpr::Optional { inner, span } => TypeExpr::Optional {
-                inner: Box::new(self.function_annotation_legacy_expand(inner)),
-                span: *span,
-            },
-            TypeExpr::Apply {
-                head,
-                head_span,
-                args,
-                span,
-            } => TypeExpr::Apply {
-                head: head.clone(),
-                head_span: *head_span,
-                args: args
-                    .iter()
-                    .map(|arg| self.function_annotation_legacy_expand(arg))
-                    .collect(),
-                span: *span,
-            },
-            TypeExpr::Identity(_) | TypeExpr::Incomplete { .. } => ty.clone(),
-        }
-    }
-
     /// Build the registry: the alias table (duplicates, collisions with a declared
     /// type name, and cycles rejected; targets pre-expanded to alias-free form and
     /// validated against the known types), then the value types in two passes.

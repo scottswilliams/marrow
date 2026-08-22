@@ -6,10 +6,13 @@ use marrow_image::SettlementAuthority;
 
 use crate::decl::{
     Binding, DeclarationBudget, DeclarationIndexDrift, DeclarationLedger, DeclarationNamespace,
-    DeclarationOccurrence, DeclarationRefusalSummary, DeclarationSite, DeclareError,
-    ModuleScopedName, refuse_covered, refuse_first, refuse_row, repeated_type_param,
+    DeclarationOccurrence, DeclarationRefusalSummary, DeclarationSite, ModuleScopedName,
+    refuse_covered, refuse_first, refuse_row, repeated_type_param,
 };
-use crate::types::{BodyKey, BuildError, GenerationBudget, GenerationSite, narrow_function_index};
+use crate::types::{
+    BodyKey, BuildError, GenerationBudget, GenerationSite, GenericInvariant, InternRefusal,
+    ParamEnv, ShapeId, SpellingRefusal, narrow_function_index,
+};
 
 /// One declared function paired with where it was declared: the file identity its
 /// diagnostics point into, the snapshot coordinate its editor facts are retained
@@ -436,6 +439,50 @@ fn refuse_annotation(
     }
 }
 
+/// One template's parameter types, normalized under its own parameter list, or
+/// `None` when a generation bound was crossed normalizing them.
+///
+/// The parameter names are interned before the annotations that may name them,
+/// because an annotation normalizes against the positions this list fixes: a name
+/// absent from it is a project type and a name present in it is position `i`, and
+/// the classifier cannot tell them apart until the list exists.
+///
+/// The two refusals are not one terminal. A crossed bound's located row already
+/// belongs to the budget and the compile's own terminal reports it, so it stops the
+/// phase without a second report; a coordinate or arena failure is the compiler
+/// disagreeing with itself. This is the order the fill point takes for the same two.
+fn normalized_parameters(
+    records: &TypeRegistry,
+    decl: &FunctionDecl,
+    at: FileRef,
+) -> Result<Option<Vec<ShapeId>>, BuildError> {
+    fn normalization_failed(refusal: InternRefusal) -> Result<(), BuildError> {
+        match refusal {
+            InternRefusal::Spelling(SpellingRefusal::Generation) => Ok(()),
+            InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena => {
+                Err(BuildError::Invariant(GenericInvariant::Normalization))
+            }
+        }
+    }
+
+    let mut names = Vec::with_capacity(decl.type_params.len());
+    for param in &decl.type_params {
+        match records.intern_spelling(at, param.name_span) {
+            Ok(name) => names.push(name),
+            Err(refusal) => return normalization_failed(refusal).map(|()| None),
+        }
+    }
+    let env = ParamEnv::of(&names);
+    let mut shapes = Vec::with_capacity(decl.params.len());
+    for param in &decl.params {
+        match records.intern(&param.ty, at, env) {
+            Ok(shape) => shapes.push(shape),
+            Err(refusal) => return normalization_failed(refusal).map(|()| None),
+        }
+    }
+    Ok(Some(shapes))
+}
+
 /// The dotted module name a multi-segment `::` prefix spells. A module path joins on
 /// `.`, unlike a name path, so this is the registry's own spelling and not the syntax
 /// crate's `::` join.
@@ -463,6 +510,15 @@ pub(crate) struct GenericTemplate<'p> {
     pub(super) public: bool,
     pub(super) decl: &'p FunctionDecl,
     pub(super) type_params: Vec<(String, Option<TypeConstraint>)>,
+    /// Each declared parameter's type, normalized under this template's own
+    /// parameter list, in written order.
+    ///
+    /// Normalized once at registration rather than at every call site: a shape
+    /// carries its parameter positions, so inference binds `subst[i]` directly
+    /// instead of matching a name written in this declaration against a list
+    /// rendered out of the caller's. A divergent monomorphization therefore pays for
+    /// its callee's signature once rather than once per instantiation.
+    pub(super) param_shapes: Vec<ShapeId>,
 }
 
 /// The project's generic function templates and the module scope a generic call
@@ -504,11 +560,12 @@ impl<'p> GenericRegistry<'p> {
     /// Collect every generic function (one carrying type parameters) as a template,
     /// paired with its source file and dotted module name.
     pub(crate) fn build(
+        records: &TypeRegistry,
         functions: &[DeclaredFn<'p>],
         generation: &GenerationBudget,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<Self, DeclareError> {
+    ) -> Result<Self, BuildError> {
         let mut templates = Vec::new();
         let mut declarations =
             DeclarationLedger::new(DeclarationNamespace::GenericFunction, budget);
@@ -543,6 +600,13 @@ impl<'p> GenericRegistry<'p> {
             } else if let Some(row) = repeated_type_param(&declared.file, &decl.type_params) {
                 DeclarationOccurrence::Refused(refuse_row(diagnostics, at, row))
             } else {
+                let Some(param_shapes) = normalized_parameters(records, decl, declared.at)? else {
+                    // The located crossing row belongs to the generation budget and
+                    // this phase's own terminal reports it. Stopping here rather than
+                    // registering a template whose signature was not normalized is
+                    // what keeps a consumer from reading one.
+                    break;
+                };
                 templates.push(GenericTemplate {
                     file: declared.file.clone(),
                     at: declared.at,
@@ -560,6 +624,7 @@ impl<'p> GenericRegistry<'p> {
                             )
                         })
                         .collect(),
+                    param_shapes,
                 });
                 DeclarationOccurrence::Accepted(GenericTemplateSlot(templates.len() - 1))
             };

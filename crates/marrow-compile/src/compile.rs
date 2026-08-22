@@ -1291,6 +1291,26 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
     })
 }
 
+/// The stage a crossed generation bound stops the compile at, or `None` when none
+/// has been crossed.
+///
+/// One owner for the sequence, because a crossing means the same thing wherever a
+/// declaration owner reaches it: the located row already belongs to the budget, so
+/// it is merged rather than rebuilt, and the phase stops before a consumer reads a
+/// population that stopped early. The caller seals its own terminal, which is what
+/// keeps the collector's single `finish` where the outcome is built.
+fn generation_stop(
+    records: &mut TypeRegistry<'_>,
+    diagnostics: &mut DiagnosticCollector,
+) -> Option<CompileStage> {
+    if !records.has_instantiation_limit() && !records.has_generation_limit() {
+        return None;
+    }
+    records.take_generic_diagnostics().merge_into(diagnostics);
+    records.merge_generation_crossing(diagnostics);
+    Some(CompileStage::TypeInstantiation)
+}
+
 /// Analyze the cleanly-parsed modules: build the named types and function signatures,
 /// lower every body, and validate the whole, or return the accumulated failure tagged
 /// with the stage that produced it. Editor hover facts from each monomorphic function and
@@ -1573,12 +1593,8 @@ fn run_semantic(
     if let Some(invariant) = records.build_invariant() {
         return SemanticOutcome::Invariant(InvariantCause::Generic(invariant));
     }
-    if records.has_instantiation_limit() || records.has_generation_limit() {
-        records
-            .take_generic_diagnostics()
-            .merge_into(&mut diagnostics);
-        records.merge_generation_crossing(&mut diagnostics);
-        return SemanticOutcome::Diagnostics(diagnostics.finish(), CompileStage::TypeInstantiation);
+    if let Some(stage) = generation_stop(&mut records, &mut diagnostics) {
+        return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
     }
     // Each store carries its file in both representations: the owned identity a
     // diagnostic renders, and the `Copy` coordinate a retained refusal keeps.
@@ -1669,6 +1685,7 @@ fn run_semantic(
         })
         .collect();
     let generics = match GenericRegistry::build(
+        &records,
         &generic_functions,
         &generation,
         &mut diagnostics,
@@ -1677,6 +1694,12 @@ fn run_semantic(
         Ok(generics) => generics,
         Err(error) => return error.into(),
     };
+    // A template's signature is normalized where it registers, so the budget can
+    // cross here exactly as it can at the type phase, and it stops at the same
+    // terminal: no consumer may read a template list that stopped early.
+    if let Some(stage) = generation_stop(&mut records, &mut diagnostics) {
+        return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
+    }
 
     // Module-private constants, evaluated before body lowering so a reference folds
     // to its value.

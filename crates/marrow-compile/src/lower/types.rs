@@ -119,11 +119,54 @@ pub(super) fn resolve_type(
     env: TypeEnv,
     site: MintSite<'_>,
 ) -> Result<LTy, ResolveError> {
-    let expanded = records.function_annotation_legacy_expand(annotation);
-    resolve_expanded(records, draft, durable, &expanded, env, site)
+    resolve_annotation(records, draft, durable, annotation, env, site)
 }
 
-fn resolve_expanded(
+/// The lowered type an accepted alias's target denotes.
+///
+/// Total over exactly the subset alias validation admits — a scalar or a declared
+/// value type, bare or one optional deep — because a target outside that subset was
+/// refused and its row evicted, so a use of that name never reaches here. The subset
+/// is the validator's, not a convenience: it peels one optional and requires a value
+/// type beneath, and refuses a collection, an application, a parameter, and an
+/// identity outright.
+///
+/// A projection rather than a resolution. The chain was walked once at the fill point
+/// and its terminal interned there, so a use of an alias costs one lookup at any
+/// chain length, and nothing here mints.
+fn alias_target_type(records: &TypeRegistry, target: ShapeId) -> Result<LTy, ResolveError> {
+    let (bare, optional) = match records.shape_projection(target)? {
+        ShapeProjection::Optional(inner) => (inner, true),
+        _ => (target, false),
+    };
+    let lowered = match records.shape_projection(bare)? {
+        ShapeProjection::Scalar(scalar) => LTy::bare_scalar(scalar),
+        ShapeProjection::Nominal(id) => LTy::Nominal {
+            id,
+            optional: false,
+        },
+        ShapeProjection::Struct(ty) => LTy::Struct {
+            ty,
+            optional: false,
+        },
+        ShapeProjection::Enum(ty) => LTy::Enum {
+            ty,
+            optional: false,
+        },
+        ShapeProjection::Record(ty) => LTy::Record {
+            ty,
+            optional: false,
+        },
+        _ => return Err(ResolveError::Refusal(ResolveRefusal::Unsupported)),
+    };
+    Ok(if optional {
+        lowered.to_optional()
+    } else {
+        lowered
+    })
+}
+
+fn resolve_annotation(
     records: &mut TypeRegistry,
     draft: &mut DraftTxn<'_>,
     durable: &DurableRegistry,
@@ -133,6 +176,13 @@ fn resolve_expanded(
 ) -> Result<LTy, ResolveError> {
     match annotation {
         TypeExpr::Name { text, .. } => {
+            // An alias wins its name before anything else classifies it, which is the
+            // order the whole-annotation expansion this replaced also had: a template
+            // whose type parameter is named after a project alias resolved to the
+            // alias then and resolves to it now.
+            if let Some(target) = records.alias_target_shape(text) {
+                return alias_target_type(records, target);
+            }
             // A type-parameter name resolves before scalar/named-type classification,
             // so a parameter cannot be shadowed by a same-named scalar spelling.
             if let Some((index, binding)) = env.lookup(text) {
@@ -173,7 +223,7 @@ fn resolve_expanded(
             }
         }
         TypeExpr::Optional { inner, .. } => {
-            let inner = resolve_expanded(records, draft, durable, inner, env, site)?;
+            let inner = resolve_annotation(records, draft, durable, inner, env, site)?;
             if inner.is_optional() {
                 Err(ResolveError::Refusal(ResolveRefusal::Unsupported))
             } else {
@@ -233,7 +283,7 @@ fn resolve_generic(
             let [elem] = args else {
                 return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
             };
-            let elem = resolve_expanded(records, draft, durable, elem, env, site)?
+            let elem = resolve_annotation(records, draft, durable, elem, env, site)?
                 .as_garg()
                 .ok_or(ResolveError::Refusal(ResolveRefusal::Unsupported))?;
             Ok(LTy::Collection {
@@ -245,11 +295,11 @@ fn resolve_generic(
             let [key, value] = args else {
                 return Err(ResolveError::Refusal(ResolveRefusal::Unsupported));
             };
-            let key = resolve_expanded(records, draft, durable, key, env, site)?
+            let key = resolve_annotation(records, draft, durable, key, env, site)?
                 .as_garg()
                 .ok_or(ResolveError::Refusal(ResolveRefusal::Unsupported))?;
             records.check_map_key_admissibility(key)?;
-            let value = resolve_expanded(records, draft, durable, value, env, site)?
+            let value = resolve_annotation(records, draft, durable, value, env, site)?
                 .as_garg()
                 .ok_or(ResolveError::Refusal(ResolveRefusal::Unsupported))?;
             Ok(LTy::Collection {
@@ -266,7 +316,7 @@ fn resolve_generic(
             let mut resolved = Vec::with_capacity(args.len());
             for arg in args {
                 resolved.push(
-                    resolve_expanded(records, draft, durable, arg, env, site)?
+                    resolve_annotation(records, draft, durable, arg, env, site)?
                         .as_garg()
                         .ok_or(ResolveError::Refusal(ResolveRefusal::Unsupported))?,
                 );
@@ -312,12 +362,11 @@ fn resolve_generic(
     }
 }
 
-/// Structurally unify a generic parameter's declared type against an argument's
-/// inferred type, binding each type parameter to the concrete value type filling
-/// its position. `annotation` is already alias-expanded. Inference is exact: a bare
-/// parameter position requires a bare argument (no implicit bare-to-optional
-/// widening), and a concrete named position requires an exactly matching argument. A
-/// conflicting binding or a shape mismatch is an error the caller reports.
+/// Why inferring a template's type arguments from one argument did not succeed.
+///
+/// A mismatch is a statement about the program the caller reports at the argument's
+/// span; an invariant is the compiler disagreeing with itself and never reaches a
+/// reader.
 pub(super) enum UnifyError {
     Mismatch(String),
     Invariant(LowerInvariant),
@@ -326,236 +375,6 @@ pub(super) enum UnifyError {
 impl From<LowerInvariant> for UnifyError {
     fn from(invariant: LowerInvariant) -> Self {
         Self::Invariant(invariant)
-    }
-}
-
-pub(super) fn unify_type_param(
-    records: &TypeRegistry,
-    type_params: &[(String, Option<TypeConstraint>)],
-    annotation: &TypeExpr,
-    got: LTy,
-    subst: &mut [Option<GArg>],
-) -> Result<(), UnifyError> {
-    records.with_metadata_session(|metadata| {
-        if let Some(arg) = got.to_bare().as_garg() {
-            metadata.validate_type_arguments(&[arg])?;
-        }
-        unify_type_param_with(records, metadata, type_params, annotation, got, subst)
-    })
-}
-
-fn unify_type_param_with(
-    records: &TypeRegistry,
-    metadata: &mut TypeMetadataSession<'_>,
-    type_params: &[(String, Option<TypeConstraint>)],
-    annotation: &TypeExpr,
-    got: LTy,
-    subst: &mut [Option<GArg>],
-) -> Result<(), UnifyError> {
-    match annotation {
-        TypeExpr::Name { text, .. } => {
-            if let Some(index) = type_params.iter().position(|(name, _)| name == text) {
-                if got.is_optional() {
-                    return Err(UnifyError::Mismatch(format!(
-                        "type parameter `{text}` matches a bare value, but the argument is `{}`",
-                        got.spelling_in(records, metadata)?
-                    )));
-                }
-                let arg = got.as_garg().ok_or_else(|| {
-                    UnifyError::Mismatch(format!(
-                        "`{}` is not a value type that can instantiate `{text}`",
-                        got.spelling(records)
-                    ))
-                })?;
-                match subst[index] {
-                    None => subst[index] = Some(arg),
-                    Some(previous) if previous == arg => {}
-                    Some(previous) => {
-                        let previous = garg_to_lty(previous).spelling_in(records, metadata)?;
-                        let current = garg_to_lty(arg).spelling_in(records, metadata)?;
-                        return Err(UnifyError::Mismatch(format!(
-                            "type parameter `{text}` is inferred as both `{}` and `{}`",
-                            previous, current
-                        )));
-                    }
-                }
-                Ok(())
-            } else {
-                match named_type(records, metadata, text)? {
-                    Some(expected) if expected == got => Ok(()),
-                    Some(expected) => Err(UnifyError::Mismatch(format!(
-                        "expected `{}`, found `{}`",
-                        expected.spelling_in(records, metadata)?,
-                        got.spelling_in(records, metadata)?
-                    ))),
-                    None => Err(UnifyError::Mismatch(format!(
-                        "unknown type `{text}` in a generic parameter"
-                    ))),
-                }
-            }
-        }
-        TypeExpr::Optional { inner, .. } => {
-            if !got.is_optional() {
-                return Err(UnifyError::Mismatch(format!(
-                    "expected an optional argument, found `{}`",
-                    got.spelling_in(records, metadata)?
-                )));
-            }
-            unify_type_param_with(records, metadata, type_params, inner, got.to_bare(), subst)
-        }
-        TypeExpr::Apply { head, args, .. } => {
-            unify_apply_with(records, metadata, type_params, head, args, got, subst)
-        }
-        _ => Err(UnifyError::Mismatch(
-            "this parameter type is not supported for generic inference".to_string(),
-        )),
-    }
-}
-
-/// Unify a built-in generic parameter application (`List`/`Map`/`Option`/`Result`)
-/// against an argument, recursing into the argument's element/key/value/payload
-/// types.
-fn unify_apply_with(
-    records: &TypeRegistry,
-    metadata: &mut TypeMetadataSession<'_>,
-    type_params: &[(String, Option<TypeConstraint>)],
-    head: &str,
-    args: &[TypeExpr],
-    got: LTy,
-    subst: &mut [Option<GArg>],
-) -> Result<(), UnifyError> {
-    match head {
-        "List" => {
-            let [elem] = args else {
-                return Err(UnifyError::Mismatch(
-                    "`List` takes one type argument".to_string(),
-                ));
-            };
-            let LTy::Collection {
-                idx,
-                optional: false,
-            } = got
-            else {
-                return Err(UnifyError::Mismatch(format!(
-                    "expected a List, found `{}`",
-                    got.spelling_in(records, metadata)?
-                )));
-            };
-            match metadata.collection_spec(idx)? {
-                CollSpec::List { elem: got_elem } => unify_type_param_with(
-                    records,
-                    metadata,
-                    type_params,
-                    elem,
-                    garg_to_lty(got_elem),
-                    subst,
-                ),
-                CollSpec::Map { .. } => Err(UnifyError::Mismatch(format!(
-                    "expected a List, found `{}`",
-                    got.spelling_in(records, metadata)?
-                ))),
-            }
-        }
-        "Map" => {
-            let [key, value] = args else {
-                return Err(UnifyError::Mismatch(
-                    "`Map` takes two type arguments".to_string(),
-                ));
-            };
-            let LTy::Collection {
-                idx,
-                optional: false,
-            } = got
-            else {
-                return Err(UnifyError::Mismatch(format!(
-                    "expected a Map, found `{}`",
-                    got.spelling_in(records, metadata)?
-                )));
-            };
-            match metadata.collection_spec(idx)? {
-                CollSpec::Map {
-                    key: got_key,
-                    value: got_value,
-                } => {
-                    unify_type_param_with(
-                        records,
-                        metadata,
-                        type_params,
-                        key,
-                        garg_to_lty(got_key),
-                        subst,
-                    )?;
-                    unify_type_param_with(
-                        records,
-                        metadata,
-                        type_params,
-                        value,
-                        garg_to_lty(got_value),
-                        subst,
-                    )
-                }
-                CollSpec::List { .. } => Err(UnifyError::Mismatch(format!(
-                    "expected a Map, found `{}`",
-                    got.spelling_in(records, metadata)?
-                ))),
-            }
-        }
-        // Every other generic head is a value-type template (the reserved
-        // `Option`/`Result` or a user `struct`/`enum`): the argument must be an
-        // instantiation of the same template, and each type argument unifies
-        // positionally against its parameter.
-        _ => {
-            let template = records.type_template_by_name(head).ok_or_else(|| {
-                UnifyError::Mismatch(format!(
-                    "`{head}` is not a generic type usable in a parameter"
-                ))
-            })?;
-            if args.len() != records.template_type_params(template).len() {
-                return Err(UnifyError::Mismatch(format!(
-                    "`{head}` takes {} type argument(s)",
-                    records.template_type_params(template).len()
-                )));
-            }
-            let inst_id = match got {
-                LTy::Struct {
-                    ty,
-                    optional: false,
-                } => TypeInstId::Record(ty),
-                LTy::Enum {
-                    ty,
-                    optional: false,
-                } => TypeInstId::Enum(ty),
-                _ => {
-                    return Err(UnifyError::Mismatch(format!(
-                        "expected a {head}, found `{}`",
-                        got.spelling_in(records, metadata)?
-                    )));
-                }
-            };
-            let Some((got_template, got_args)) = metadata.instantiation_of(inst_id)? else {
-                return Err(UnifyError::Mismatch(format!(
-                    "expected a {head}, found `{}`",
-                    got.spelling_in(records, metadata)?
-                )));
-            };
-            if got_template != template {
-                return Err(UnifyError::Mismatch(format!(
-                    "expected a {head}, found `{}`",
-                    got.spelling_in(records, metadata)?
-                )));
-            }
-            for (arg, got_arg) in args.iter().zip(&got_args) {
-                unify_type_param_with(
-                    records,
-                    metadata,
-                    type_params,
-                    arg,
-                    garg_to_lty(*got_arg),
-                    subst,
-                )?;
-            }
-            Ok(())
-        }
     }
 }
 
@@ -856,40 +675,6 @@ fn unify_shape_application(
         )?;
     }
     Ok(())
-}
-
-/// Resolve a concrete named type (a scalar spelling or a declared nominal/struct/
-/// enum/record) to its bare lowered type without minting into any draft, for
-/// exact-match generic inference.
-fn named_type(
-    records: &TypeRegistry,
-    metadata: &mut TypeMetadataSession<'_>,
-    text: &str,
-) -> Result<Option<LTy>, LowerInvariant> {
-    if let Some(scalar) = ScalarType::from_spelling(text) {
-        Ok(Some(LTy::bare_scalar(scalar)))
-    } else if let Some((id, _)) = records.nominal_by_name(text) {
-        Ok(Some(LTy::Nominal {
-            id,
-            optional: false,
-        }))
-    } else {
-        Ok(match metadata.static_named_type(text)? {
-            Some(StaticNamedType::Struct(ty)) => Some(LTy::Struct {
-                ty,
-                optional: false,
-            }),
-            Some(StaticNamedType::Enum(ty)) => Some(LTy::Enum {
-                ty,
-                optional: false,
-            }),
-            Some(StaticNamedType::Record(ty)) => Some(LTy::Record {
-                ty,
-                optional: false,
-            }),
-            None => None,
-        })
-    }
 }
 
 /// The instruction an int ordering comparison lowers to, shared by the bare-int

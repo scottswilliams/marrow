@@ -163,7 +163,7 @@ pub(super) fn register_type_templates<'a>(
     let mut pending: Vec<PendingTemplateBody<'a>> = Vec::new();
     let name_taken = |registry: &TypeRegistry<'_>, name: &str| -> bool {
         ScalarType::from_spelling(name).is_some()
-            || registry.aliases.contains_key(name)
+            || registry.aliases.contains(name)
             || registry.nominal_by_name(name).is_some()
             || registry.admission.concrete(name)
             || registry
@@ -578,7 +578,7 @@ fn unknown_template_member(
     let declares = |name: &str| {
         params.iter().any(|param| param.name == name)
             || ScalarType::from_spelling(name).is_some()
-            || registry.aliases.contains_key(name)
+            || registry.aliases.contains(name)
             || registry.nominal_by_name(name).is_some()
             || registry.admission.declared(name)
             || registry
@@ -904,41 +904,6 @@ pub(super) struct TerminalCoordinate {
 /// so adding a `FileRef` rounds the pair to 32 rather than packing to 28.
 const _: () = assert!(size_of::<TerminalCoordinate>() == 32);
 
-/// One alias's retained legacy expansion, held until A5 for the one bridge that still
-/// consumes it.
-///
-/// What the alias *denotes* and where its terminal was *written* both moved to the
-/// alias row the fill point appends: the row's shape is the denotation and its anchor
-/// addresses the terminal through the arena, so a chain's reported coordinate and the
-/// coordinate the arena holds for that occurrence cannot differ. Keeping a second
-/// coordinate here would be the duplicate answer the arena exists to delete.
-///
-/// `ty` is private and has exactly one reader, [`Self::legacy_expansion`], which
-/// exactly one caller consumes:
-/// [`TypeRegistry::function_annotation_legacy_expand`]. The field, its reader, and
-/// that bridge are deleted together at A5, and this record goes with them.
-pub(super) struct ExpandedAlias {
-    ty: TypeExpr,
-}
-
-/// The retained record is the expansion and nothing else: 96 bytes, down from the 128
-/// it carried with its own terminal coordinate. The anchor the accounting of record
-/// prices at `+8 B` per retained winner is the [`AliasRow`]'s, written once at the
-/// fill point, so the retained set carries no stride delta at all.
-const _: () = assert!(size_of::<TypeExpr>() == 96);
-const _: () = assert!(size_of::<ExpandedAlias>() == 96);
-
-impl ExpandedAlias {
-    /// The retained alias-free expansion, for the one bridge that still consumes it.
-    ///
-    /// See [`TypeRegistry::function_annotation_legacy_expand`] for the census, the
-    /// isolation boundary, the absence test, and the deletion condition. No other
-    /// reader of this field exists, and the absence test is what keeps it that way.
-    pub(super) fn legacy_expansion(&self) -> &TypeExpr {
-        &self.ty
-    }
-}
-
 /// Resolve the alias declarations to an alias-free name → target map. A
 /// duplicate alias name, or a name already written as a resource, struct, or
 /// enum, is a `check.name_conflict` naming the form it is first written as; an
@@ -948,7 +913,7 @@ pub(super) fn build_alias_table<'a>(
     aliases: &'a [(FileRef, FileIdentity, &'a AliasDecl)],
     admission: &mut AdmissionDirectory,
     diagnostics: &mut DiagnosticCollector,
-) -> Result<(BTreeMap<String, ExpandedAlias>, AcyclicAliases<'a>), DeclareError> {
+) -> Result<(BTreeSet<String>, AcyclicAliases<'a>), DeclareError> {
     let alias_ids: Vec<TypeDeclId> = admission.alias_ids().collect();
     let mut raw: BTreeMap<String, RawAlias<'a>> = BTreeMap::new();
     for ((at, file, decl), decl_id) in aliases.iter().zip(alias_ids.iter().copied()) {
@@ -1050,22 +1015,13 @@ pub(super) fn build_alias_table<'a>(
         admission.settle(row.winner, recorded.into());
     }
 
-    // The survivors are acyclic; expand each target to alias-free form. Whether
-    // each one is accepted or refused is settled by `validate_alias_targets`, which
-    // is where an alias over an unknown target is reported.
-    let expanded: BTreeMap<String, ExpandedAlias> = acyclic
-        .iter()
-        .map(|(name, row)| {
-            (
-                name.clone(),
-                ExpandedAlias {
-                    ty: expand_in(&acyclic, &row.ty),
-                },
-            )
-        })
-        .collect();
+    // The survivors are acyclic. What each target denotes is the alias row the fill
+    // point interns; this is the name set alone, and it is what tells a name this
+    // project declared and could not resolve from a name it never wrote at all —
+    // `validate_alias_targets` evicts from both, so the two stay one population.
+    let declared: BTreeSet<String> = acyclic.keys().cloned().collect();
     Ok((
-        expanded,
+        declared,
         AcyclicAliases {
             rows: acyclic,
             order,
@@ -1111,7 +1067,7 @@ pub(super) fn intern_alias_rows(
     // an application written whole, never an occurrence whose head bytes live apart
     // from its span. Validation reads both halves, so the fill is checked total here
     // rather than at the first alias that turns out to have neither.
-    if registry.aliases.keys().any(|name| !rows.contains_key(name)) {
+    if registry.aliases.iter().any(|name| !rows.contains_key(name)) {
         return Err(InternRefusal::Arena);
     }
     for row in rows.values() {
@@ -1499,7 +1455,7 @@ pub(super) fn build_nominals(
         // this pass already refused holds its name too, so the repeat conflicts
         // whichever of the two the compiler could admit.
         if ScalarType::from_spelling(&decl.name).is_some()
-            || registry.aliases.contains_key(&decl.name)
+            || registry.aliases.contains(&decl.name)
             || registry.admission.declared(&decl.name)
             || registry.named.declared(&decl.name)
         {
@@ -1750,7 +1706,7 @@ pub(super) fn declare_structs<'a>(
             continue;
         }
         if ScalarType::from_spelling(&decl.name).is_some()
-            || registry.aliases.contains_key(&decl.name)
+            || registry.aliases.contains(&decl.name)
             || registry.nominal_by_name(&decl.name).is_some()
             || registry.admission.resource(&decl.name)
             || registry.struct_by_name(&decl.name).is_some()
@@ -2030,7 +1986,7 @@ pub(super) fn declare_enums<'a>(
             continue;
         }
         if ScalarType::from_spelling(&decl.name).is_some()
-            || registry.aliases.contains_key(&decl.name)
+            || registry.aliases.contains(&decl.name)
             || registry.nominal_by_name(&decl.name).is_some()
             || registry.struct_by_name(&decl.name).is_some()
             || registry.admission.resource(&decl.name)
