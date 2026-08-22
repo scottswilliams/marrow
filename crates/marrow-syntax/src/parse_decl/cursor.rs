@@ -86,6 +86,16 @@ impl<'a> DeclParser<'a, '_> {
         }
     }
 
+    /// The byte the current declaration's lead token begins at.
+    ///
+    /// Dispatch stands on that token — `pub`, `fn`, `test`, or the offending word of
+    /// a rejected visibility spelling — so this is the declaration's own start, where
+    /// [`Self::header_span`] is its line's. Two declarations on one physical line
+    /// share the line and differ here.
+    pub(super) fn lead_start_byte(&self) -> usize {
+        self.tokens[self.pos].span.start_byte
+    }
+
     /// The span of the current line's content, starting after its indentation.
     /// Declaration and member error diagnostics point here, at the first
     /// non-space column.

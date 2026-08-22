@@ -14,7 +14,7 @@
 //!   errors.
 //! - [`assert_formatter_faithful`] holds for a **valid program** and adds the
 //!   stronger formatter contract: the canonical output preserves every comment and
-//!   the whole declaration tree (span-stripped AST equality).
+//!   the whole declaration tree (coordinate-stripped AST equality).
 //!
 //! A minimized counterexample from either lens becomes a deterministic fixture in
 //! `cases/fuzz.rs`, then a fix.
@@ -120,8 +120,8 @@ fn assert_formatter_total(parsed: &ParsedSource, source: &str) {
 /// The stronger formatter contract for a valid program: the canonical output
 /// preserves every comment (marker and normalized text compared directly;
 /// placement guarded by the structural fingerprint plus idempotence) and the
-/// whole declaration tree. Structure is compared as span-stripped AST equality, since formatting
-/// necessarily shifts byte positions. The caller guarantees `source` parses
+/// whole declaration tree. Structure is compared as coordinate-stripped AST equality,
+/// since formatting necessarily shifts byte positions. The caller guarantees `source` parses
 /// cleanly; a clean parse is asserted here so a silent regression to a malformed
 /// corpus entry cannot make this vacuous.
 pub fn assert_formatter_faithful(source: &str) {
@@ -185,7 +185,13 @@ fn assert_token_tiling(source: &str) {
 /// rendering with every `SourceSpan { ... }` region removed. Two files compare
 /// equal exactly when their declarations, statements, nesting, and retained
 /// comments match, ignoring the byte positions formatting shifts.
-fn structural_fingerprint(source: &str) -> String {
+/// A coordinate-independent structural fingerprint of a parsed file: its `Debug`
+/// rendering with every source coordinate erased, so two files compare equal exactly
+/// when their declarations, statements, nesting, and retained comments match.
+///
+/// The one owner of that projection. A second copy would agree with this one until a
+/// node gained a coordinate, and then each would be right about a different tree.
+pub fn structural_fingerprint(source: &str) -> String {
     let debug = format!("{:#?}", parse_source(source).file);
     let mut out = String::with_capacity(debug.len());
     let mut rest = debug.as_str();
@@ -196,6 +202,28 @@ fn structural_fingerprint(source: &str) -> String {
             .find('}')
             .expect("SourceSpan debug has a closing brace");
         rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    erase_number_after(&out, "decl_start_byte: ")
+}
+
+/// Erase the decimal following each `label`.
+///
+/// A declaration carries a bare byte offset beside its span, and formatting moves it
+/// for the same reason it moves every span. Every coordinate a node carries has to be
+/// erased here — the fingerprint's subject is the tree, and a coordinate left in it
+/// makes canonical formatting read as a structural change on every fixture that
+/// reaches the node.
+fn erase_number_after(text: &str, label: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(label) {
+        out.push_str(&rest[..at + label.len()]);
+        rest = &rest[at + label.len()..];
+        let end = rest
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest = &rest[end..];
     }
     out.push_str(rest);
     out

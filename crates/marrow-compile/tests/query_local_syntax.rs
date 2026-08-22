@@ -1815,6 +1815,7 @@ fn every_charged_family_names_all_of_its_fields() {
             return_type,
             body,
             span,
+            decl_start_byte,
         } = value;
         let _ = (
             docs,
@@ -1826,6 +1827,7 @@ fn every_charged_family_names_all_of_its_fields() {
             return_type,
             body,
             span,
+            decl_start_byte,
         );
     };
     let _ = |value: &TestDecl| {
@@ -1835,8 +1837,9 @@ fn every_charged_family_names_all_of_its_fields() {
             name_span,
             body,
             span,
+            decl_start_byte,
         } = value;
-        let _ = (docs, name, name_span, body, span);
+        let _ = (docs, name, name_span, body, span, decl_start_byte);
     };
     let _ = |value: &EnumDecl| {
         let EnumDecl {

@@ -164,19 +164,35 @@ pub enum BodyDeclaration {
     Test(TestDecl),
 }
 
-/// Why a byte range does not address one declaration of this source.
+/// Where a declaration is, as the parse that structured it reported.
+///
+/// Two coordinates rather than one, because a declaration's `span` opens at column 1
+/// of its header's physical line and is therefore shared by every declaration written
+/// on that line, while `lead_byte` is the declaration's own. The span is what bounds
+/// and places the reparse; the lead byte is what selects which declaration in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclarationRange {
+    /// The declaration's header-through-body span. Its `line` is the reparse's line
+    /// seed and its `end_byte` bounds the region read.
+    pub span: SourceSpan,
+    /// [`FunctionDecl::decl_start_byte`] / [`TestDecl::decl_start_byte`].
+    pub lead_byte: usize,
+}
+
+/// Why a coordinate does not address one declaration of this source.
 ///
 /// Distinct from a syntax diagnostic, which says the source is wrong. These say the
 /// *coordinate* is wrong, so a caller that produced it from its own retained state
 /// learns its state is stale rather than reporting the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclarationRangeRefusal {
-    /// The range runs backwards, past the end of the source, or across a character
-    /// boundary.
+    /// The span runs backwards, past the end of the source, or across a character
+    /// boundary, or the lead byte falls outside it.
     Range,
-    /// The range does not begin a physical line, which every declaration does.
+    /// The span does not begin a physical line, or no token of it begins at the lead
+    /// byte.
     Origin,
-    /// The range's text is not exactly one `fn` or `test` declaration.
+    /// The text from the lead byte is not exactly one `fn` or `test` declaration.
     Shape,
 }
 
@@ -198,48 +214,59 @@ impl ParsedDeclaration {
 
 /// Parse the one function or test declaration `source` holds at `at`.
 ///
-/// `at` is the declaration's header-through-body span as an earlier parse of the same
-/// source reported it, and the spans this returns are that source's own: only the
-/// lines the range covers are lexed, and they are lexed in the file's coordinates, so
-/// nothing is rebased afterwards and no span-bearing node can be missed by a walk that
-/// does not know about it.
+/// The spans this returns are the source's own: the lines `at.span` covers are lexed
+/// in the file's coordinates, so nothing is rebased afterwards and no span-bearing
+/// node can be missed by a walk that does not know about it. Lexing opens at the
+/// line rather than at the lead token — a column is an offset from a line start, so
+/// a mid-line origin would misplace every column on that line — and the lead token
+/// selects where *parsing* begins, which is what lets two declarations on one line
+/// each reparse to itself.
 ///
 /// Parsing stays total. A malformed declaration comes back with its error nodes and
 /// its diagnostics, exactly as a whole-file parse of the same text reports them; only
 /// a coordinate that does not address one declaration is a [`DeclarationRangeRefusal`].
 ///
-/// The heap charge is [`max_parse_bytes`] over the *range's* length: the token slice,
-/// the line table, and the statement-capacity pass all narrow with the range, so a
-/// caller pricing a reparse prices the declaration rather than the file holding it.
+/// The heap charge is [`max_parse_bytes`] over the span's length: the token slice,
+/// the line table, and the statement-capacity pass all narrow with it, so a caller
+/// pricing a reparse prices the declaration rather than the file holding it.
 pub fn parse_declaration_at(
     source: &str,
-    at: SourceSpan,
+    at: DeclarationRange,
 ) -> Result<ParsedDeclaration, DeclarationRangeRefusal> {
-    if at.start_byte > at.end_byte
-        || at.end_byte > source.len()
-        || !source.is_char_boundary(at.start_byte)
-        || !source.is_char_boundary(at.end_byte)
+    let DeclarationRange { span, lead_byte } = at;
+    if span.start_byte > span.end_byte
+        || span.end_byte > source.len()
+        || !source.is_char_boundary(span.start_byte)
+        || !source.is_char_boundary(span.end_byte)
+        || lead_byte < span.start_byte
+        || lead_byte >= span.end_byte
     {
         return Err(DeclarationRangeRefusal::Range);
     }
     // A declaration's own span starts at column 1 of its header line, so the byte
     // before it is a line break when there is one at all. Checking the byte rather
     // than the reported column tests the source instead of trusting the coordinate.
-    if at.line == 0 || (at.start_byte != 0 && source.as_bytes()[at.start_byte - 1] != b'\n') {
+    if span.line == 0 || (span.start_byte != 0 && source.as_bytes()[span.start_byte - 1] != b'\n') {
         return Err(DeclarationRangeRefusal::Origin);
     }
     let mut collector = diagnostic::SyntaxDiagnosticCollector::new();
     let tokens = lexer::lex_range(
         source,
-        at.start_byte,
-        at.end_byte,
-        at.line,
+        span.start_byte,
+        span.end_byte,
+        span.line,
         collector.lexer_sink(),
     );
-    let file = DeclParser::new(source, &tokens, collector.parser_sink()).parse();
+    // A lead byte no token opens at names no declaration of this source, whatever the
+    // text there happens to be: the coordinate is stale rather than the source wrong.
+    let lead = tokens
+        .iter()
+        .position(|token| token.span.start_byte == lead_byte)
+        .ok_or(DeclarationRangeRefusal::Origin)?;
+    let file = DeclParser::new(source, &tokens[lead..], collector.parser_sink()).parse();
     let [declaration] = Vec::from(file.declarations).try_into().ok().ok_or(
-        // Zero declarations means the range covers no header; more than one means it
-        // covers a neighbour too.
+        // Zero declarations means the lead opens no header; more than one means the
+        // span runs past this declaration's own end.
         DeclarationRangeRefusal::Shape,
     )?;
     let declaration = match declaration {

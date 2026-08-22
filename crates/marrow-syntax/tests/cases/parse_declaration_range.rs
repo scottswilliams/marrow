@@ -19,35 +19,39 @@
 use crate::common;
 use crate::common::CompletePayload;
 use marrow_syntax::{
-    BodyDeclaration, Declaration, DeclarationRangeRefusal, FunctionDecl, ParsedDeclaration,
-    SourceSpan, TestDecl, parse_declaration_at, parse_source,
+    BodyDeclaration, Declaration, DeclarationRange, DeclarationRangeRefusal, FunctionDecl,
+    ParsedDeclaration, SourceSpan, TestDecl, parse_declaration_at, parse_source,
 };
 
-/// The header-through-body range of a declaration, the coordinate a retained
-/// signature holds and the one this entry point consumes.
-fn decl_range(header: SourceSpan, body: SourceSpan) -> SourceSpan {
-    SourceSpan {
-        start_byte: header.start_byte,
-        end_byte: body.end_byte,
-        line: header.line,
-        column: header.column,
+/// The body coordinate of a declaration: the header-through-body span joined from its
+/// header line and its body's end, plus the lead byte that tells it from a neighbour
+/// sharing that line.
+fn coordinate(header: SourceSpan, body: SourceSpan, lead_byte: usize) -> DeclarationRange {
+    DeclarationRange {
+        span: SourceSpan {
+            start_byte: header.start_byte,
+            end_byte: body.end_byte,
+            line: header.line,
+            column: header.column,
+        },
+        lead_byte,
     }
 }
 
-/// Every function and test declaration of `source`, paired with its range, as the
+/// Every function and test declaration of `source`, paired with its coordinate, as the
 /// whole-file parse built them.
-fn whole_file_declarations(source: &str) -> Vec<(SourceSpan, BodyDeclaration)> {
+fn whole_file_declarations(source: &str) -> Vec<(DeclarationRange, BodyDeclaration)> {
     parse_source(source)
         .file
         .declarations
         .iter()
         .filter_map(|declaration| match declaration {
             Declaration::Function(function) => Some((
-                decl_range(function.span, function.body.span),
+                coordinate(function.span, function.body.span, function.decl_start_byte),
                 BodyDeclaration::Function(function.clone()),
             )),
             Declaration::Test(test) => Some((
-                decl_range(test.span, test.body.span),
+                coordinate(test.span, test.body.span, test.decl_start_byte),
                 BodyDeclaration::Test(test.clone()),
             )),
             _ => None,
@@ -75,14 +79,28 @@ fn without_docs(declaration: &BodyDeclaration) -> BodyDeclaration {
     }
 }
 
-fn reparse(source: &str, at: SourceSpan) -> ParsedDeclaration {
+/// A hand-built coordinate on line one, for the cases that deliberately hand the
+/// entry point something no parse produced.
+fn at_line_one(start_byte: usize, end_byte: usize, lead_byte: usize) -> DeclarationRange {
+    DeclarationRange {
+        span: SourceSpan {
+            start_byte,
+            end_byte,
+            line: 1,
+            column: 1,
+        },
+        lead_byte,
+    }
+}
+
+fn reparse(source: &str, at: DeclarationRange) -> ParsedDeclaration {
     parse_declaration_at(source, at).expect("a declaration's own range addresses it")
 }
 
 /// The same, over a fixture this suite asserts is well-formed. A fixture that
 /// silently stopped parsing would still produce declarations — parsing is total —
 /// and would quietly stop testing what its case is named for.
-fn clean_declarations(source: &str) -> Vec<(SourceSpan, BodyDeclaration)> {
+fn clean_declarations(source: &str) -> Vec<(DeclarationRange, BodyDeclaration)> {
     let parsed = parse_source(source);
     assert!(
         parsed.diagnostics.complete().is_empty(),
@@ -144,8 +162,11 @@ fn late(value: int): int {
 }
 ";
     let [(at, expected)] = clean_declarations(source).try_into().ok().unwrap();
-    assert_eq!(at.line, 5, "the fixture's declaration is on line five");
-    assert!(at.start_byte > 0, "the fixture's declaration is not first");
+    assert_eq!(at.span.line, 5, "the fixture's declaration is on line five");
+    assert!(
+        at.span.start_byte > 0,
+        "the fixture's declaration is not first",
+    );
 
     let BodyDeclaration::Function(function) = reparse(source, at).declaration else {
         panic!("the range addresses a function");
@@ -187,7 +208,7 @@ fn broken(value: ): int {
 
     let (at, _) = whole_file_declarations(source)
         .into_iter()
-        .find(|(at, _)| source[at.start_byte..].starts_with("fn broken"))
+        .find(|(at, _)| source[at.span.start_byte..].starts_with("fn broken"))
         .expect("the malformed declaration is still structured");
     let reparsed = reparse(source, at);
     let reparsed_rows: Vec<_> = reparsed
@@ -208,18 +229,9 @@ fn broken(value: ): int {
 #[test]
 fn a_range_outside_the_source_is_refused() {
     let source = "fn f() {\n}\n";
-    let past_end = SourceSpan {
-        start_byte: 0,
-        end_byte: source.len() + 1,
-        line: 1,
-        column: 1,
-    };
-    let backwards = SourceSpan {
-        start_byte: 5,
-        end_byte: 0,
-        line: 1,
-        column: 1,
-    };
+    let past_end = at_line_one(0, source.len() + 1, 0);
+    let backwards = at_line_one(5, 0, 5);
+    let lead_outside = at_line_one(0, source.len(), source.len());
     assert_eq!(
         parse_declaration_at(source, past_end).err(),
         Some(DeclarationRangeRefusal::Range)
@@ -228,17 +240,17 @@ fn a_range_outside_the_source_is_refused() {
         parse_declaration_at(source, backwards).err(),
         Some(DeclarationRangeRefusal::Range)
     );
+    assert_eq!(
+        parse_declaration_at(source, lead_outside).err(),
+        Some(DeclarationRangeRefusal::Range),
+        "a lead byte at or past the span's end is outside it",
+    );
 
     // A range that splits a character is a range failure, not a lexer one: slicing
     // it would panic, so it is refused before anything reads the bytes.
     let multibyte = "fn f() {\n    let s = \"é\"\n}\n";
     let quote = multibyte.find('é').expect("the fixture holds one");
-    let split = SourceSpan {
-        start_byte: 0,
-        end_byte: quote + 1,
-        line: 1,
-        column: 1,
-    };
+    let split = at_line_one(0, quote + 1, 0);
     assert_eq!(
         parse_declaration_at(multibyte, split).err(),
         Some(DeclarationRangeRefusal::Range)
@@ -250,26 +262,41 @@ fn a_range_outside_the_source_is_refused() {
 #[test]
 fn a_range_that_does_not_begin_a_line_is_refused() {
     let source = "fn f() {\n}\n";
-    let mid_line = SourceSpan {
-        start_byte: 3,
-        end_byte: source.len(),
-        line: 1,
-        column: 4,
+    let mid_line = DeclarationRange {
+        span: SourceSpan {
+            start_byte: 3,
+            end_byte: source.len(),
+            line: 1,
+            column: 4,
+        },
+        lead_byte: 3,
     };
     assert_eq!(
         parse_declaration_at(source, mid_line).err(),
         Some(DeclarationRangeRefusal::Origin)
     );
 
-    let zero_line = SourceSpan {
-        start_byte: 0,
-        end_byte: source.len(),
-        line: 0,
-        column: 1,
+    let zero_line = DeclarationRange {
+        span: SourceSpan {
+            start_byte: 0,
+            end_byte: source.len(),
+            line: 0,
+            column: 1,
+        },
+        lead_byte: 0,
     };
     assert_eq!(
         parse_declaration_at(source, zero_line).err(),
         Some(DeclarationRangeRefusal::Origin)
+    );
+
+    // A lead byte inside the span that no token opens at is the same failure: the
+    // coordinate names a declaration this source does not have there.
+    let between_tokens = at_line_one(0, source.len(), 2);
+    assert_eq!(
+        parse_declaration_at(source, between_tokens).err(),
+        Some(DeclarationRangeRefusal::Origin),
+        "no token of the fixture header opens at byte two",
     );
 }
 
@@ -286,24 +313,24 @@ fn a() {
 fn b() {
 }
 ";
-    let empty = SourceSpan {
-        start_byte: 0,
-        end_byte: 0,
-        line: 1,
-        column: 1,
-    };
+    // An empty span cannot contain a lead token at all, so it fails as a range
+    // before anything asks what shape its text has.
+    let empty = at_line_one(0, 0, 0);
     assert_eq!(
         parse_declaration_at(source, empty).err(),
-        Some(DeclarationRangeRefusal::Shape),
-        "an empty range covers no declaration",
+        Some(DeclarationRangeRefusal::Range),
+        "an empty span holds no lead byte",
     );
 
     let a = source.find("fn a").expect("the fixture holds one");
-    let both = SourceSpan {
-        start_byte: a,
-        end_byte: source.len(),
-        line: 3,
-        column: 1,
+    let both = DeclarationRange {
+        span: SourceSpan {
+            start_byte: a,
+            end_byte: source.len(),
+            line: 3,
+            column: 1,
+        },
+        lead_byte: a,
     };
     assert_eq!(
         parse_declaration_at(source, both).err(),
@@ -311,12 +338,7 @@ fn b() {
         "a range over two declarations addresses neither",
     );
 
-    let konst = SourceSpan {
-        start_byte: 0,
-        end_byte: source.find('\n').expect("the fixture is multi-line"),
-        line: 1,
-        column: 1,
-    };
+    let konst = at_line_one(0, source.find('\n').expect("the fixture is multi-line"), 0);
     assert_eq!(
         parse_declaration_at(source, konst).err(),
         Some(DeclarationRangeRefusal::Shape),
@@ -324,28 +346,77 @@ fn b() {
     );
 }
 
-/// Two declarations sharing one physical line do not have distinct coordinates: a
-/// declaration's span opens at its line, so the second one's range covers the first
-/// as well. The entry point refuses that range rather than reparsing a neighbour.
+/// Two declarations sharing one physical line each reparse to themselves.
+///
+/// Their spans are equal — a header span opens at column 1 of its line — so the span
+/// alone is not a declaration identity. The lead byte is, and it is what selects
+/// where parsing begins inside the region the span bounds.
 #[test]
-fn declarations_sharing_a_line_are_refused_rather_than_confused() {
+fn declarations_sharing_a_line_each_reparse_to_themselves() {
     let source = "fn a() { } fn b() { }\n";
     let ranges = clean_declarations(source);
     assert_eq!(ranges.len(), 2, "the fixture declares two functions");
-    let [(first, _), (second, _)] = ranges.try_into().ok().unwrap();
+    let [(first, first_decl), (second, second_decl)] = ranges.try_into().ok().unwrap();
     assert_eq!(
-        first.start_byte, second.start_byte,
+        first.span.start_byte, second.span.start_byte,
         "both declarations open at the same line",
     );
-
-    assert!(
-        parse_declaration_at(source, first).is_ok(),
-        "the first declaration's range ends inside the line and addresses it alone",
+    assert_ne!(
+        first.lead_byte, second.lead_byte,
+        "the lead byte is what tells them apart",
     );
+
+    for (at, expected) in [(first, first_decl), (second, second_decl)] {
+        let reparsed = reparse(source, at);
+        assert!(reparsed.diagnostics.complete().is_empty());
+        assert_eq!(reparsed.declaration, without_docs(&expected));
+    }
+}
+
+/// The same, over a `pub fn` written with irregular spacing: the lead token is `pub`,
+/// not `fn`, so a `fn`-anchored origin would reparse a public function as private and
+/// place every span in its header eight bytes early. Full AST, span, and diagnostic
+/// equality against the whole-file parse.
+#[test]
+fn a_shared_line_public_declaration_reparses_with_its_visibility() {
+    let source = "fn  a( ) { }   pub  fn  b( ) : int { 1 }\n";
+    let ranges = clean_declarations(source);
+    assert_eq!(ranges.len(), 2, "the fixture declares two functions");
+    let [(_, _), (at, expected)] = ranges.try_into().ok().unwrap();
+
+    let BodyDeclaration::Function(whole) = &expected else {
+        panic!("the coordinate addresses a function");
+    };
+    assert!(whole.public, "the fixture's second declaration is public");
     assert_eq!(
-        parse_declaration_at(source, second).err(),
-        Some(DeclarationRangeRefusal::Shape),
-        "the second declaration's range covers the first too",
+        &source[at.lead_byte..at.lead_byte + 3],
+        "pub",
+        "the lead token is the visibility keyword, not `fn`",
+    );
+
+    let reparsed = reparse(source, at);
+    assert!(
+        reparsed.diagnostics.complete().is_empty(),
+        "reparsing a clean declaration reported {:#?}",
+        reparsed.diagnostics,
+    );
+    assert_eq!(reparsed.declaration, without_docs(&expected));
+
+    // Anchoring at `fn` instead would drop the visibility. Pinned as the falsification
+    // the lead-token contract exists for.
+    let at_fn = DeclarationRange {
+        lead_byte: source[at.lead_byte..]
+            .find("fn")
+            .map(|offset| at.lead_byte + offset)
+            .expect("the header writes `fn`"),
+        ..at
+    };
+    let BodyDeclaration::Function(anchored_at_fn) = reparse(source, at_fn).declaration else {
+        panic!("the coordinate addresses a function");
+    };
+    assert!(
+        !anchored_at_fn.public,
+        "anchoring at `fn` is what would lose the `pub`",
     );
 }
 
@@ -395,7 +466,7 @@ fn total(scores[player: string]: int): int {
         "the fixture writes one keyed parameter",
     );
     assert!(
-        at.start_byte > 0,
+        at.span.start_byte > 0,
         "the declaration's own span opens below its doc lines",
     );
 
@@ -423,8 +494,11 @@ fn late(): int {
         panic!("the range addresses a function");
     };
 
-    let shifted_at = SourceSpan {
-        line: at.line + 1,
+    let shifted_at = DeclarationRange {
+        span: SourceSpan {
+            line: at.span.line + 1,
+            ..at.span
+        },
         ..at
     };
     let BodyDeclaration::Function(shifted) = reparse(source, shifted_at).declaration else {

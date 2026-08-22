@@ -9,6 +9,7 @@
 
 use crate::common;
 use crate::common::CompletePayload;
+use crate::common::oracle::structural_fingerprint;
 use marrow_syntax::{
     Block, Comment, CommentMarker, CommentPlacement, Declaration, Statement, format_expression,
     format_preserves_comments, format_source, parse_source,
@@ -82,25 +83,6 @@ fn format_const_value(source: &str) -> String {
         panic!("expected const declaration for {source:?}");
     };
     format_expression(decl.value.as_ref().expect("value"))
-}
-
-/// A span-independent structural fingerprint of a parsed file: its `Debug` rendering
-/// with every `SourceSpan { ... }` region removed, so two files compare equal exactly
-/// when their declarations, statements, nesting, and retained comments match.
-fn structural_fingerprint(source: &str) -> String {
-    let debug = format!("{:#?}", parse_source(source).file);
-    let mut out = String::with_capacity(debug.len());
-    let mut rest = debug.as_str();
-    while let Some(at) = rest.find("SourceSpan {") {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + "SourceSpan {".len()..];
-        let close = after
-            .find('}')
-            .expect("SourceSpan debug has a closing brace");
-        rest = &after[close + 1..];
-    }
-    out.push_str(rest);
-    out
 }
 
 // ---- expressions ----

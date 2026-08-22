@@ -882,6 +882,7 @@ impl<'a, 'c> DeclParser<'a, 'c> {
     }
     fn parse_function(&mut self, docs: Vec<String>) -> FunctionDecl {
         let span = self.header_span();
+        let decl_start_byte = self.lead_start_byte();
         let header = self.take_header_line();
         let head = match parse_function_head(self.source, header) {
             Ok(head) => head,
@@ -923,6 +924,7 @@ impl<'a, 'c> DeclParser<'a, 'c> {
             return_type: head.return_type,
             body,
             span,
+            decl_start_byte,
         }
     }
 
@@ -932,6 +934,7 @@ impl<'a, 'c> DeclParser<'a, 'c> {
     /// reports `parse.syntax` and yields an empty name so parsing stays total.
     fn parse_test(&mut self, docs: Vec<String>) -> TestDecl {
         let span = self.header_span();
+        let decl_start_byte = self.lead_start_byte();
         let header = self.take_header_line();
         let (name, name_span) = match header.get(1) {
             Some(token) if token.kind == TokenKind::String => {
@@ -968,6 +971,7 @@ impl<'a, 'c> DeclParser<'a, 'c> {
             name_span,
             body,
             span,
+            decl_start_byte,
         }
     }
 

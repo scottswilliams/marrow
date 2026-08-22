@@ -150,6 +150,8 @@ pub struct TestDecl {
     pub name_span: SourceSpan,
     pub body: Block,
     pub span: SourceSpan,
+    /// The byte the `test` keyword begins at. See [`FunctionDecl::decl_start_byte`].
+    pub decl_start_byte: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,6 +681,15 @@ pub struct FunctionDecl {
     pub return_type: Option<TypeExpr>,
     pub body: Block,
     pub span: SourceSpan,
+    /// The byte this declaration's own lead token begins at — `pub` where visibility
+    /// is written, otherwise `fn`, and the offending word where a rejected visibility
+    /// spelling leads.
+    ///
+    /// Distinct from `span`, which opens at column 1 of the header's physical line
+    /// and is therefore shared by every declaration written on that line. This is
+    /// what tells those declarations apart, so it is the coordinate a consumer
+    /// reparses one of them from.
+    pub decl_start_byte: usize,
 }
 
 /// One declared generic type parameter on a function: a name, optionally carrying
