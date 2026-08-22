@@ -52,7 +52,8 @@ mod generation;
 mod intern;
 pub(crate) use function_index::narrow_function_index;
 pub(crate) use generation::{
-    BodyKey, GenerationBudget, GenerationCrossed, GenerationSite, LowerPass,
+    BodyKey, GenerationBudget, GenerationCrossed, GenerationKind, GenerationSite, LimitCause,
+    LowerPass,
 };
 mod metadata;
 mod owner_txn;
@@ -317,7 +318,7 @@ pub(crate) const MINT_DEPTH_LIMIT: usize = 256;
 /// instantiation caches a cause without taking owned bytes into the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolveRefusal {
-    Limit,
+    Limit(LimitCause),
     /// Genuinely outside the admitted subset — the only refusal a "not yet
     /// supported on the beta line" report may describe.
     Unsupported,
@@ -350,7 +351,8 @@ impl ResolveRefusal {
     /// separate change to the diagnostic surface.
     fn join(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Limit, _) | (_, Self::Limit) => Self::Limit,
+            (Self::Limit(one), Self::Limit(two)) => Self::Limit(one.join(two)),
+            (Self::Limit(cause), _) | (_, Self::Limit(cause)) => Self::Limit(cause),
             (Self::RefusedDeclaration(one), Self::RefusedDeclaration(two)) if one == two => {
                 Self::RefusedDeclaration(one)
             }
@@ -448,13 +450,14 @@ impl From<GenericInvariant> for ResolveError {
 /// A normalization that could not complete is a resolution that could not complete.
 ///
 /// A generation crossing is the shared `Limit` refusal every other charged owner
-/// reports, so the located row stays the budget's; the exhausted domains are
-/// coherence failures and take the invariant arm.
+/// reports, so the located row stays the budget's and the refusal keeps the
+/// crossing's own kind; the exhausted domains are coherence failures and take the
+/// invariant arm.
 impl From<InternRefusal> for ResolveError {
     fn from(refusal: InternRefusal) -> Self {
         match refusal {
-            InternRefusal::Spelling(SpellingRefusal::Generation) => {
-                Self::Refusal(ResolveRefusal::Limit)
+            InternRefusal::Spelling(SpellingRefusal::Generation(kind)) => {
+                Self::Refusal(ResolveRefusal::Limit(LimitCause::Generation(kind)))
             }
             InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena => {
                 Self::Invariant(GenericInvariant::Normalization)
@@ -2118,7 +2121,9 @@ impl<'src> TypeRegistry<'src> {
                     site,
                     "a generic type likely nests inside itself over an ever-growing type",
                 );
-                return Err(ResolveError::Refusal(ResolveRefusal::Limit));
+                return Err(ResolveError::Refusal(ResolveRefusal::Limit(
+                    LimitCause::Instantiations,
+                )));
             }
         }
         // Reserve the image index and a provisional cache row before filling, so a
@@ -2138,7 +2143,9 @@ impl<'src> TypeRegistry<'src> {
         charge
             .charge_spelling(template_name.len(), site.into())
             .and_then(|()| charge.charge_minted(1, site.into()))
-            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
+            .map_err(|crossed| {
+                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.0)))
+            })?;
         let name_id = self.image_string(draft, template_info.name)?;
         let id = if template_info.is_enum() {
             let enum_id = draft.reserve_enum_type(name_id)?;
@@ -3102,7 +3109,7 @@ impl<'src> TypeRegistry<'src> {
         subject: &str,
     ) -> Result<Option<SourceDiagnostic>, GenericInvariant> {
         match refusal {
-            ResolveRefusal::Limit => Ok(None),
+            ResolveRefusal::Limit(_) => Ok(None),
             ResolveRefusal::Unsupported => Ok(Some(unsupported(file, span, subject))),
             ResolveRefusal::RefusedDeclaration(id) => {
                 let summary = self.refusal(id)?;
@@ -3407,7 +3414,7 @@ impl<'src> TypeRegistry<'src> {
             // crossing row already belongs to the generation budget and the
             // compile's own terminal reports it; no consumer of the incomplete
             // arena — fills, validation, or a settlement reader — may run first.
-            Err(InternRefusal::Spelling(SpellingRefusal::Generation)) => return Ok(registry),
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation(_))) => return Ok(registry),
             Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
                 return Err(BuildError::Invariant(GenericInvariant::Normalization));
             }

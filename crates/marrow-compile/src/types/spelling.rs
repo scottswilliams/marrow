@@ -36,7 +36,9 @@ use marrow_project::FileIdentity;
 use marrow_syntax::SourceSpan;
 
 use crate::analysis::FileRef;
-use crate::types::generation::{GenerationBudget, GenerationCrossed, GenerationSite};
+use crate::types::generation::{
+    GenerationBudget, GenerationCrossed, GenerationKind, GenerationSite,
+};
 
 /// The reserved vocabulary, in the fixed order that pins ids `1..=9`.
 ///
@@ -162,10 +164,14 @@ const _: () = assert!(size_of::<SpellingEntry>() == 8);
 /// Why a fresh spelling row could not be minted.
 #[derive(Debug)]
 pub(crate) enum SpellingRefusal {
-    /// The generation budget refused the row before it existed. The crossing row
-    /// belongs to the budget and is recovered from it by the declaration pass that
-    /// reports the refusal; copying it here would give one crossing two owners.
-    Generation,
+    /// The generation budget refused the row before it existed, carrying which bound
+    /// the refused charge would have crossed. The located crossing row belongs to
+    /// the budget and is recovered from it by the pass that reports the refusal —
+    /// copying it here would give one crossing two owners — but the kind travels
+    /// with the refusal itself, because the budget's own crossing record is
+    /// first-crossing-sticky and a signature owner deciding whether this refusal is
+    /// its terminal must read the kind of *this* crossing, not the first one.
+    Generation(GenerationKind),
     /// The coordinate names a module this table holds no source for, or the id or
     /// span domain is exhausted. Either is a compiler coherence failure rather than
     /// a property of the program.
@@ -173,8 +179,8 @@ pub(crate) enum SpellingRefusal {
 }
 
 impl From<GenerationCrossed> for SpellingRefusal {
-    fn from(_: GenerationCrossed) -> Self {
-        Self::Generation
+    fn from(crossed: GenerationCrossed) -> Self {
+        Self::Generation(crossed.0)
     }
 }
 

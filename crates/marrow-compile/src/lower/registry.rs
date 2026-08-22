@@ -10,9 +10,25 @@ use crate::decl::{
     refuse_covered, refuse_first, refuse_row, repeated_type_param,
 };
 use crate::types::{
-    BodyKey, BuildError, GenerationBudget, GenerationSite, GenericInvariant, InternRefusal,
-    ParamEnv, ShapeId, SpellingRefusal, narrow_function_index,
+    BodyKey, BuildError, GenerationBudget, GenerationKind, GenerationSite, GenericInvariant,
+    InternRefusal, LimitCause, ParamEnv, ShapeId, SpellingRefusal, narrow_function_index,
 };
+
+/// Whether a signature owner ran over every declaration or stopped at its own
+/// minted-units terminal.
+///
+/// The fact is the owner's, taken at the refusal that crossed, and it is returned
+/// rather than read back from the budget because the budget's crossing record keeps
+/// the FIRST crossing: a compilation that refused-and-continued past an earlier
+/// crossing of another kind would answer that kind here, and the two route
+/// differently — a minted-units crossing stops the compile at the owner while every
+/// other limit keeps its refusal-and-continue path to the later stage that reports
+/// it.
+#[must_use]
+pub(crate) enum SignatureOwnerOutcome {
+    Complete,
+    CrossedMintedUnits,
+}
 
 /// One declared function paired with where it was declared: the file identity its
 /// diagnostics point into, the snapshot coordinate its editor facts are retained
@@ -168,9 +184,10 @@ impl FunctionRegistry {
         imports: BTreeMap<String, Vec<(String, String)>>,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<FunctionRegistry, BuildError> {
+    ) -> Result<(FunctionRegistry, SignatureOwnerOutcome), BuildError> {
         let mut sigs = DeclarationLedger::new(DeclarationNamespace::Function, budget);
         let mut declarations = Vec::new();
+        let mut outcome = SignatureOwnerOutcome::Complete;
         // Only monomorphic functions take an image index and enter the signature
         // table; a generic function is a template with no single image entry (its
         // per-application instances are minted lazily), so it is skipped here and
@@ -180,7 +197,7 @@ impl FunctionRegistry {
         // project declaring more monomorphic functions than the image can address
         // refuses at the invariant boundary instead of wrapping onto slot zero.
         let mut index: u32 = 0;
-        for declared in functions {
+        'declarations: for declared in functions {
             let (file, module, function) = (&declared.file, &declared.module, declared.decl);
             if !function.type_params.is_empty() {
                 continue;
@@ -200,6 +217,20 @@ impl FunctionRegistry {
                 };
                 match param_type(records, draft, durable, &param.ty, TypeEnv::EMPTY, site) {
                     Ok(ty) => params.push(ty),
+                    // A minted-units crossing is this owner's terminal, not an
+                    // annotation refusal: the located crossing row belongs to the
+                    // budget and the seam after this build reports it, so the
+                    // declaration is neither refused nor declared and no later
+                    // declaration resolves. The kind is read from the refusal
+                    // itself because the budget's crossing record keeps the FIRST
+                    // crossing: an earlier continued crossing of another kind must
+                    // not mask this one into the continue channel.
+                    Err(ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(
+                        GenerationKind::MintedUnits,
+                    )))) => {
+                        outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                        break 'declarations;
+                    }
                     Err(ResolveError::Refusal(refused)) => {
                         let refused = annotation_refusal_row(
                             records,
@@ -222,6 +253,15 @@ impl FunctionRegistry {
                         span: annotation.span(),
                     };
                     match resolve_type(records, draft, durable, annotation, TypeEnv::EMPTY, site) {
+                        // The same terminal as the parameter arm: parameters then
+                        // the return is one resolution order, and the crossing
+                        // stops it wherever it lands.
+                        Err(ResolveError::Refusal(ResolveRefusal::Limit(
+                            LimitCause::Generation(GenerationKind::MintedUnits),
+                        ))) => {
+                            outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                            break 'declarations;
+                        }
                         Err(ResolveError::Refusal(refused)) => {
                             let refused = annotation_refusal_row(
                                 records,
@@ -270,12 +310,15 @@ impl FunctionRegistry {
             };
             sigs.declare(ModuleScopedName::new(module, &function.name), occurrence)?;
         }
-        Ok(Self {
-            sigs,
-            declarations,
-            modules,
-            imports,
-        })
+        Ok((
+            Self {
+                sigs,
+                declarations,
+                modules,
+                imports,
+            },
+            outcome,
+        ))
     }
 
     /// Whether every declared signature was accepted — the completeness predicate
@@ -451,6 +494,11 @@ fn refuse_annotation(
 /// belongs to the budget and the compile's own terminal reports it, so it stops the
 /// phase without a second report; a coordinate or arena failure is the compiler
 /// disagreeing with itself. This is the order the fill point takes for the same two.
+/// Every crossing a normalization charge can produce is a minted-units crossing —
+/// the one charge beneath the interner is a fresh spelling row's `charge_minted` —
+/// so the generation arm here is exactly the owner's minted-units terminal, and the
+/// kind travels on the refusal rather than being read back from the budget's
+/// first-crossing-sticky record.
 fn normalized_parameters(
     records: &TypeRegistry,
     decl: &FunctionDecl,
@@ -458,7 +506,7 @@ fn normalized_parameters(
 ) -> Result<Option<Vec<ShapeId>>, BuildError> {
     fn normalization_failed(refusal: InternRefusal) -> Result<(), BuildError> {
         match refusal {
-            InternRefusal::Spelling(SpellingRefusal::Generation) => Ok(()),
+            InternRefusal::Spelling(SpellingRefusal::Generation(_)) => Ok(()),
             InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena => {
                 Err(BuildError::Invariant(GenericInvariant::Normalization))
             }
@@ -565,10 +613,11 @@ impl<'p> GenericRegistry<'p> {
         generation: &GenerationBudget,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<(Self, SignatureOwnerOutcome), BuildError> {
         let mut templates = Vec::new();
         let mut declarations =
             DeclarationLedger::new(DeclarationNamespace::GenericFunction, budget);
+        let mut outcome = SignatureOwnerOutcome::Complete;
         for declared in functions
             .iter()
             .filter(|declared| !declared.decl.type_params.is_empty())
@@ -602,9 +651,10 @@ impl<'p> GenericRegistry<'p> {
             } else {
                 let Some(param_shapes) = normalized_parameters(records, decl, declared.at)? else {
                     // The located crossing row belongs to the generation budget and
-                    // this phase's own terminal reports it. Stopping here rather than
-                    // registering a template whose signature was not normalized is
-                    // what keeps a consumer from reading one.
+                    // the seam after this build reports it. Stopping here rather
+                    // than registering a template whose signature was not
+                    // normalized is what keeps a consumer from reading one.
+                    outcome = SignatureOwnerOutcome::CrossedMintedUnits;
                     break;
                 };
                 templates.push(GenericTemplate {
@@ -633,10 +683,13 @@ impl<'p> GenericRegistry<'p> {
                 occurrence,
             )?;
         }
-        Ok(Self {
-            templates,
-            declarations,
-        })
+        Ok((
+            Self {
+                templates,
+                declarations,
+            },
+            outcome,
+        ))
     }
 
     /// The retained refusal a generic call on `name` in `module` should be steered

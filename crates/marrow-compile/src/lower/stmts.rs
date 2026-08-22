@@ -2841,7 +2841,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         };
         let declared = match self.resolve(annotation) {
             Ok(declared) => declared,
-            Err(ResolveError::Refusal(ResolveRefusal::Limit)) => {
+            Err(ResolveError::Refusal(ResolveRefusal::Limit(_))) => {
                 self.failed = true;
                 return None;
             }

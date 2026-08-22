@@ -9,8 +9,8 @@
 //! represent and the whole family has one refusal.
 
 use super::{
-    FnInst, GArg, GenericCacheInvariant, GenericInvariant, MAX_INSTANTIATIONS, MintSite,
-    ResolveError, ResolveRefusal, TypeRegistry,
+    FnInst, GArg, GenericCacheInvariant, GenericInvariant, LimitCause, MAX_INSTANTIATIONS,
+    MintSite, ResolveError, ResolveRefusal, TypeRegistry,
 };
 
 #[cfg(test)]
@@ -50,7 +50,9 @@ impl TypeRegistry<'_> {
         // clone of it, so the width bound is checked before either copy exists.
         self.generation()
             .check_generic_params(args.len(), site.into())
-            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
+            .map_err(|crossed| {
+                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.0)))
+            })?;
         self.validate_type_arguments(&args)?;
         let generics = self.generics.borrow();
         // Reservation-dedup reuse probe: a keyed lookup into the append-only secondary
@@ -76,14 +78,16 @@ impl TypeRegistry<'_> {
                 site,
                 "a generic function likely recurses over an ever-growing type",
             );
-            return Err(ResolveRefusal::Limit.into());
+            return Err(ResolveRefusal::Limit(LimitCause::Instantiations).into());
         }
         // The reservation appends a persistent instance row and queues its body; the
         // unit is charged before either append, and only on a dedup miss — a reused
         // instance mints nothing and pays nothing.
         drop(generics);
-        if self.generation().charge_minted(1, site.into()).is_err() {
-            return Err(ResolveError::Refusal(ResolveRefusal::Limit));
+        if let Err(crossed) = self.generation().charge_minted(1, site.into()) {
+            return Err(ResolveError::Refusal(ResolveRefusal::Limit(
+                LimitCause::Generation(crossed.0),
+            )));
         }
         let generics = &mut *self.generics.borrow_mut();
         let row = generics.fn_insts.len();

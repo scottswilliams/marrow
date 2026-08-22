@@ -358,7 +358,7 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
     )
     .expect("an empty project builds an empty durable registry");
     let mut draft = admitted(&mut draft_owner);
-    crate::lower::FunctionRegistry::build(
+    let (signatures, outcome) = crate::lower::FunctionRegistry::build(
         &mut records,
         &mut draft,
         &durable,
@@ -368,7 +368,12 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
         &mut diagnostics,
         budget,
     )
-    .expect("the signature ledger stays within its budget")
+    .expect("the signature ledger stays within its budget");
+    assert!(
+        matches!(outcome, crate::lower::SignatureOwnerOutcome::Complete),
+        "these fixtures spend no minted units, so the owner runs to completion",
+    );
+    signatures
 }
 
 #[test]

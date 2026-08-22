@@ -46,7 +46,7 @@ fn handles() -> (ResolveRefusal, ResolveRefusal) {
 #[test]
 fn the_lattice_holds_in_all_nine_argument_combinations() {
     let (one, two) = handles();
-    let limit = ResolveRefusal::Limit;
+    let limit = ResolveRefusal::Limit(LimitCause::Instantiations);
     let gap = ResolveRefusal::Unsupported;
 
     // A terminal shared limit dominates, in either position.
@@ -67,6 +67,32 @@ fn the_lattice_holds_in_all_nine_argument_combinations() {
     assert_eq!(one.join(one), one);
     assert_eq!(one.join(two), gap);
     assert_eq!(two.join(one), gap);
+}
+
+/// The limit causes form their own small lattice under a joined `Limit`.
+///
+/// A generation crossing dominates the instantiation bound in either position —
+/// it is terminal for the whole compilation where the instantiation bound refuses
+/// one divergent mint — and between two generation kinds the first is kept: each
+/// crossing's provenance is already its own, so there is no masking for order to
+/// repair. Getting this fold wrong is how a signature owner would read a
+/// minted-units terminal as a continue, or a continue as a terminal.
+#[test]
+fn a_joined_limit_keeps_the_dominant_cause() {
+    let instantiations = ResolveRefusal::Limit(LimitCause::Instantiations);
+    let minted = ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::MintedUnits));
+    let params = ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::GenericParams));
+
+    assert_eq!(instantiations.join(minted), minted);
+    assert_eq!(minted.join(instantiations), minted);
+    assert_eq!(instantiations.join(instantiations), instantiations);
+    assert_eq!(minted.join(params), minted);
+    assert_eq!(params.join(minted), params);
+
+    // A generation-crossing limit dominates the other refusal arms exactly as
+    // the instantiation limit does.
+    assert_eq!(minted.join(ResolveRefusal::Unsupported), minted);
+    assert_eq!(ResolveRefusal::Unsupported.join(minted), minted);
 }
 
 /// The same-handle rule is keyed on the namespace tag too, so equal indexes in

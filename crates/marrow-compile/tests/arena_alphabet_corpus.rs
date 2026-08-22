@@ -124,6 +124,91 @@ fn crossing_compound() -> String {
     )
 }
 
+/// An identifier that charges exactly `units` minted units when a generic type
+/// template bearing it is instantiated: the instantiation's spelling charge is
+/// `ceil(bytes / 16)`, so the name is spelled at exactly `16 * units` bytes.
+/// `tag` keeps the per-module names distinct, so each is fresh content.
+///
+/// This is the one lever a fixture has for reaching the minted-units bound at
+/// test-viable cost: every other live charge is a flat single unit, so crossing
+/// `2^20` through them would take a million declarations, while a wide name
+/// carries tens of thousands of units in one charge. The 16-byte step is also the
+/// tuning knob: one step is one unit, so the brim can be hit exactly.
+fn spelling_weighted_name(tag: usize, units: usize) -> String {
+    let mut name = format!("P{tag}z");
+    while name.len() < units * 16 {
+        name.push('x');
+    }
+    name
+}
+
+/// One priming module: a template whose name weighs `units` and the one local
+/// instantiation that makes a mint render it. The module spends `units + 4` minted
+/// units at the type phase — the weighted spelling and the mint's row unit, plus
+/// one admission row per type declaration and the template's own name-spelling
+/// row — and reports nothing.
+fn priming_module(tag: usize, units: usize) -> (String, String) {
+    let giant = spelling_weighted_name(tag, units);
+    (
+        format!("src/prime{tag:02}.mw"),
+        format!(
+            "module prime{tag:02}\n\nstruct {giant}<T> {{\n    value: T\n}}\n\nstruct S{tag} {{\n    value: {giant}<int>\n}}\n"
+        ),
+    )
+}
+
+/// The flat minted units one priming module spends beside its weighted spelling.
+const PRIMING_MODULE_FLAT_UNITS: usize = 4;
+
+/// The weighted units each full-size priming module carries. The name is spelled
+/// twice per module (declaration and instantiation), so the compiler's admitted
+/// per-file length — `MAX_PARSED_FILE_BYTES`, 802,889 on this tree — caps a module
+/// near this weight.
+const FULL_PRIMING_UNITS: usize = 25_000;
+
+/// The number of full-size priming modules.
+const FULL_PRIMING_MODULES: usize = 41;
+
+/// The minted units spent outside the priming modules' own charges before the
+/// crossing site: the reserved-prefix debit of 11. Measured on this tree; a drift
+/// in any charge on this path moves the pinned rows below, loudly.
+const BRIM_BASE_UNITS: usize = 11;
+
+/// The priming modules that leave the compilation's minted-unit budget spent to
+/// exactly its bound before `main`'s signature owners run, minus `main_units` —
+/// the units `main`'s own type declarations will spend. 32 modules near the
+/// per-file byte cap carry the bulk, and one last module is sized to land the sum
+/// exactly on the bound.
+fn brim_modules(main_units: usize) -> Vec<(String, String)> {
+    let bound: usize = 1 << 20;
+    let spent = BRIM_BASE_UNITS
+        + main_units
+        + FULL_PRIMING_MODULES * (FULL_PRIMING_UNITS + PRIMING_MODULE_FLAT_UNITS);
+    let last = bound - spent - PRIMING_MODULE_FLAT_UNITS;
+    let mut files: Vec<(String, String)> = (0..FULL_PRIMING_MODULES)
+        .map(|tag| priming_module(tag, FULL_PRIMING_UNITS))
+        .collect();
+    files.push(priming_module(FULL_PRIMING_MODULES, last));
+    files
+}
+
+/// A brim case: the priming modules plus the given `main` module.
+fn brim_case(name: &str, main_units: usize, main: &str) -> (String, Vec<(String, String)>) {
+    let mut files = brim_modules(main_units);
+    files.push(("src/main.mw".to_string(), main.to_string()));
+    (name.to_string(), files)
+}
+
+/// The 65-type-parameter generic function declaration, built like
+/// [`over_bound_declaration`] so the bound stays tested if it moves.
+fn over_bound_function() -> String {
+    let params = (0..=64)
+        .map(|index| format!("T{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("\nfn wide<{params}>(x: T0): int {{\n    return x\n}}\n")
+}
+
 /// The corpus, in the order the pinned artifact holds it. Each case is a complete
 /// project, so every byte it reports is a byte it caused.
 fn cases() -> Vec<(String, Vec<(String, String)>)> {
@@ -435,6 +520,50 @@ fn cases() -> Vec<(String, Vec<(String, String)>)> {
         ),
         // -- the crossing compound ------------------------------------------------
         single("I1-crossing-compound", crossing_compound()),
+        // -- the signature owners' minted-units terminal --------------------------
+        //
+        // Three crossings and one continuation, each pinning where the compile
+        // stops. A body cannot fence the terminal — a body that starts after any
+        // crossing already refuses silently — so the fences are the phases the
+        // terminal must actually stop: a later declaration of the same owner's
+        // loop (a refused signature at M, a repeated type parameter at G) and a
+        // refused constant, which registers after both owners and consults no
+        // budget. Each fence's row appears exactly when its phase runs, so a
+        // terminal that leaked prints it and a continuation that over-stopped
+        // loses it. The brim cases' priming modules spend the budget to exactly
+        // its bound at the type phase, silently, so the crossing lands on the
+        // first fresh charge after them.
+        brim_case(
+            "J1-signature-owner-fresh-spelling-crossing",
+            0,
+            "module main\n\npub fn run(): int {\n    return 0\n}\n\nfn f<Zq>(x: int): int {\n    return x\n}\n\nfn dup<Tq, Tq>(x: int): int {\n    return x\n}\n\nconst fence: int = run()\n",
+        ),
+        // `main` declares one small template, so its two type-declaration units are
+        // netted out of the priming and the budget is exactly full when the
+        // monomorphic owner's parameter resolution asks for the mint's first unit.
+        brim_case(
+            "J2-signature-owner-delegated-instance-crossing",
+            2,
+            "module main\n\nstruct Q<T> {\n    value: T\n}\n\npub fn run(): int {\n    return 0\n}\n\nfn g(value: Q<int>): int {\n    return value\n}\n\nfn h(x: Nope): int {\n    return x\n}\n\nfn dup<Tq, Tq>(x: int): int {\n    return x\n}\n\nconst fence: int = run()\n",
+        ),
+        brim_case(
+            "J3-signature-owner-crossing-masked-by-earlier-generic-params",
+            0,
+            &format!(
+                "module main\n\npub fn run(): int {{\n    return 0\n}}\n{}\nfn f<Zq>(x: int): int {{\n    return x\n}}\n\nfn dup<Tq, Tq>(x: int): int {{\n    return x\n}}\n\nconst fence: int = run()\n",
+                over_bound_function()
+            ),
+        ),
+        (
+            "J4-generic-params-crossing-continues-to-later-phases".to_string(),
+            vec![(
+                "src/main.mw".to_string(),
+                format!(
+                    "module main\n\npub fn run(): int {{\n    return 0\n}}\n{}\nconst fence: int = run()\n",
+                    over_bound_function()
+                ),
+            )],
+        ),
     ]
 }
 
@@ -649,6 +778,19 @@ src/main.mw:4:12..22 check.unsupported this struct field type is not yet support
 src/main.mw:3:8..11 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
 src/main.mw:8:8..11 check.unsupported this struct field type is not yet supported on the beta line\n\
 src/main.mw:11:1..13 check.unsupported `Bad` was declared, but its declaration was refused. A refused declaration keeps its name and binds no value, so this use cannot resolve. Correct the `check.unsupported` report at the declaration of `Bad`.\n\
+\n\
+## J1-signature-owner-fresh-spelling-crossing\n\
+src/main.mw:7:6..7 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
+\n\
+## J2-signature-owner-delegated-instance-crossing\n\
+src/main.mw:11:13..18 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
+\n\
+## J3-signature-owner-crossing-masked-by-earlier-generic-params\n\
+src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+\n\
+## J4-generic-params-crossing-continues-to-later-phases\n\
+src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/main.mw:11:20..24 check.unsupported a constant must be a scalar literal on the beta line\n\
 \n\
 ";
 

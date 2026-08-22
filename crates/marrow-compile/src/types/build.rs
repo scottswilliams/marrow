@@ -1860,7 +1860,7 @@ fn struct_fields(
             Ok(shape) => shape,
             // A crossing here is the shared instantiation limit, which the
             // monomorphization owner reports once on its own.
-            Err(InternRefusal::Spelling(SpellingRefusal::Generation)) => {
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation(_))) => {
                 limited = true;
                 continue;
             }
@@ -2226,7 +2226,7 @@ fn enum_payload(
         // field: whether it is optional, and which scalar it denotes.
         let field_shape = match registry.intern(&field.ty, declared.at, ParamEnv::default()) {
             Ok(shape) => shape,
-            Err(InternRefusal::Spelling(SpellingRefusal::Generation)) => {
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation(_))) => {
                 return Ok(None);
             }
             Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {

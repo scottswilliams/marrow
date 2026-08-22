@@ -333,7 +333,9 @@ impl TypeRegistry<'_> {
         // no declaration may carry from costing its own width here.
         self.generation
             .check_generic_params(args.len(), site.into())
-            .map_err(|_| ResolveError::Refusal(ResolveRefusal::Limit))?;
+            .map_err(|crossed| {
+                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.0)))
+            })?;
         let mut resolved = Vec::with_capacity(args.len());
         for arg in args {
             resolved.push(self.resolve_garg_shape(draft, arg, subst, site)?);

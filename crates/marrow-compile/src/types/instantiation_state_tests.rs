@@ -1,6 +1,9 @@
 use super::spelling::fixture;
 use super::*;
 
+/// The count/depth refusal every fixture in this file crosses into.
+const SHARED_LIMIT: ResolveRefusal = ResolveRefusal::Limit(LimitCause::Instantiations);
+
 use marrow_image::ImageDraft;
 
 use marrow_image::EnumTypeDef;
@@ -107,7 +110,7 @@ fn stable_snapshot(registry: &TypeRegistry) -> StableSnapshot {
                     (StableRowState::Staged, Some(stable_body(body)))
                 }
                 TypeInstState::Ready(body) => (StableRowState::Ready, Some(stable_body(body))),
-                TypeInstState::Rejected(ResolveRefusal::Limit) => {
+                TypeInstState::Rejected(ResolveRefusal::Limit(_)) => {
                     (StableRowState::RejectedLimit, None)
                 }
                 TypeInstState::Rejected(ResolveRefusal::Unsupported) => {
@@ -568,8 +571,8 @@ fn collection_substitution_edges_reject_dependents_of_a_failed_outer_row() {
 #[test]
 fn mixed_fill_refusals_join_to_limit_without_poisoning_an_independent_row() {
     for failures in [
-        vec![(0, ResolveRefusal::Unsupported), (1, ResolveRefusal::Limit)],
-        vec![(1, ResolveRefusal::Limit), (0, ResolveRefusal::Unsupported)],
+        vec![(0, ResolveRefusal::Unsupported), (1, SHARED_LIMIT)],
+        vec![(1, SHARED_LIMIT), (0, ResolveRefusal::Unsupported)],
     ] {
         let mut registry = registry(vec![
             template("Outer", vec![("value", name("T"))]),
@@ -619,17 +622,12 @@ fn mixed_fill_refusals_join_to_limit_without_poisoning_an_independent_row() {
             .expect("well-formed provisional batch settles");
         assert_eq!(
             registry.settled_type_result(0, outer_id, AnyReadyInstance),
-            Err(ResolveError::Refusal(ResolveRefusal::Limit)),
+            Err(ResolveError::Refusal(SHARED_LIMIT)),
             "the settled row, not its local Unsupported, owns the return"
         );
-        assert!(matches!(
-            row(&registry, "Outer").state,
-            TypeInstState::Rejected(ResolveRefusal::Limit)
-        ));
-        assert!(matches!(
-            row(&registry, "Dependency").state,
-            TypeInstState::Rejected(ResolveRefusal::Limit)
-        ));
+        let limit_rejected = |name: &str| matches!(row(&registry, name).state, TypeInstState::Rejected(r) if r == SHARED_LIMIT);
+        assert!(limit_rejected("Outer"));
+        assert!(limit_rejected("Dependency"));
         assert!(matches!(
             row(&registry, "Sibling").state,
             TypeInstState::Ready(_)
@@ -657,7 +655,7 @@ fn divergent_limit_rejects_dependents_and_reports_once() {
     let mut draft = fresh_draft();
     assert_eq!(
         registry.mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(10),),
-        Err(ResolveError::Refusal(ResolveRefusal::Limit))
+        Err(ResolveError::Refusal(SHARED_LIMIT))
     );
     let (first_row_id, before) = {
         let generics = registry.generics.borrow();
@@ -669,7 +667,7 @@ fn divergent_limit_rejects_dependents_and_reports_once() {
             .borrow()
             .type_insts
             .iter()
-            .all(|inst| matches!(inst.state, TypeInstState::Rejected(ResolveRefusal::Limit)))
+            .all(|inst| matches!(inst.state, TypeInstState::Rejected(r) if r == SHARED_LIMIT))
     );
     assert!(registry.generics.borrow().fill_stack.is_empty());
     let first = ordered(registry.take_generic_diagnostics());
@@ -678,7 +676,7 @@ fn divergent_limit_rejects_dependents_and_reports_once() {
     assert_eq!((first[0].line(), first[0].column()), (10, 9));
     assert_eq!(
         registry.mint_type_instance(&mut draft, 0, &[GArg::Scalar(ScalarType::Int)], site(20),),
-        Err(ResolveError::Refusal(ResolveRefusal::Limit))
+        Err(ResolveError::Refusal(SHARED_LIMIT))
     );
     let generics = registry.generics.borrow();
     assert_eq!(generics.type_insts.len(), before);

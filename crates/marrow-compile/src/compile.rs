@@ -36,7 +36,7 @@ use crate::durable::DurableRegistry;
 use crate::konst::ConstRegistry;
 use crate::lower::{
     BodyOutcome, DeclaredFn, FnLowerer, FunctionRegistry, GenericRegistry, ModuleBinding,
-    ModuleLedger, SignatureOutcome, is_durable_place_op, is_mutation_instr,
+    ModuleLedger, SignatureOutcome, SignatureOwnerOutcome, is_durable_place_op, is_mutation_instr,
     is_reserved_builtin_name, reserved_builtin_name,
 };
 use crate::types::BuildError;
@@ -1291,14 +1291,34 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
     })
 }
 
-/// The stage a crossed generation bound stops the compile at, or `None` when none
-/// has been crossed.
+/// Merge the crossing's owned diagnostics and name the stage a stopped compile
+/// reports.
 ///
 /// One owner for the sequence, because a crossing means the same thing wherever a
 /// declaration owner reaches it: the located row already belongs to the budget, so
 /// it is merged rather than rebuilt, and the phase stops before a consumer reads a
 /// population that stopped early. The caller seals its own terminal, which is what
 /// keeps the collector's single `finish` where the outcome is built.
+///
+/// The *decision* to stop is not made here. The type phase stops on the sticky
+/// crossed state because everything it owns has already run; a signature owner
+/// stops only on its own immediate minted-units outcome
+/// ([`SignatureOwnerOutcome`]), because the sticky record keeps the FIRST crossing
+/// and a compilation that refused-and-continued past a `GenericParams` or
+/// count/depth refusal must go on to its constants, proofs, and bodies rather than
+/// be stopped by history.
+fn crossing_stage(
+    records: &mut TypeRegistry<'_>,
+    diagnostics: &mut DiagnosticCollector,
+) -> CompileStage {
+    records.take_generic_diagnostics().merge_into(diagnostics);
+    records.merge_generation_crossing(diagnostics);
+    CompileStage::TypeInstantiation
+}
+
+/// The stage a crossed bound stops the type phase at, or `None` when none has been
+/// crossed. See [`crossing_stage`] for why this sticky-state check belongs to the
+/// type phase alone.
 fn generation_stop(
     records: &mut TypeRegistry<'_>,
     diagnostics: &mut DiagnosticCollector,
@@ -1306,9 +1326,22 @@ fn generation_stop(
     if !records.has_instantiation_limit() && !records.has_generation_limit() {
         return None;
     }
-    records.take_generic_diagnostics().merge_into(diagnostics);
-    records.merge_generation_crossing(diagnostics);
-    Some(CompileStage::TypeInstantiation)
+    Some(crossing_stage(records, diagnostics))
+}
+
+/// The stage a signature owner's own minted-units terminal stops the compile at, or
+/// `None` when the owner ran to completion. The decision reads the owner's returned
+/// outcome and nothing else — see [`crossing_stage`] for why the sticky record
+/// cannot serve here.
+fn signature_owner_stop(
+    outcome: SignatureOwnerOutcome,
+    records: &mut TypeRegistry<'_>,
+    diagnostics: &mut DiagnosticCollector,
+) -> Option<CompileStage> {
+    match outcome {
+        SignatureOwnerOutcome::Complete => None,
+        SignatureOwnerOutcome::CrossedMintedUnits => Some(crossing_stage(records, diagnostics)),
+    }
 }
 
 /// Analyze the cleanly-parsed modules: build the named types and function signatures,
@@ -1630,14 +1663,14 @@ fn run_semantic(
     // entry, so every phase below still resolves call sites — a call to the refused
     // function reuses its declaration's cause, and every unrelated body lowers and
     // reports its own errors instead of being silenced by one bad annotation.
-    let signatures = {
+    let (signatures, signature_owner) = {
         let mut batch = match GenericOwnerTxn::begin(&mut records, &mut draft) {
             Ok(batch) => batch,
             Err(invariant) => {
                 return SemanticOutcome::Invariant(InvariantCause::Generic(invariant));
             }
         };
-        let signatures = {
+        let built = {
             let (records, txn) = batch.parts();
             match FunctionRegistry::build(
                 records,
@@ -1649,13 +1682,20 @@ fn run_semantic(
                 &mut diagnostics,
                 budget.clone(),
             ) {
-                Ok(signatures) => CompleteFunctionRegistry(signatures),
+                Ok(built) => built,
                 Err(error) => return error.into(),
             }
         };
         batch.commit();
-        signatures
+        built
     };
+    // The monomorphic owner's own minted-units terminal: the crossing's located row
+    // belongs to the budget and is merged here, and no later owner runs over a
+    // signature table that stopped early. Every other refusal continued above.
+    if let Some(stage) = signature_owner_stop(signature_owner, &mut records, &mut diagnostics) {
+        return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
+    }
+    let signatures = CompleteFunctionRegistry(signatures);
     let function_registry = signatures.complete();
     // Generic functions are templates with no image index; they are monomorphized at
     // each call site and once-checked below against their constraints.
@@ -1684,20 +1724,21 @@ fn run_semantic(
                 })
         })
         .collect();
-    let generics = match GenericRegistry::build(
+    let (generics, generic_owner) = match GenericRegistry::build(
         &records,
         &generic_functions,
         &generation,
         &mut diagnostics,
         budget.clone(),
     ) {
-        Ok(generics) => generics,
+        Ok(built) => built,
         Err(error) => return error.into(),
     };
-    // A template's signature is normalized where it registers, so the budget can
-    // cross here exactly as it can at the type phase, and it stops at the same
-    // terminal: no consumer may read a template list that stopped early.
-    if let Some(stage) = generation_stop(&mut records, &mut diagnostics) {
+    // The template owner's own minted-units terminal, on the owner's immediate
+    // outcome rather than the budget's sticky record: a `GenericParams` refusal
+    // above was refused-and-continued and must not stop the constants, proofs, and
+    // bodies that still owe their own diagnostics.
+    if let Some(stage) = signature_owner_stop(generic_owner, &mut records, &mut diagnostics) {
         return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
     }
 

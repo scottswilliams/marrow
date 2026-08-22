@@ -118,6 +118,42 @@ impl GenerationKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GenerationCrossed(pub(crate) GenerationKind);
 
+/// Which bound a resolution's `Limit` refusal crossed — the refusal's own immediate
+/// provenance, spanning the shared instantiation bound and the public generation
+/// bounds this module owns.
+///
+/// Carried on the refusal rather than read back from a budget because the budget's
+/// crossing record is first-crossing-sticky: a program that refused-and-continued
+/// past an earlier `GenericParams` crossing would answer that kind for a later
+/// `MintedUnits` crossing, and the signature owners route the two differently — a
+/// `MintedUnits` crossing is their terminal while every other limit keeps its
+/// refusal-and-continue bytes. Immediate provenance is what makes that routing
+/// readable at the owner instead of maskable by an earlier crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitCause {
+    /// The shared monomorphization owner's count or depth bound.
+    Instantiations,
+    /// A public generation bound, carrying which one.
+    Generation(GenerationKind),
+}
+
+impl LimitCause {
+    /// Combine two limit causes for one provisional row or one annotation.
+    ///
+    /// A generation crossing dominates the instantiation bound because it is the
+    /// stricter fact: the instantiation bound refuses one divergent mint while a
+    /// generation crossing is terminal for the whole compilation. Two generation
+    /// kinds keep the first — each crossing's own provenance is already immediate,
+    /// so order carries no masking here.
+    pub(super) fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Generation(kind), _) => Self::Generation(kind),
+            (Self::Instantiations, Self::Generation(kind)) => Self::Generation(kind),
+            (Self::Instantiations, Self::Instantiations) => Self::Instantiations,
+        }
+    }
+}
+
 /// Which lowering pass a body key is charged under.
 ///
 /// A template body is lowered twice for two different purposes — once against
