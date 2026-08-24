@@ -1318,12 +1318,16 @@ fn crossing_stage(
 
 /// The stage a crossed bound stops the type phase at, or `None` when none has been
 /// crossed. See [`crossing_stage`] for why this sticky-state check belongs to the
-/// type phase alone.
+/// type phase alone. The condition reads crossings of BOTH classes — a continued
+/// `GenericParams` crossing stops here too, because every owner the type phase
+/// runs has already run when this seam is consulted, and its ruled terminal check
+/// sits exactly here — while the downstream predicates read the terminal class
+/// alone.
 fn generation_stop(
     records: &mut TypeRegistry<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Option<CompileStage> {
-    if !records.has_instantiation_limit() && !records.has_generation_limit() {
+    if !records.has_instantiation_limit() && !records.any_generation_crossing() {
         return None;
     }
     Some(crossing_stage(records, diagnostics))

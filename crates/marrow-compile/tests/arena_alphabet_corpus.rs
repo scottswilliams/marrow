@@ -549,11 +549,12 @@ fn cases() -> Vec<(String, Vec<(String, String)>)> {
             3,
             "module main\n\nstruct Q<T> {\n    value: T\n}\n\npub fn run(): int {\n    return 0\n}\n\nfn g(value: Q<int>): int {\n    return value\n}\n\nfn h(x: Nope): int {\n    return x\n}\n\nfn dup<Tq, Tq>(x: int): int {\n    return x\n}\n\nconst fence: int = run()\n",
         ),
-        // The fence function's name spelling plus the refused wide declaration's
-        // own refused-row name spelling, both spent before the masked crossing.
+        // The fence function's name spelling is the one unit main spends before
+        // the masked crossing: the refused wide declaration's Step-0 branch does
+        // not yet emit its refused-row sequence.
         brim_case(
             "J3-signature-owner-crossing-masked-by-earlier-generic-params",
-            2,
+            1,
             &format!(
                 "module main\n\npub fn run(): int {{\n    return 0\n}}\n{}\nfn f<Zq>(x: int): int {{\n    return x\n}}\n\nfn dup<Tq, Tq>(x: int): int {{\n    return x\n}}\n\nconst fence: int = run()\n",
                 over_bound_function()
@@ -590,7 +591,19 @@ const fence: int = run()
             vec![(
                 "src/main.mw".to_string(),
                 format!(
-                    "module main\n\npub fn run(): int {{\n    return 0\n}}\n{}\nconst fence: int = run()\n",
+                    "module main\n\npub fn run(): int {{\n    return 0\n}}\n{}\nfn p<T>(x: T): Nope {{\n    return x\n}}\n\nfn q<T>(x: T): Nope {{\n    return x\n}}\n\nconst fence: int = run()\n",
+                    over_bound_function()
+                ),
+            )],
+        ),
+        // The continued crossing does not fence body lowering either: the same
+        // over-bound template beside a body whose own error must still report.
+        (
+            "J6-generic-params-crossing-continues-to-body-diagnostics".to_string(),
+            vec![(
+                "src/main.mw".to_string(),
+                format!(
+                    "module main\n\npub fn run(): int {{\n    return \"x\"\n}}\n{}",
                     over_bound_function()
                 ),
             )],
@@ -818,13 +831,20 @@ src/main.mw:11:13..18 check.generation_limit compiling this program generates mo
 \n\
 ## J3-signature-owner-crossing-masked-by-earlier-generic-params\n\
 src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/main.mw:11:6..7 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
 \n\
 ## J5-signature-owner-return-only-crossing\n\
 src/main.mw:7:20..22 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
 \n\
 ## J4-generic-params-crossing-continues-to-later-phases\n\
 src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
-src/main.mw:11:20..24 check.unsupported a constant must be a scalar literal on the beta line\n\
+src/main.mw:19:20..24 check.unsupported a constant must be a scalar literal on the beta line\n\
+src/main.mw:11:16..19 check.unsupported this return type is not yet supported on the beta line\n\
+src/main.mw:15:16..19 check.unsupported this return type is not yet supported on the beta line\n\
+\n\
+## J6-generic-params-crossing-continues-to-body-diagnostics\n\
+src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/main.mw:4:12..14 check.type found string where int is required\n\
 \n\
 ";
 

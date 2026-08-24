@@ -222,9 +222,10 @@ impl From<BodyPassReopened> for super::GenericInvariant {
     }
 }
 
-/// The lifecycle of the one terminal generation diagnostic. The first crossing owns
-/// its source location; taking it advances the owner to `Reported`, so later
-/// crossings replay without duplicating or relocating it.
+/// The lifecycle of one crossing slot's located diagnostic. The first crossing of
+/// the slot's class owns its source location; taking it advances the slot to
+/// `Reported`, so later crossings of that class replay without duplicating or
+/// relocating it.
 #[derive(Default)]
 enum CrossingState {
     #[default]
@@ -233,11 +234,40 @@ enum CrossingState {
     Reported(GenerationKind),
 }
 
+impl CrossingState {
+    #[cfg(test)]
+    fn kind(&self) -> Option<GenerationKind> {
+        match self {
+            Self::Open => None,
+            Self::Pending(kind, _) | Self::Reported(kind) => Some(*kind),
+        }
+    }
+}
+
+/// Whether a crossing of `kind` stops the compilation or is refused-and-continued.
+///
+/// The two classes are recorded in separate slots because they answer different
+/// questions and must not occupy each other's location: a `GenericParams` crossing
+/// refuses one declaration and the compile goes on to its constants, proofs, and
+/// bodies, while a `Work` or `MintedUnits` crossing is terminal for the whole
+/// compilation. One slot for both let an earlier continued crossing swallow a
+/// later terminal one's location and let the terminal predicate read a continued
+/// refusal as the end of the compile.
+fn terminal(kind: GenerationKind) -> bool {
+    match kind {
+        GenerationKind::Work | GenerationKind::MintedUnits => true,
+        GenerationKind::GenericParams => false,
+    }
+}
+
 #[derive(Default)]
 struct Counters {
     work: Cell<u64>,
     minted: Cell<u64>,
+    /// The terminal class: `Work` and `MintedUnits`.
     crossing: RefCell<CrossingState>,
+    /// The continued class: `GenericParams`.
+    continued: RefCell<CrossingState>,
     passes: RefCell<BTreeSet<(BodyKey, LowerPass)>>,
 }
 
@@ -358,24 +388,50 @@ impl GenerationBudget {
         Ok(BodyPassToken { key, pass })
     }
 
-    /// Whether a generation bound has been crossed. Once true it stays true: a
-    /// crossing is terminal for the compilation, and no path clears it.
+    /// Whether a terminal generation bound — `Work` or `MintedUnits` — has been
+    /// crossed. Once true it stays true: a terminal crossing ends the compilation,
+    /// and no path clears it. A continued `GenericParams` crossing deliberately
+    /// does not answer here: it refused one declaration, and the constants,
+    /// proofs, and bodies after it still owe their own diagnostics.
     pub(crate) fn crossed(&self) -> bool {
         !matches!(*self.0.crossing.borrow(), CrossingState::Open)
     }
 
-    /// Which bound was crossed, if one was.
-    #[cfg(test)]
-    pub(crate) fn crossed_kind(&self) -> Option<GenerationKind> {
-        match *self.0.crossing.borrow() {
-            CrossingState::Open => None,
-            CrossingState::Pending(kind, _) | CrossingState::Reported(kind) => Some(kind),
-        }
+    /// Whether any crossing of either class has been recorded. The type phase's
+    /// own seam stops on this — every owner that phase runs has already run when
+    /// it is consulted — while every downstream terminal predicate reads
+    /// [`Self::crossed`].
+    pub(crate) fn any_crossing_recorded(&self) -> bool {
+        !matches!(*self.0.crossing.borrow(), CrossingState::Open)
+            || !matches!(*self.0.continued.borrow(), CrossingState::Open)
     }
 
-    /// Take the one located crossing diagnostic, if it has not already been taken.
+    /// Which bound was crossed, if one was: the terminal slot's kind first, else
+    /// the continued slot's.
+    #[cfg(test)]
+    pub(crate) fn crossed_kind(&self) -> Option<GenerationKind> {
+        self.0
+            .crossing
+            .borrow()
+            .kind()
+            .or_else(|| self.0.continued.borrow().kind())
+    }
+
+    /// Take one untaken located crossing diagnostic: the terminal slot's first,
+    /// then the continued slot's.
+    ///
+    /// Terminal-first is load-bearing for the takers that fold the row they just
+    /// caused into a refusal: a continued row can sit pending through a whole
+    /// fill — its report is owed to the seam that drains it — while a terminal
+    /// refusal's taker runs immediately, and must not be handed the older
+    /// continued row in its place. Callers that drain rather than fold loop until
+    /// `None`.
     pub(crate) fn take_crossing(&self) -> Option<SourceDiagnostic> {
-        let mut crossing = self.0.crossing.borrow_mut();
+        Self::take_slot(&self.0.crossing).or_else(|| Self::take_slot(&self.0.continued))
+    }
+
+    fn take_slot(slot: &RefCell<CrossingState>) -> Option<SourceDiagnostic> {
+        let mut crossing = slot.borrow_mut();
         match std::mem::take(&mut *crossing) {
             CrossingState::Open => None,
             CrossingState::Pending(kind, diagnostic) => {
@@ -402,7 +458,12 @@ impl GenerationBudget {
     }
 
     fn record(&self, kind: GenerationKind, site: GenerationSite<'_>) -> GenerationCrossed {
-        let mut crossing = self.0.crossing.borrow_mut();
+        let slot = if terminal(kind) {
+            &self.0.crossing
+        } else {
+            &self.0.continued
+        };
+        let mut crossing = slot.borrow_mut();
         if matches!(*crossing, CrossingState::Open) {
             *crossing = CrossingState::Pending(
                 kind,
@@ -429,10 +490,18 @@ impl super::TypeRegistry<'_> {
         &self.generation
     }
 
-    /// Whether a public generation bound has been crossed. Terminal for every body:
-    /// a body that starts after a crossing emits nothing and refuses.
+    /// Whether a terminal public generation bound has been crossed. Terminal for
+    /// every body: a body that starts after a `Work` or `MintedUnits` crossing
+    /// emits nothing and refuses. A continued `GenericParams` crossing does not
+    /// fence bodies — its declaration is refused and everything else still runs.
     pub(crate) fn has_generation_limit(&self) -> bool {
         self.generation.crossed()
+    }
+
+    /// Whether any crossing of either class has been recorded, for the type
+    /// phase's own seam.
+    pub(crate) fn any_generation_crossing(&self) -> bool {
+        self.generation.any_crossing_recorded()
     }
 
     /// Merge the one located crossing into the stage's live collector, exactly once.
@@ -442,7 +511,7 @@ impl super::TypeRegistry<'_> {
     /// crossing is the compilation's crossing — so the crossing is drained here, at
     /// the stage that reports, rather than travelling in the proof's transfer.
     pub(crate) fn merge_generation_crossing(&self, collector: &mut super::DiagnosticCollector) {
-        if let Some(crossing) = self.generation.take_crossing() {
+        while let Some(crossing) = self.generation.take_crossing() {
             collector.push(crossing);
         }
     }
@@ -666,6 +735,45 @@ mod tests {
             ("check.generation_limit", SPAN),
             "the first crossing keeps its span and its kind"
         );
+    }
+
+    #[test]
+    fn a_later_terminal_crossing_keeps_its_own_location_past_an_earlier_continued_one() {
+        let file = file();
+        let budget = GenerationBudget::default();
+
+        assert!(
+            budget
+                .check_generic_params(MAX_GENERIC_PARAMS + 1, site(&file, SPAN))
+                .is_err()
+        );
+        assert!(
+            !budget.crossed(),
+            "a continued crossing does not end the compilation"
+        );
+        assert!(budget.any_crossing_recorded());
+
+        assert!(
+            budget
+                .charge_minted(MAX_MINTED_UNITS + 1, site(&file, LATER_SPAN))
+                .is_err()
+        );
+        assert!(budget.crossed(), "the terminal class is terminal");
+        assert_eq!(
+            budget.crossed_kind(),
+            Some(GenerationKind::MintedUnits),
+            "the terminal slot answers first"
+        );
+
+        // Both located rows survive, terminal first, each owned by its own class's
+        // first crossing.
+        let first = budget.take_crossing().expect("the terminal row is located");
+        assert_eq!(located(&first), ("check.generation_limit", LATER_SPAN));
+        let second = budget
+            .take_crossing()
+            .expect("the continued row is located");
+        assert_eq!(located(&second), ("check.generation_limit", SPAN));
+        assert!(budget.take_crossing().is_none());
     }
 
     #[test]
