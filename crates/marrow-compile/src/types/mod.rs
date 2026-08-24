@@ -64,13 +64,15 @@ mod shape;
 use resolve::NamedShape;
 pub(crate) use resolve::ShapeProjection;
 mod spelling;
-use intern::{AliasLedger, AliasRows, Interner};
-pub(crate) use intern::{InternRefusal, ParamEnv};
+use intern::{AliasLedger, AliasRows, Interner, ShapePlanner};
+pub(crate) use intern::{InternRefusal, ParamEnv, ShapePlan};
 pub(crate) use shape::ShapeId;
 use shape::{AliasRow, AnchorId, ChildSpan, Shape, ShapeArena, ShapeHead, UnsupportedShape};
 #[cfg(test)]
 pub(crate) use spelling::fixture::spelling_id as fixture_spelling_id;
-pub(crate) use spelling::{CompilerSpellingId, CompilerSpellings, Spelling, SpellingRefusal};
+pub(crate) use spelling::{
+    CompilerSpellingId, CompilerSpellings, SpanRow, Spelling, SpellingRefusal,
+};
 
 use admission::{
     AdmissionDirectory, BindingSettlement, DeclarationBinding, NameAdmission, TypeDeclId, WinnerId,
@@ -3214,6 +3216,30 @@ impl<'src> TypeRegistry<'src> {
         span: SourceSpan,
     ) -> Result<CompilerSpellingId, InternRefusal> {
         Ok(self.spellings.intern(file, span)?)
+    }
+
+    /// The signature owners' prepared walk: classify `ty` now, append nothing.
+    pub(crate) fn plan_annotation(&self, ty: &TypeExpr, env: ParamEnv<'_>) -> ShapePlan {
+        ShapePlanner {
+            spellings: &self.spellings,
+            admission: &self.admission,
+            aliases: self.aliases.rows(),
+        }
+        .plan(ty, env)
+    }
+
+    /// What a plan's named declarations settled as, for the owner's refused arm.
+    pub(crate) fn plan_judgment(&self, plan: &ShapePlan) -> Option<ResolveRefusal> {
+        plan.judgment(&self.admission)
+    }
+
+    /// Commit a prepared plan: replay its appends, reclassifying nothing.
+    pub(crate) fn commit_plan(
+        &self,
+        plan: &ShapePlan,
+        file: FileRef,
+    ) -> Result<ShapeId, InternRefusal> {
+        self.interner(self.aliases.rows()).commit(plan, file)
     }
 
     /// The normalized target an accepted alias name denotes.

@@ -70,8 +70,8 @@ use crate::types::{
     CollSpec, CollectionKind, EnumVariantSelection, GArg, GenerationSite, GenericDiagnostics,
     GenericInvariant as LowerInvariant, GenericOwnerTxn, MintSite, NominalId, OPTION_NONE,
     OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs, ResolveError,
-    ResolveRefusal, ShapeId, ShapeProjection, StaticNamedType, StructFieldProjection, SupportSet,
-    TypeConstraint, TypeInstId, TypeMetadataSession, TypeParamIndex, TypeRegistry,
+    ResolveRefusal, ShapeId, ShapePlan, ShapeProjection, StaticNamedType, StructFieldProjection,
+    SupportSet, TypeConstraint, TypeInstId, TypeMetadataSession, TypeParamIndex, TypeRegistry,
 };
 
 /// Whether control continues past a statement or block, leaves it (via `return`,
@@ -404,6 +404,7 @@ mod exprs;
 mod literals;
 mod ltype;
 mod registry;
+mod signature;
 mod stmts;
 mod types;
 
@@ -412,6 +413,7 @@ pub(in crate::lower) use self::diagnostics::*;
 pub(in crate::lower) use self::durable::*;
 pub(in crate::lower) use self::ltype::*;
 pub(in crate::lower) use self::registry::*;
+pub(in crate::lower) use self::signature::*;
 pub(in crate::lower) use self::types::*;
 
 pub(crate) use self::builtins::{
@@ -422,6 +424,7 @@ pub(crate) use self::registry::{
     DeclaredFn, FunctionRegistry, GenericRegistry, ModuleBinding, ModuleLedger, SignatureOutcome,
     SignatureOwnerOutcome,
 };
+pub(crate) use self::signature::SignatureRows;
 pub(crate) use self::types::parse_int;
 
 impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
@@ -611,7 +614,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
             diagnostics,
             facts,
             &template.file,
-            &template.module,
+            &generics.row_of(template).module,
             template.decl,
             type_env,
             LowerMode::Concrete,
@@ -637,7 +640,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         template: &GenericTemplate,
     ) -> Result<TemplateProofOutcome, LowerInvariant> {
         let file = &template.file;
-        let module = &template.module;
+        let module = generics.row_of(template).module.as_str();
         // Prove the body directly on the in-progress registry and draft — so it sees every
         // already-minted type at its real index (a concrete callee's signature stays
         // consistent) — inside the generic-owner composite guard that erases the

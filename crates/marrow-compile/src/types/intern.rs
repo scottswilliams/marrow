@@ -32,11 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use marrow_syntax::TypeExpr;
 
-use super::Reserved;
-use super::TypeParamIndex;
-use super::admission::AdmissionDirectory;
+use super::admission::{AdmissionDirectory, BindingSettlement, TypeDeclId};
 use super::shape::{AliasRow, ArenaExhausted, ShapeArena, ShapeHead, ShapeId, UnsupportedShape};
 use super::spelling::{CompilerSpellingId, CompilerSpellings, SpellingRefusal};
+use super::{Reserved, ResolveRefusal, TypeParamIndex};
 use crate::analysis::FileRef;
 use crate::scalar::ScalarType;
 
@@ -199,6 +198,64 @@ pub(crate) struct Interner<'a, 'src> {
     pub(crate) aliases: &'a AliasRows,
 }
 
+/// What a bare name classifies as: the alias table first, then the parameter
+/// environment, then a scalar spelling, then a written declaration, then nothing.
+///
+/// One order for the appending walk and the plan walk, so a signature owner's
+/// prepared classification and every other owner's direct interning cannot
+/// disagree about what a name is.
+enum BareClass {
+    Alias(ShapeId),
+    Param(TypeParamIndex),
+    Scalar(ScalarType),
+    Named(TypeDeclId),
+    Unresolved,
+}
+
+fn bare_class(
+    spellings: &CompilerSpellings<'_>,
+    admission: &AdmissionDirectory,
+    aliases: &AliasRows,
+    text: &str,
+    env: ParamEnv<'_>,
+) -> BareClass {
+    if let Some(row) = aliases.get(text) {
+        return BareClass::Alias(row.shape);
+    }
+    if let Some(index) = env.position(spellings, text) {
+        return BareClass::Param(index);
+    }
+    if let Some(scalar) = ScalarType::from_spelling(text) {
+        return BareClass::Scalar(scalar);
+    }
+    if let Some(winner) = admission.winner_of(text) {
+        return BareClass::Named(winner);
+    }
+    BareClass::Unresolved
+}
+
+/// Classify a name in head position: a reserved generic, then any written
+/// declaration that claimed the name, then an in-scope type parameter, then
+/// nothing. The written declaration is consulted before the parameter environment
+/// because no production route consults that environment for a head.
+fn head_class(
+    spellings: &CompilerSpellings<'_>,
+    admission: &AdmissionDirectory,
+    head: &str,
+    env: ParamEnv<'_>,
+) -> ShapeHead {
+    if let Some(reserved) = reserved_head(head) {
+        return ShapeHead::Reserved(reserved);
+    }
+    if let Some(winner) = admission.winner_of(head) {
+        return ShapeHead::Declared(winner);
+    }
+    if let Some(index) = env.position(spellings, head) {
+        return ShapeHead::Param(index);
+    }
+    ShapeHead::Unresolved
+}
+
 impl Interner<'_, '_> {
     /// Normalize `ty`, written in `file`, under `env`.
     ///
@@ -234,25 +291,17 @@ impl Interner<'_, '_> {
         }
     }
 
-    /// Classify a name written bare: the parameter environment first, then a scalar
-    /// spelling, then a written declaration, then nothing.
-    ///
-    /// An alias name is answered by the shape its target already interned to, before
-    /// any of those, because an alias denotes exactly its expansion.
+    /// Append the shape a bare name classifies as.
     fn bare_name(&mut self, text: &str, env: ParamEnv<'_>) -> Result<ShapeId, InternRefusal> {
-        if let Some(row) = self.aliases.get(text) {
-            return Ok(row.shape);
-        }
-        if let Some(index) = env.position(self.spellings, text) {
-            return Ok(self.arena.param(index)?);
-        }
-        if let Some(scalar) = ScalarType::from_spelling(text) {
-            return Ok(self.arena.scalar(scalar)?);
-        }
-        if let Some(winner) = self.admission.winner_of(text) {
-            return Ok(self.arena.named(winner)?);
-        }
-        Ok(self.arena.unresolved_name()?)
+        Ok(
+            match bare_class(self.spellings, self.admission, self.aliases, text, env) {
+                BareClass::Alias(shape) => shape,
+                BareClass::Param(index) => self.arena.param(index)?,
+                BareClass::Scalar(scalar) => self.arena.scalar(scalar)?,
+                BareClass::Named(winner) => self.arena.named(winner)?,
+                BareClass::Unresolved => self.arena.unresolved_name()?,
+            },
+        )
     }
 
     /// Classify and intern an application.
@@ -283,7 +332,7 @@ impl Interner<'_, '_> {
             let value = self.intern(value, file, env)?;
             return Ok(self.arena.map(key, value)?);
         }
-        let classified = self.head_of(head, env);
+        let classified = head_class(self.spellings, self.admission, head, env);
         let mut children = Vec::with_capacity(args.len());
         for arg in args {
             children.push(self.intern(arg, file, env)?);
@@ -300,23 +349,218 @@ impl Interner<'_, '_> {
         Ok(shape)
     }
 
-    /// Classify a name in head position: a reserved generic, then any written
-    /// declaration that claimed the name, then an in-scope type parameter, then
-    /// nothing.
+    /// Execute a plan: replay its classified operations through the arena, so
+    /// nothing is reclassified between preparation and the rows it pays for.
     ///
-    /// The written declaration is consulted before the parameter environment because
-    /// no production route consults that environment for a head.
-    fn head_of(&self, head: &str, env: ParamEnv<'_>) -> ShapeHead {
-        if let Some(reserved) = reserved_head(head) {
-            return ShapeHead::Reserved(reserved);
+    /// The two spelling compounds a walk can carry — an identity's root — intern
+    /// here, at the append they belong to, so a plan carries no minted id and a
+    /// refused charge stops the commit exactly where an appending walk would have
+    /// stopped. There is deliberately no head-spelling intern: this is the
+    /// signature owners' walk, whose rows carry no occurrence anchor, and the
+    /// unresolved head's spelling lives where its reader — an anchor's renderer —
+    /// lives.
+    pub(crate) fn commit(
+        &mut self,
+        plan: &ShapePlan,
+        file: FileRef,
+    ) -> Result<ShapeId, InternRefusal> {
+        let mut stack: Vec<ShapeId> = Vec::new();
+        for op in &plan.ops {
+            let shape = match op {
+                PlanOp::Existing(shape) => *shape,
+                PlanOp::Scalar(scalar) => self.arena.scalar(*scalar)?,
+                PlanOp::Named(winner) => self.arena.named(*winner)?,
+                PlanOp::Param(index) => self.arena.param(*index)?,
+                PlanOp::UnresolvedName => self.arena.unresolved_name()?,
+                PlanOp::Unsupported(reason) => self.arena.unsupported(*reason)?,
+                PlanOp::Root { root_span } => {
+                    let spelling = self.spellings.intern(file, *root_span)?;
+                    self.arena.unresolved_root(spelling)?
+                }
+                PlanOp::Optional => {
+                    let inner = stack.pop().ok_or(InternRefusal::Arena)?;
+                    self.arena.optional(inner)?
+                }
+                PlanOp::List => {
+                    let elem = stack.pop().ok_or(InternRefusal::Arena)?;
+                    self.arena.list(elem)?
+                }
+                PlanOp::Map => {
+                    let value = stack.pop().ok_or(InternRefusal::Arena)?;
+                    let key = stack.pop().ok_or(InternRefusal::Arena)?;
+                    self.arena.map(key, value)?
+                }
+                PlanOp::Applied { head, arity } => {
+                    let arity = *arity as usize;
+                    if stack.len() < arity {
+                        return Err(InternRefusal::Arena);
+                    }
+                    let children = stack.split_off(stack.len() - arity);
+                    self.arena.applied(*head, children)?
+                }
+            };
+            stack.push(shape);
         }
-        if let Some(winner) = self.admission.winner_of(head) {
-            return ShapeHead::Declared(winner);
+        match (stack.pop(), stack.is_empty()) {
+            (Some(shape), true) => Ok(shape),
+            // A plan that does not reduce to exactly one shape was not produced by
+            // the planner; refusing is the arena disagreeing with itself.
+            _ => Err(InternRefusal::Arena),
         }
-        if let Some(index) = env.position(self.spellings, head) {
-            return ShapeHead::Param(index);
+    }
+}
+
+/// One planned arena operation, in the post-order the commit replays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PlanOp {
+    /// A shape that already exists — an accepted alias's target. Mints nothing.
+    Existing(ShapeId),
+    Scalar(ScalarType),
+    Named(TypeDeclId),
+    Param(TypeParamIndex),
+    UnresolvedName,
+    /// `Id(^root)`: the root spelling interns at commit, before its node.
+    Root {
+        root_span: marrow_syntax::SourceSpan,
+    },
+    Unsupported(UnsupportedShape),
+    /// Pops one committed child.
+    Optional,
+    /// Pops one committed element.
+    List,
+    /// Pops the committed key then value.
+    Map,
+    /// Pops `arity` committed children, in source order.
+    Applied {
+        head: ShapeHead,
+        arity: u32,
+    },
+}
+
+/// The walk's planned operation sequence, classification already fixed: committing
+/// replays the appends and reclassifies nothing, and preparing appends nothing —
+/// dedup stays the arena's own at commit, so replaying a plan twice is two lookups,
+/// not two nodes.
+#[derive(Debug)]
+pub(crate) struct ShapePlan {
+    ops: Vec<PlanOp>,
+}
+
+impl ShapePlan {
+    /// What a resolver would conclude about the declarations this annotation
+    /// names, folded over the plan by the refusal lattice: a name whose winning
+    /// declaration was refused contributes its causal steer, an unresolvable
+    /// name or unadmitted form contributes the genuine gap, and everything
+    /// classified contributes nothing. `Some(RefusedDeclaration)` is the one
+    /// answer with a cause to steer to; a gap still dominates a steer, exactly as
+    /// the resolver's own join rules.
+    pub(crate) fn judgment(&self, admission: &AdmissionDirectory) -> Option<ResolveRefusal> {
+        let mut folded: Option<ResolveRefusal> = None;
+        for op in &self.ops {
+            let contribution = match op {
+                PlanOp::Named(winner)
+                | PlanOp::Applied {
+                    head: ShapeHead::Declared(winner),
+                    ..
+                } => match admission.settlement_of(*winner) {
+                    Some(BindingSettlement::Refused(id)) => {
+                        Some(ResolveRefusal::RefusedDeclaration(id))
+                    }
+                    _ => None,
+                },
+                PlanOp::UnresolvedName
+                | PlanOp::Root { .. }
+                | PlanOp::Unsupported(_)
+                | PlanOp::Applied {
+                    head: ShapeHead::Unresolved,
+                    ..
+                } => Some(ResolveRefusal::Unsupported),
+                _ => None,
+            };
+            folded = match (folded, contribution) {
+                (Some(held), Some(next)) => Some(held.join(next)),
+                (held, next) => held.or(next),
+            };
         }
-        ShapeHead::Unresolved
+        folded
+    }
+}
+
+/// The plan half of the signature owners' walk: the same classification the
+/// appending walk uses, recorded instead of appended, so a declaration refuses
+/// before its rows exist and commits without a second classification.
+pub(crate) struct ShapePlanner<'a, 'src> {
+    pub(crate) spellings: &'a CompilerSpellings<'src>,
+    pub(crate) admission: &'a AdmissionDirectory,
+    pub(crate) aliases: &'a AliasRows,
+}
+
+impl ShapePlanner<'_, '_> {
+    /// Plan `ty` under `env`. Total: every expression classifies, exactly as the
+    /// appending walk classifies it.
+    pub(crate) fn plan(&self, ty: &TypeExpr, env: ParamEnv<'_>) -> ShapePlan {
+        let mut ops = Vec::new();
+        self.walk(ty, env, &mut ops);
+        ShapePlan { ops }
+    }
+
+    fn walk(&self, ty: &TypeExpr, env: ParamEnv<'_>, ops: &mut Vec<PlanOp>) {
+        match ty {
+            TypeExpr::Name { text, .. } => ops.push(
+                match bare_class(self.spellings, self.admission, self.aliases, text, env) {
+                    BareClass::Alias(shape) => PlanOp::Existing(shape),
+                    BareClass::Param(index) => PlanOp::Param(index),
+                    BareClass::Scalar(scalar) => PlanOp::Scalar(scalar),
+                    BareClass::Named(winner) => PlanOp::Named(winner),
+                    BareClass::Unresolved => PlanOp::UnresolvedName,
+                },
+            ),
+            TypeExpr::Optional { inner, .. } => {
+                self.walk(inner, env, ops);
+                ops.push(PlanOp::Optional);
+            }
+            TypeExpr::Apply { head, args, .. } => self.application(head, args, env, ops),
+            TypeExpr::Identity(identity) => ops.push(PlanOp::Root {
+                root_span: identity.root_span,
+            }),
+            TypeExpr::Incomplete { .. } => ops.push(PlanOp::UnresolvedName),
+        }
+    }
+
+    /// The collection heads keep their arity-before-children order, and a wrong
+    /// arity plans the refusal shape without visiting an argument — the appending
+    /// walk's own order, recorded.
+    fn application(&self, head: &str, args: &[TypeExpr], env: ParamEnv<'_>, ops: &mut Vec<PlanOp>) {
+        if head == LIST_HEAD {
+            let [elem] = args else {
+                ops.push(PlanOp::Unsupported(UnsupportedShape::ListArity));
+                return;
+            };
+            self.walk(elem, env, ops);
+            ops.push(PlanOp::List);
+            return;
+        }
+        if head == MAP_HEAD {
+            let [key, value] = args else {
+                ops.push(PlanOp::Unsupported(UnsupportedShape::MapArity));
+                return;
+            };
+            self.walk(key, env, ops);
+            self.walk(value, env, ops);
+            ops.push(PlanOp::Map);
+            return;
+        }
+        let classified = head_class(self.spellings, self.admission, head, env);
+        for arg in args {
+            self.walk(arg, env, ops);
+        }
+        // The arity is the argument count the source wrote; committing pops
+        // exactly what the walk above pushed. Domain: the parser's own nesting
+        // and length bounds keep any written list far inside `u32`.
+        ops.push(PlanOp::Applied {
+            head: classified,
+            arity: args.len() as u32,
+        });
     }
 }
 

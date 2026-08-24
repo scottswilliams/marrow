@@ -1469,15 +1469,25 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         if !self.collects_hover() {
             return;
         }
-        let (display, target) = {
-            let template = &self.generics.templates()[index];
-            let decl = template.decl;
-            (
-                generic_signature_display(decl),
-                DefinitionTarget::new(template.at, decl.name_span, decl_range(decl)),
-            )
+        // The display was precomputed where the template registered, and the
+        // definition coordinates are the row's span rows: a call site renders a
+        // retained signature, not a source tree.
+        let template = &self.generics.templates()[index];
+        let row = self.generics.signatures().signature(template.signature);
+        let SignatureOwner::Template { display, .. } = &row.owner else {
+            // A template's signature row is owner-tagged Template by construction;
+            // skipping the fact is the observable, non-inventing answer if that
+            // construction is ever broken, and the hover suites catch the absence.
+            return;
         };
-        self.record_hover(callee_span, display.into(), Some(target));
+        let (Some(name_span), Some(decl_range)) = (
+            self.records.spellings().span(row.name_span),
+            self.records.spellings().span(row.decl_range),
+        ) else {
+            return;
+        };
+        let target = DefinitionTarget::new(row.file, name_span, decl_range);
+        self.record_hover(callee_span, display.clone().into(), Some(target));
     }
 
     /// Lower a call to a generic function: infer each type argument from the call's
@@ -1495,7 +1505,8 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         span: SourceSpan,
     ) -> Option<CallResult> {
         let template: &'a GenericTemplate<'a> = &self.generics.templates[template_index];
-        let params = &template.param_shapes;
+        let row = self.generics.signatures().signature(template.signature);
+        let params = self.generics.signatures().params_of(row.params);
         if args.len() != params.len() {
             self.fail(SourceDiagnostic::at(
                 Code::CheckType.as_str(),
@@ -1517,8 +1528,33 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return None;
             }
             let got = self.lower_expr(&argument.value)?;
+            // A parameter whose annotation the owner refused carries the cause and
+            // no shape: the argument's use steers to the refused declaration,
+            // exactly as a body annotation naming it would, instead of unifying
+            // against a shape the source never resolved.
+            let shape = match &param.ty {
+                SignatureAnnotation::Lowered { .. } => {
+                    // A monomorphic outcome on a template's row is the emission
+                    // owner-split broken; refuse at the invariant boundary.
+                    self.reject_resolution(
+                        ResolveError::Invariant(LowerInvariant::Normalization),
+                        argument.value.span(),
+                        "this generic call inference",
+                    );
+                    return None;
+                }
+                SignatureAnnotation::Abstract { shape, .. } => *shape,
+                SignatureAnnotation::Refused { cause, .. } => {
+                    self.reject_resolution(
+                        ResolveError::Refusal(*cause),
+                        argument.value.span(),
+                        "this parameter type",
+                    );
+                    return None;
+                }
+            };
             if let Err(error) =
-                unify_shape_param(self.records, &template.type_params, *param, got, &mut subst)
+                unify_shape_param(self.records, &template.type_params, shape, got, &mut subst)
             {
                 self.reject_unification(
                     error,
@@ -1530,12 +1566,15 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         }
         // Every type parameter must be determined by an argument: there is no
         // explicit instantiation syntax, so an undetermined parameter cannot be
-        // resolved and the call is rejected at its site.
+        // resolved and the call is rejected at its site. The names render from the
+        // carrier's spelling rows — the written content, read where it is retained.
+        let type_params = self.generics.signatures().type_params_of(row.type_params);
         let mut concrete = Vec::with_capacity(subst.len());
-        for (slot, (name, _)) in subst.iter().zip(&template.type_params) {
+        for (slot, declared) in subst.iter().zip(type_params) {
             match slot {
                 Some(arg) => concrete.push(*arg),
                 None => {
+                    let name = self.records.spellings().spelling(declared.name);
                     self.fail(SourceDiagnostic::at(
                         Code::CheckType.as_str(),
                         self.file,
@@ -1551,9 +1590,10 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
             }
         }
         // Per-application constraint revalidation: the concrete type substituted for
-        // each constrained parameter must support the constraint's operators.
-        for ((name, constraint), arg) in template.type_params.iter().zip(&concrete) {
-            let Some(constraint) = constraint else {
+        // each constrained parameter must support the constraint's operators. The
+        // discriminant is the carrier row's payload.
+        for (declared, arg) in type_params.iter().zip(&concrete) {
+            let Some(constraint) = declared.constraint else {
                 continue;
             };
             let satisfied = match arg {
@@ -1566,9 +1606,10 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                             TypeConstraint::Order => outer.admits_order(),
                         })
                 }
-                other => other.satisfies(*constraint),
+                other => other.satisfies(constraint),
             };
             if !satisfied {
+                let name = self.records.spellings().spelling(declared.name);
                 self.fail(SourceDiagnostic::at(
                     Code::CheckType.as_str(),
                     self.file,
@@ -1598,14 +1639,28 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                     ResolveRefusal::Unsupported | ResolveRefusal::RefusedDeclaration(_),
                 ),
             ) => {
-                let span = template
-                    .decl
-                    .return_type
-                    .as_ref()
-                    .map(TypeExpr::span)
-                    .unwrap_or(template.decl.span);
+                // The refusal's span is the carrier row's whole-annotation span
+                // row: a refused return exists exactly where a return annotation
+                // was written, so the row's return arm is `Value` here by
+                // construction and nothing falls back to the header.
+                let SignatureReturn::Value(annotation) = &row.ret else {
+                    self.reject_resolution(
+                        ResolveError::Invariant(LowerInvariant::Normalization),
+                        span,
+                        "this return type",
+                    );
+                    return None;
+                };
+                let Some(at) = self.records.spellings().span(annotation.span_row()) else {
+                    self.reject_resolution(
+                        ResolveError::Invariant(LowerInvariant::Normalization),
+                        span,
+                        "this return type",
+                    );
+                    return None;
+                };
                 let file = template.file.clone();
-                self.reject_at(error, &file, span, "this return type");
+                self.reject_at(error, &file, at, "this return type");
                 return None;
             }
             Err(ResolveError::Invariant(invariant)) => {
@@ -3235,34 +3290,6 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 None
             }
         }
-    }
-}
-
-/// The canonical hover display of a resolved generic function callee, from its source
-/// template: `fn name<T>(p: Ty): ret` with the declared type parameters and declared
-/// parameter and return spellings. A generic call targets its source template, never a
-/// minted instance.
-fn generic_signature_display(decl: &FunctionDecl) -> String {
-    let type_params = if decl.type_params.is_empty() {
-        String::new()
-    } else {
-        let names = decl
-            .type_params
-            .iter()
-            .map(|param| param.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("<{names}>")
-    };
-    let params = decl
-        .params
-        .iter()
-        .map(|param| param.ty.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    match &decl.return_type {
-        None => format!("fn {}{type_params}({params})", decl.name),
-        Some(ret) => format!("fn {}{type_params}({params}): {ret}", decl.name),
     }
 }
 

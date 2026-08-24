@@ -36,8 +36,8 @@ use crate::durable::DurableRegistry;
 use crate::konst::ConstRegistry;
 use crate::lower::{
     BodyOutcome, DeclaredFn, FnLowerer, FunctionRegistry, GenericRegistry, ModuleBinding,
-    ModuleLedger, SignatureOutcome, SignatureOwnerOutcome, is_durable_place_op, is_mutation_instr,
-    is_reserved_builtin_name, reserved_builtin_name,
+    ModuleLedger, SignatureOutcome, SignatureOwnerOutcome, SignatureRows, is_durable_place_op,
+    is_mutation_instr, is_reserved_builtin_name, reserved_builtin_name,
 };
 use crate::types::BuildError;
 use crate::types::{
@@ -1663,6 +1663,9 @@ fn run_semantic(
     // entry, so every phase below still resolves call sites — a call to the refused
     // function reuses its declaration's cause, and every unrelated body lowers and
     // reports its own errors instead of being silenced by one bad annotation.
+    // The carrier tables are shared across both signature owners — monomorphic
+    // rows first, then the templates' — and the template owner retains them.
+    let mut signature_rows = SignatureRows::default();
     let (signatures, signature_owner) = {
         let mut batch = match GenericOwnerTxn::begin(&mut records, &mut draft) {
             Ok(batch) => batch,
@@ -1679,6 +1682,7 @@ fn run_semantic(
                 &functions,
                 modules,
                 imports,
+                &mut signature_rows,
                 &mut diagnostics,
                 budget.clone(),
             ) {
@@ -1727,6 +1731,7 @@ fn run_semantic(
     let (generics, generic_owner) = match GenericRegistry::build(
         &records,
         &generic_functions,
+        signature_rows,
         &mut diagnostics,
         budget.clone(),
     ) {
@@ -1991,7 +1996,10 @@ fn template_proof_phase(
         // the rerun's work is charged or emitted.
         let _pass = records
             .generation()
-            .open_body_pass(template.body_key(), LowerPass::TemplateProof)
+            .open_body_pass(
+                generics.template_body_key(template),
+                LowerPass::TemplateProof,
+            )
             .map_err(|reopened| PhaseStop::Invariant(InvariantCause::Generic(reopened.into())))?;
         // The template's editor facts are the product this pass keeps — its image work is
         // thrown away — so they are staged against the scope the proof erases, exactly as
@@ -2005,7 +2013,7 @@ fn template_proof_phase(
             signatures,
             generics,
             constants,
-            staged_facts.sink(facts, template.at()),
+            staged_facts.sink(facts, generics.template_at(template)),
             template,
         )
         .map_err(|invariant| PhaseStop::Invariant(InvariantCause::Generic(invariant)))?;

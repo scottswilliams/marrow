@@ -328,14 +328,21 @@ fn the_signature_completeness_proof_is_zero_sized() {
 ///
 /// Built through the real builders rather than hand-assembled: a completeness
 /// proof is only meaningful over a table the production build produced.
-fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionRegistry {
+fn signature_registry(
+    source: &str,
+    functions: &[crate::lower::DeclaredFn<'_>],
+) -> FunctionRegistry {
     let budget = crate::decl::DeclarationBudget::default();
     let mut draft_owner = marrow_image::ImageDraft::new();
     let mut draft = admitted(&mut draft_owner);
     let mut diagnostics = DiagnosticCollector::new();
+    // The registry addresses the fixture's decoded source at file 0, because the
+    // signature owner interns name spellings from real coordinates.
+    let identity = crate::test_main_file_identity();
+    let sources = vec![Some((identity, source))];
     let mut records = crate::types::TypeRegistry::build(
         &mut draft,
-        Vec::new(),
+        sources,
         &[],
         &[],
         &[],
@@ -358,6 +365,7 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
     )
     .expect("an empty project builds an empty durable registry");
     let mut draft = admitted(&mut draft_owner);
+    let mut rows = crate::lower::SignatureRows::default();
     let (signatures, outcome) = crate::lower::FunctionRegistry::build(
         &mut records,
         &mut draft,
@@ -365,6 +373,7 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
         functions,
         crate::lower::ModuleLedger::new(crate::decl::DeclarationNamespace::Module, budget.clone()),
         BTreeMap::new(),
+        &mut rows,
         &mut diagnostics,
         budget,
     )
@@ -380,10 +389,9 @@ fn signature_registry(functions: &[crate::lower::DeclaredFn<'_>]) -> FunctionReg
 fn a_refusal_behind_an_accepted_duplicate_withholds_the_completeness_proof() {
     let (identity, _) =
         marrow_project::FileIdentity::validate("src/main.mw").expect("a valid source path");
-    let parsed = marrow_syntax::parse_source(
-        "module main\n\nfn dup(a: int): int {\n    return a\n}\n\n\
-         fn dup(a: Nope): int {\n    return 1\n}\n",
-    );
+    let source = "module main\n\nfn dup(a: int): int {\n    return a\n}\n\n\
+         fn dup(a: Nope): int {\n    return 1\n}\n";
+    let parsed = marrow_syntax::parse_source(source);
     let functions: Vec<crate::lower::DeclaredFn<'_>> = parsed
         .file
         .declarations
@@ -400,7 +408,7 @@ fn a_refusal_behind_an_accepted_duplicate_withholds_the_completeness_proof() {
         })
         .collect();
     assert_eq!(functions.len(), 2, "both declarations are parsed");
-    let signatures = signature_registry(&functions);
+    let signatures = signature_registry(source, &functions);
 
     assert!(
         !signatures.every_signature_accepted(),
@@ -422,7 +430,7 @@ fn a_refusal_behind_an_accepted_duplicate_withholds_the_completeness_proof() {
 fn an_empty_terminal_with_a_withheld_artifact_is_an_invariant() {
     let available = || Artifacts {
         types: Some(CompleteTypeRegistry),
-        functions: CompleteFunctionRegistry(signature_registry(&[])).complete(),
+        functions: CompleteFunctionRegistry(signature_registry("", &[])).complete(),
         template_proofs: Some(AcceptedQueuedTemplateProofs),
         function_bodies: Some(CompleteDeclaredFunctionBodies),
         test_bodies: Some(CompleteDeclaredTestBodies),

@@ -10,8 +10,8 @@ use crate::decl::{
     refuse_covered, refuse_first, refuse_row, repeated_type_param,
 };
 use crate::types::{
-    BodyKey, BuildError, GenerationKind, GenerationSite, GenericInvariant, InternRefusal,
-    LimitCause, ParamEnv, ShapeId, SpellingRefusal, narrow_function_index,
+    BodyKey, BuildError, CompilerSpellingId, GenerationKind, GenerationSite, GenericInvariant,
+    InternRefusal, LimitCause, ParamEnv, SpellingRefusal, narrow_function_index,
 };
 
 /// Whether a signature owner ran over every declaration or stopped at its own
@@ -182,6 +182,7 @@ impl FunctionRegistry {
         functions: &[DeclaredFn<'_>],
         modules: ModuleLedger,
         imports: BTreeMap<String, Vec<(String, String)>>,
+        rows: &mut SignatureRows,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
     ) -> Result<(FunctionRegistry, SignatureOwnerOutcome), BuildError> {
@@ -210,13 +211,25 @@ impl FunctionRegistry {
             };
             let mut refusal: Option<DeclarationRefusalSummary> = None;
             let mut params = Vec::with_capacity(function.params.len());
+            let mut prepared = Vec::with_capacity(function.params.len());
             for param in &function.params {
                 let site = MintSite {
                     file,
                     span: param.ty.span(),
                 };
+                // Phase A classifies the shape before the delegated live
+                // resolution runs its effects, and the plan appends nothing: a
+                // signature's arena and carrier rows exist only for a declaration
+                // that finishes accepted.
+                let plan = records.plan_annotation(&param.ty, ParamEnv::default());
                 match param_type(records, draft, durable, &param.ty, TypeEnv::EMPTY, site) {
-                    Ok(ty) => params.push(ty),
+                    Ok(ty) => {
+                        params.push(ty);
+                        prepared.push(PreparedParam {
+                            keyed: keyed_marker(param),
+                            ty: PreparedAnnotation::Lowered { plan, lowered: ty },
+                        });
+                    }
                     // A minted-units crossing is this owner's terminal, not an
                     // annotation refusal: the located crossing row belongs to the
                     // budget and the seam after this build reports it, so the
@@ -245,13 +258,14 @@ impl FunctionRegistry {
                     Err(ResolveError::Invariant(invariant)) => return Err(invariant.into()),
                 }
             }
-            let ret = match &function.return_type {
-                None => RetType::Unit,
+            let (ret, prepared_ret) = match &function.return_type {
+                None => (RetType::Unit, PreparedReturn::Unit),
                 Some(annotation) => {
                     let site = MintSite {
                         file,
                         span: annotation.span(),
                     };
+                    let plan = records.plan_annotation(annotation, ParamEnv::default());
                     match resolve_type(records, draft, durable, annotation, TypeEnv::EMPTY, site) {
                         // The same terminal as the parameter arm: parameters then
                         // the return is one resolution order, and the crossing
@@ -272,15 +286,41 @@ impl FunctionRegistry {
                                 "this return type",
                             )?;
                             refuse_annotation(&mut refusal, diagnostics, at, refused);
-                            RetType::Unit
+                            (RetType::Unit, PreparedReturn::Unit)
                         }
                         Err(ResolveError::Invariant(invariant)) => return Err(invariant.into()),
-                        Ok(ty) => RetType::Value(ty),
+                        Ok(ty) => (
+                            RetType::Value(ty),
+                            PreparedReturn::Value(PreparedAnnotation::Lowered {
+                                plan,
+                                lowered: ty,
+                            }),
+                        ),
                     }
                 }
             };
             let occurrence = match refusal {
                 Some(refusal) => {
+                    // The refused-row sequence: the name's fresh-spelling
+                    // sequence, its span row, the no-slot refused row — and none
+                    // of the six emission steps.
+                    match emit_refused_signature(
+                        records,
+                        rows,
+                        declared.at,
+                        module,
+                        function,
+                        refusal.code(),
+                    ) {
+                        Ok(()) => {}
+                        Err(EmitStop::CrossedMintedUnits) => {
+                            outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                            break 'declarations;
+                        }
+                        Err(EmitStop::Invariant) => {
+                            return Err(GenericInvariant::Normalization.into());
+                        }
+                    }
                     declarations.push(DeclaredSignature {
                         at: declared.at,
                         name_span: function.name_span,
@@ -289,10 +329,37 @@ impl FunctionRegistry {
                     DeclarationOccurrence::Refused(refusal)
                 }
                 None => {
+                    let slot = narrow_function_index(u64::from(index))?;
+                    // Phase B: the six-step emission, committed only for a
+                    // declaration whose every annotation classified. A crossing
+                    // mid-emission is the owner's terminal: rows already appended
+                    // stand as append-only residue with their charges spent, and
+                    // the declaration is neither declared nor consumed.
+                    match emit_signature(
+                        records,
+                        rows,
+                        declared.at,
+                        module,
+                        declared.ordinal,
+                        function,
+                        &[],
+                        prepared,
+                        prepared_ret,
+                        OwnerSlot::Monomorphic { slot },
+                    ) {
+                        Ok(_row) => {}
+                        Err(EmitStop::CrossedMintedUnits) => {
+                            outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                            break 'declarations;
+                        }
+                        Err(EmitStop::Invariant) => {
+                            return Err(GenericInvariant::Normalization.into());
+                        }
+                    }
                     let signature = FnSignature {
                         module: module.clone(),
                         at: declared.at,
-                        index: narrow_function_index(u64::from(index))?,
+                        index: slot,
                         params,
                         ret,
                         public: function.public,
@@ -482,53 +549,74 @@ fn refuse_annotation(
     }
 }
 
-/// One template's parameter types, normalized under its own parameter list, or
-/// `None` when a generation bound was crossed normalizing them.
+/// One template's signature as phase A prepared it, before any row exists, or
+/// `None` when a generation bound was crossed preparing it.
 ///
-/// The parameter names are interned before the annotations that may name them,
-/// because an annotation normalizes against the positions this list fixes: a name
-/// absent from it is a project type and a name present in it is position `i`, and
-/// the classifier cannot tell them apart until the list exists.
+/// The parameter name spellings intern first — the only signature spelling
+/// compounds phase A appends — because an annotation classifies against the
+/// positions that list fixes: a name absent from it is a project type and a name
+/// present in it is position `i`, and the classifier cannot tell them apart until
+/// the list exists. Each annotation is then planned without appending, and judged:
+/// an annotation whose named declarations settled refused prepares the causal
+/// steer and no shape — normalizing text the owner refuses would mint rows with no
+/// reader — while everything else, resolvable or not, prepares its plan.
 ///
 /// The two refusals are not one terminal. A crossed bound's located row already
-/// belongs to the budget and the compile's own terminal reports it, so it stops the
-/// phase without a second report; a coordinate or arena failure is the compiler
-/// disagreeing with itself. This is the order the fill point takes for the same two.
-/// Every crossing a normalization charge can produce is a minted-units crossing —
-/// the one charge beneath the interner is a fresh spelling row's `charge_minted` —
-/// so the generation arm here is exactly the owner's minted-units terminal, and the
-/// kind travels on the refusal rather than being read back from the budget's
-/// first-crossing-sticky record.
-fn normalized_parameters(
+/// belongs to the budget and the compile's own terminal reports it, so it stops
+/// the phase without a second report; a coordinate or arena failure is the
+/// compiler disagreeing with itself. Every crossing a preparation charge can
+/// produce is a minted-units crossing — the one charge beneath the spelling intern
+/// is `charge_minted` — so the generation arm here is exactly the owner's
+/// minted-units terminal, and the kind travels on the refusal rather than being
+/// read back from the budget's first-crossing-sticky record.
+struct PreparedTemplate {
+    names: Vec<CompilerSpellingId>,
+    params: Vec<PreparedParam>,
+    ret: PreparedReturn,
+}
+
+/// Judge one planned annotation for the template owner: the causal steer exactly
+/// when the fold concludes a refused declaration, the plan otherwise.
+fn judged(records: &TypeRegistry, plan: ShapePlan) -> PreparedAnnotation {
+    match records.plan_judgment(&plan) {
+        Some(cause @ ResolveRefusal::RefusedDeclaration(_)) => {
+            PreparedAnnotation::Refused { cause }
+        }
+        _ => PreparedAnnotation::Abstract { plan },
+    }
+}
+
+fn prepare_template(
     records: &TypeRegistry,
     decl: &FunctionDecl,
     at: FileRef,
-) -> Result<Option<Vec<ShapeId>>, BuildError> {
-    fn normalization_failed(refusal: InternRefusal) -> Result<(), BuildError> {
-        match refusal {
-            InternRefusal::Spelling(SpellingRefusal::Generation(_)) => Ok(()),
-            InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena => {
-                Err(BuildError::Invariant(GenericInvariant::Normalization))
-            }
-        }
-    }
-
+) -> Result<Option<PreparedTemplate>, BuildError> {
     let mut names = Vec::with_capacity(decl.type_params.len());
     for param in &decl.type_params {
         match records.intern_spelling(at, param.name_span) {
             Ok(name) => names.push(name),
-            Err(refusal) => return normalization_failed(refusal).map(|()| None),
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation(_))) => return Ok(None),
+            Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
+                return Err(BuildError::Invariant(GenericInvariant::Normalization));
+            }
         }
     }
     let env = ParamEnv::of(&names);
-    let mut shapes = Vec::with_capacity(decl.params.len());
-    for param in &decl.params {
-        match records.intern(&param.ty, at, env) {
-            Ok(shape) => shapes.push(shape),
-            Err(refusal) => return normalization_failed(refusal).map(|()| None),
+    let params = decl
+        .params
+        .iter()
+        .map(|param| PreparedParam {
+            keyed: keyed_marker(param),
+            ty: judged(records, records.plan_annotation(&param.ty, env)),
+        })
+        .collect();
+    let ret = match &decl.return_type {
+        None => PreparedReturn::Unit,
+        Some(annotation) => {
+            PreparedReturn::Value(judged(records, records.plan_annotation(annotation, env)))
         }
-    }
-    Ok(Some(shapes))
+    };
+    Ok(Some(PreparedTemplate { names, params, ret }))
 }
 
 /// The dotted module name a multi-segment `::` prefix spells. A module path joins on
@@ -546,27 +634,17 @@ fn dotted_module_path(prefix: &[NameSegment]) -> String {
 /// names and constraints, held for lazy monomorphization. A template has no image
 /// index; each concrete application is a distinct image function.
 pub(crate) struct GenericTemplate<'p> {
-    /// The file spelling a diagnostic reported against this template names. Distinct
-    /// from `at`: a diagnostic is rendered for a person and carries the identity, while
-    /// a retained fact carries the compact coordinate.
+    /// The file spelling a diagnostic reported against this template names. A
+    /// diagnostic is rendered for a person and carries the identity, while every
+    /// retained fact carries the compact coordinate on the signature row.
     pub(super) file: FileIdentity,
-    /// The snapshot coordinate this template's editor facts are retained under.
-    pub(super) at: FileRef,
-    /// This template's declaration-occurrence position in its module.
-    pub(super) ordinal: u32,
-    pub(super) module: String,
-    pub(super) public: bool,
     pub(super) decl: &'p FunctionDecl,
+    /// The abstract environment the proof binds, by name. The proof still walks
+    /// the live declaration; call sites read the signature row instead.
     pub(super) type_params: Vec<(String, Option<TypeConstraint>)>,
-    /// Each declared parameter's type, normalized under this template's own
-    /// parameter list, in written order.
-    ///
-    /// Normalized once at registration rather than at every call site: a shape
-    /// carries its parameter positions, so inference binds `subst[i]` directly
-    /// instead of matching a name written in this declaration against a list
-    /// rendered out of the caller's. A divergent monomorphization therefore pays for
-    /// its callee's signature once rather than once per instantiation.
-    pub(super) param_shapes: Vec<ShapeId>,
+    /// This template's retained signature: its coordinates, its normalized
+    /// parameter and return outcomes, and the display the call-site hover renders.
+    pub(super) signature: SignatureRowId,
 }
 
 /// The project's generic function templates and the module scope a generic call
@@ -580,6 +658,11 @@ pub(crate) struct GenericRegistry<'p> {
     /// admits — retains its cause, so a generic call to it is steered to that cause
     /// instead of being told the function was never declared.
     declarations: DeclarationLedger<FnKey, GenericTemplateSlot>,
+    /// The signature owners' shared carrier tables, in the mint order the compile
+    /// ran the owners: every monomorphic declaration's rows, then every
+    /// template's. Held here because the template owner is the last owner to
+    /// append and the call sites that consume rows already carry this registry.
+    signatures: SignatureRows,
 }
 
 /// The position in [`GenericRegistry::templates`] an accepted generic declaration
@@ -600,6 +683,7 @@ impl Default for GenericRegistry<'_> {
                 DeclarationNamespace::GenericFunction,
                 DeclarationBudget::default(),
             ),
+            signatures: SignatureRows::default(),
         }
     }
 }
@@ -610,6 +694,7 @@ impl<'p> GenericRegistry<'p> {
     pub(crate) fn build(
         records: &TypeRegistry,
         functions: &[DeclaredFn<'p>],
+        mut rows: SignatureRows,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
     ) -> Result<(Self, SignatureOwnerOutcome), BuildError> {
@@ -653,7 +738,7 @@ impl<'p> GenericRegistry<'p> {
             } else if let Some(row) = repeated_type_param(&declared.file, &decl.type_params) {
                 DeclarationOccurrence::Refused(refuse_row(diagnostics, at, row))
             } else {
-                let Some(param_shapes) = normalized_parameters(records, decl, declared.at)? else {
+                let Some(prepared) = prepare_template(records, decl, declared.at)? else {
                     // The located crossing row belongs to the generation budget and
                     // the seam after this build reports it. Stopping here rather
                     // than registering a template whose signature was not
@@ -661,12 +746,41 @@ impl<'p> GenericRegistry<'p> {
                     outcome = SignatureOwnerOutcome::CrossedMintedUnits;
                     break;
                 };
+                let slot = templates.len();
+                let template_slot = match u32::try_from(slot) {
+                    Ok(template_slot) => template_slot,
+                    Err(_) => return Err(GenericInvariant::Normalization.into()),
+                };
+                // Phase B always emits for a template past Step 0: the template
+                // is retained-accepted, and each parameter and the return carry
+                // their typed outcomes — a refused annotation its payload and no
+                // shape. A crossing mid-emission is the owner's terminal.
+                let signature = match emit_signature(
+                    records,
+                    &mut rows,
+                    declared.at,
+                    &declared.module,
+                    declared.ordinal,
+                    decl,
+                    &prepared.names,
+                    prepared.params,
+                    prepared.ret,
+                    OwnerSlot::Template {
+                        slot: template_slot,
+                        display: generic_signature_display(decl),
+                    },
+                ) {
+                    Ok(signature) => signature,
+                    Err(EmitStop::CrossedMintedUnits) => {
+                        outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                        break;
+                    }
+                    Err(EmitStop::Invariant) => {
+                        return Err(GenericInvariant::Normalization.into());
+                    }
+                };
                 templates.push(GenericTemplate {
                     file: declared.file.clone(),
-                    at: declared.at,
-                    ordinal: declared.ordinal,
-                    module: declared.module.clone(),
-                    public: decl.public,
                     decl,
                     type_params: decl
                         .type_params
@@ -678,9 +792,9 @@ impl<'p> GenericRegistry<'p> {
                             )
                         })
                         .collect(),
-                    param_shapes,
+                    signature,
                 });
-                DeclarationOccurrence::Accepted(GenericTemplateSlot(templates.len() - 1))
+                DeclarationOccurrence::Accepted(GenericTemplateSlot(slot))
             };
             declarations.declare(
                 ModuleScopedName::new(&declared.module, &decl.name),
@@ -691,6 +805,7 @@ impl<'p> GenericRegistry<'p> {
             Self {
                 templates,
                 declarations,
+                signatures: rows,
             },
             outcome,
         ))
@@ -717,6 +832,27 @@ impl<'p> GenericRegistry<'p> {
     /// The templates, for the once-checked template pass and instance draining.
     pub(crate) fn templates(&self) -> &[GenericTemplate<'p>] {
         &self.templates
+    }
+
+    /// The signature owners' carrier tables.
+    pub(crate) fn signatures(&self) -> &SignatureRows {
+        &self.signatures
+    }
+
+    /// The retained signature row of `template`.
+    pub(super) fn row_of(&self, template: &GenericTemplate<'_>) -> &SignatureRow {
+        self.signatures.signature(template.signature)
+    }
+
+    /// The snapshot coordinate `template`'s editor facts are retained under.
+    pub(crate) fn template_at(&self, template: &GenericTemplate<'_>) -> FileRef {
+        self.row_of(template).file
+    }
+
+    /// The semantic key the generation budget charges `template`'s passes by.
+    pub(crate) fn template_body_key(&self, template: &GenericTemplate<'_>) -> BodyKey {
+        let row = self.row_of(template);
+        BodyKey::Declaration(row.file, row.ordinal)
     }
 
     /// The template index of an unqualified generic call `name` from `module`, read
@@ -746,25 +882,16 @@ impl<'p> GenericRegistry<'p> {
         module: &str,
         item: &str,
     ) -> Result<Option<(usize, bool)>, DeclarationIndexDrift> {
-        Ok(self
-            .same_module(module, item)?
-            .map(|index| (index, self.templates[index].public)))
+        Ok(self.same_module(module, item)?.map(|index| {
+            let row = self.signatures.signature(self.templates[index].signature);
+            (index, row.public)
+        }))
     }
 }
 
 impl<'p> GenericTemplate<'p> {
     pub(crate) fn source_file(&self) -> &FileIdentity {
         &self.file
-    }
-
-    /// The snapshot coordinate this template's editor facts are retained under.
-    pub(crate) fn at(&self) -> FileRef {
-        self.at
-    }
-
-    /// The semantic key the generation budget charges this template's passes by.
-    pub(crate) fn body_key(&self) -> BodyKey {
-        BodyKey::Declaration(self.at, self.ordinal)
     }
 
     pub(crate) fn name(&self) -> &str {

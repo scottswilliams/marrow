@@ -2538,3 +2538,43 @@ fn every_refusal_class_carries_its_own_typed_steer_facts() {
         "every kind of report a steer can name is audited",
     );
 }
+
+/// A template parameter typed with an evicted alias steers its call sites to the
+/// alias's own cause — the complete ordered rows, so an extra fabricated row or a
+/// lost steer cannot hide behind a partial assertion.
+///
+/// The evicted alias is the parameter whose annotation the signature owner judged
+/// refused: it carries the causal payload and no shape, and the call argument's
+/// use reaches the declaration ledger exactly as a body annotation naming the
+/// alias would — instead of unifying against the refused target's spelling and
+/// fabricating a generic mismatch about a name the source resolved to nothing.
+#[test]
+fn a_call_through_an_evicted_alias_parameter_steers_to_the_alias_cause() {
+    let diagnostics = diagnostics(
+        "module main\n\n\
+         alias A = List<int,int>\n\n\
+         fn take<T>(x: A, t: T): int {\n\
+         \x20   return 1\n\
+         }\n\n\
+         pub fn run(): int {\n\
+         \x20   return take(1, 2)\n\
+         }\n",
+    );
+    assert_eq!(
+        rows(&diagnostics),
+        vec![
+            ("src/main.mw", "check.unsupported", 3, 1),
+            ("src/main.mw", "check.unsupported", 5, 15),
+        ],
+        "the alias refusal and its one steer at the parameter, and nothing else — \
+         in particular no fabricated generic mismatch at the call argument: {:#?}",
+        messages(&diagnostics),
+    );
+    assert_eq!(
+        messages(&diagnostics)[1],
+        "`A` was declared, but its declaration was refused. A refused declaration \
+         keeps its name and binds no value, so this use cannot resolve. Correct the \
+         `check.unsupported` report at the declaration of `A`.",
+        "the use steers to the alias's own cause",
+    );
+}

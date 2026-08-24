@@ -533,26 +533,57 @@ fn cases() -> Vec<(String, Vec<(String, String)>)> {
         // loses it. The brim cases' priming modules spend the budget to exactly
         // its bound at the type phase, silently, so the crossing lands on the
         // first fresh charge after them.
+        // `main_units` nets out what main itself spends before the crossing site:
+        // here the fence function's phase-B name spelling.
         brim_case(
             "J1-signature-owner-fresh-spelling-crossing",
-            0,
+            1,
             "module main\n\npub fn run(): int {\n    return 0\n}\n\nfn f<Zq>(x: int): int {\n    return x\n}\n\nfn dup<Tq, Tq>(x: int): int {\n    return x\n}\n\nconst fence: int = run()\n",
         ),
-        // `main` declares one small template, so its two type-declaration units are
-        // netted out of the priming and the budget is exactly full when the
-        // monomorphic owner's parameter resolution asks for the mint's first unit.
+        // `main` declares one small template and one clean fence function, so Q's
+        // two type-declaration units and the fence's phase-B name spelling are
+        // netted out and the budget is exactly full when the monomorphic owner's
+        // parameter resolution asks for the mint's first unit.
         brim_case(
             "J2-signature-owner-delegated-instance-crossing",
-            2,
+            3,
             "module main\n\nstruct Q<T> {\n    value: T\n}\n\npub fn run(): int {\n    return 0\n}\n\nfn g(value: Q<int>): int {\n    return value\n}\n\nfn h(x: Nope): int {\n    return x\n}\n\nfn dup<Tq, Tq>(x: int): int {\n    return x\n}\n\nconst fence: int = run()\n",
         ),
+        // The fence function's name spelling plus the refused wide declaration's
+        // own refused-row name spelling, both spent before the masked crossing.
         brim_case(
             "J3-signature-owner-crossing-masked-by-earlier-generic-params",
-            0,
+            2,
             &format!(
                 "module main\n\npub fn run(): int {{\n    return 0\n}}\n{}\nfn f<Zq>(x: int): int {{\n    return x\n}}\n\nfn dup<Tq, Tq>(x: int): int {{\n    return x\n}}\n\nconst fence: int = run()\n",
                 over_bound_function()
             ),
+        ),
+        // The return-only case: nothing but the template's return charges after
+        // the brim — the parameter name's phase-B spelling is netted beside the
+        // fence's — so the crossing lands inside the return's committed walk, at
+        // the identity root's own spelling compound. A signature owner that
+        // prepared parameters but never the return would compile this clean and
+        // leave the crossing to a later phase.
+        brim_case(
+            "J5-signature-owner-return-only-crossing",
+            2,
+            "module main
+
+pub fn run(): int {
+    return 0
+}
+
+fn f<T>(x: T): Id(^zzz) {
+    return x
+}
+
+fn dup<Tq, Tq>(x: int): int {
+    return x
+}
+
+const fence: int = run()
+",
         ),
         (
             "J4-generic-params-crossing-continues-to-later-phases".to_string(),
@@ -787,6 +818,9 @@ src/main.mw:11:13..18 check.generation_limit compiling this program generates mo
 \n\
 ## J3-signature-owner-crossing-masked-by-earlier-generic-params\n\
 src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+\n\
+## J5-signature-owner-return-only-crossing\n\
+src/main.mw:7:20..22 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
 \n\
 ## J4-generic-params-crossing-continues-to-later-phases\n\
 src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\

@@ -253,6 +253,15 @@ call to the refused function reuses its declaration's cause, and every unrelated
 lowers and reports its own errors. The proof is withheld, which is what fences the
 program off from `encode`.
 
+Beside the table, both signature owners emit carrier rows in one fixed physical
+order — type-parameter rows, parameter rows, the return, the declaration metadata,
+the body coordinate, and the final signature row strictly last — into shared tables
+the template registry retains (`lower/signature.rs`). An accepted declaration's
+rows hold its normalized parameter shapes, spans, and typed annotation outcomes; a
+refused declaration holds one no-slot refused row and none of the others. Generic
+call sites resolve inference shapes, constraint discriminants, and the hover
+display from these rows rather than from the declaration's parse tree.
+
 `CompleteDeclaredTestBodies` is not a prerequisite of `CompleteLoweredFunctionSet`: a
 duplicate test title is a declaration refusal, not a lowering refusal, so the indices
 actually minted stay dense and a call graph keyed by index over them is exact. It
