@@ -138,18 +138,30 @@ pub(crate) enum LimitCause {
 }
 
 impl LimitCause {
-    /// Combine two limit causes for one provisional row or one annotation.
-    ///
-    /// A generation crossing dominates the instantiation bound because it is the
-    /// stricter fact: the instantiation bound refuses one divergent mint while a
-    /// generation crossing is terminal for the whole compilation. Two generation
-    /// kinds keep the first — each crossing's own provenance is already immediate,
-    /// so order carries no masking here.
+    /// The cause's rank in the severity order the join maximizes. Terminal causes
+    /// outrank continued ones — the whole compilation ending outranks one refused
+    /// operation — and among terminals the owner-routed minted-units cause leads,
+    /// so the signature owners' terminal can never be folded away; among the
+    /// continued causes the public generation bound outranks the instantiation
+    /// bound, the stricter of the two facts.
+    fn severity(self) -> u8 {
+        match self {
+            Self::Generation(GenerationKind::MintedUnits) => 3,
+            Self::Generation(GenerationKind::Work) => 2,
+            Self::Generation(GenerationKind::GenericParams) => 1,
+            Self::Instantiations => 0,
+        }
+    }
+
+    /// Combine two limit causes for one provisional row or one annotation: the
+    /// maximum of the severity order, so the fold is commutative and no
+    /// dependency or discovery order can mask a terminal cause behind a continued
+    /// one.
     pub(super) fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Generation(kind), _) => Self::Generation(kind),
-            (Self::Instantiations, Self::Generation(kind)) => Self::Generation(kind),
-            (Self::Instantiations, Self::Instantiations) => Self::Instantiations,
+        if other.severity() > self.severity() {
+            other
+        } else {
+            self
         }
     }
 }

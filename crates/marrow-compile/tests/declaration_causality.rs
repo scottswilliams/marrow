@@ -2578,3 +2578,38 @@ fn a_call_through_an_evicted_alias_parameter_steers_to_the_alias_cause() {
         "the use steers to the alias's own cause",
     );
 }
+
+/// A monomorphic signature refused across the generation bound retains the
+/// budget's own cause — not the instantiation limit's — and its uses steer under
+/// that same code, beside the budget's one located row.
+///
+/// The over-bound argument list hides inside a template body, so the crossing is
+/// only reachable through the delegated fill the parameter's annotation performs:
+/// the declaration compiles clean until `g` mints `Box<int>`, the fill meets the
+/// sixty-five-argument member, and the refused charge crosses with the
+/// generic-parameters kind. Erasing that kind into `check.instantiation_limit`
+/// is exactly the disagreement this pins against.
+#[test]
+fn a_signature_refused_across_the_generation_bound_steers_under_the_budget_code() {
+    let args = vec!["int"; 65].join(",");
+    let diagnostics = diagnostics(&format!(
+        "module main\n\nstruct Pair<A,B> {{\n    first: A\n    second: B\n}}\n\nstruct Box<T> {{\n    value: Pair<{args}>\n}}\n\nfn g(x: Box<int>): int {{\n    return 0\n}}\n\npub fn run(): int {{\n    return g(0)\n}}\n",
+    ));
+    assert_eq!(
+        rows(&diagnostics),
+        vec![
+            ("src/main.mw", "check.generation_limit", 17, 12),
+            ("src/main.mw", "check.generation_limit", 12, 9),
+        ],
+        "the use's steer at the call and the budget's one located row at the \
+         refused parameter annotation, both under the budget's own code: {:#?}",
+        messages(&diagnostics),
+    );
+    assert_eq!(
+        messages(&diagnostics)[0],
+        "`g` was declared, but its declaration was refused. A refused declaration \
+         keeps its name and binds no value, so this use cannot resolve. Correct \
+         the reported `check.generation_limit`.",
+        "the steer names the budget's code, not the instantiation limit's",
+    );
+}

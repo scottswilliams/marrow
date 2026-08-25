@@ -69,28 +69,34 @@ fn the_lattice_holds_in_all_nine_argument_combinations() {
     assert_eq!(two.join(one), gap);
 }
 
-/// The limit causes form their own small lattice under a joined `Limit`.
-///
-/// A generation crossing dominates the instantiation bound in either position —
-/// it is terminal for the whole compilation where the instantiation bound refuses
-/// one divergent mint — and between two generation kinds the first is kept: each
-/// crossing's provenance is already its own, so there is no masking for order to
-/// repair. Getting this fold wrong is how a signature owner would read a
-/// minted-units terminal as a continue, or a continue as a terminal.
+/// The limit causes form a total severity order under a joined `Limit`, and the
+/// fold is commutative over it: a terminal cause dominates a continued one from
+/// either side, so no dependency or discovery order can mask a minted-units
+/// terminal behind a generic-parameters refusal. Getting this fold wrong is how a
+/// signature owner would read a terminal as a continue, or a continue as a
+/// terminal.
 #[test]
-fn a_joined_limit_keeps_the_dominant_cause() {
-    let instantiations = ResolveRefusal::Limit(LimitCause::Instantiations);
-    let minted = ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::MintedUnits));
-    let params = ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::GenericParams));
+fn a_joined_limit_keeps_the_dominant_cause_from_either_side() {
+    let causes = [
+        ResolveRefusal::Limit(LimitCause::Instantiations),
+        ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::GenericParams)),
+        ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::Work)),
+        ResolveRefusal::Limit(LimitCause::Generation(GenerationKind::MintedUnits)),
+    ];
 
-    assert_eq!(instantiations.join(minted), minted);
-    assert_eq!(minted.join(instantiations), minted);
-    assert_eq!(instantiations.join(instantiations), instantiations);
-    assert_eq!(minted.join(params), minted);
-    assert_eq!(params.join(minted), params);
+    // The array is ordered by severity, so the expected join of any pair is the
+    // later element — asserted over every permutation of every pair, which is the
+    // commutativity pin.
+    for (low, weaker) in causes.iter().enumerate() {
+        for (high, stronger) in causes.iter().enumerate() {
+            let expected = if high >= low { *stronger } else { *weaker };
+            assert_eq!(weaker.join(*stronger), expected);
+            assert_eq!(stronger.join(*weaker), expected);
+        }
+    }
 
-    // A generation-crossing limit dominates the other refusal arms exactly as
-    // the instantiation limit does.
+    // A limit of any cause dominates the other refusal arms from either side.
+    let minted = causes[3];
     assert_eq!(minted.join(ResolveRefusal::Unsupported), minted);
     assert_eq!(ResolveRefusal::Unsupported.join(minted), minted);
 }
