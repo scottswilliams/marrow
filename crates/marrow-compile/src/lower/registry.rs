@@ -10,8 +10,8 @@ use crate::decl::{
     refuse_covered, refuse_first, refuse_row, repeated_type_param,
 };
 use crate::types::{
-    BodyKey, BuildError, CompilerSpellingId, GenerationKind, GenerationSite, GenericInvariant,
-    InternRefusal, LimitCause, ParamEnv, SpellingRefusal, narrow_function_index,
+    BodyKey, BuildError, GenerationKind, GenerationSite, GenericInvariant, InternRefusal,
+    LimitCause, ParamEnv, SpellingRefusal, narrow_function_index,
 };
 
 /// Whether a signature owner ran over every declaration or stopped at its own
@@ -227,6 +227,8 @@ impl FunctionRegistry {
                         params.push(ty);
                         prepared.push(PreparedParam {
                             keyed: keyed_marker(param),
+                            name_span: param.name_span,
+                            ty_span: param.ty.span(),
                             ty: PreparedAnnotation::Lowered { plan, lowered: ty },
                         });
                     }
@@ -291,10 +293,10 @@ impl FunctionRegistry {
                         Err(ResolveError::Invariant(invariant)) => return Err(invariant.into()),
                         Ok(ty) => (
                             RetType::Value(ty),
-                            PreparedReturn::Value(PreparedAnnotation::Lowered {
-                                plan,
-                                lowered: ty,
-                            }),
+                            PreparedReturn::Value {
+                                prepared: PreparedAnnotation::Lowered { plan, lowered: ty },
+                                span: annotation.span(),
+                            },
                         ),
                     }
                 }
@@ -570,7 +572,7 @@ fn refuse_annotation(
 /// minted-units terminal, and the kind travels on the refusal rather than being
 /// read back from the budget's first-crossing-sticky record.
 struct PreparedTemplate {
-    names: Vec<CompilerSpellingId>,
+    type_params: Vec<PreparedTypeParam>,
     params: Vec<PreparedParam>,
     ret: PreparedReturn,
 }
@@ -591,10 +593,20 @@ fn prepare_template(
     decl: &FunctionDecl,
     at: FileRef,
 ) -> Result<Option<PreparedTemplate>, BuildError> {
+    let mut type_params = Vec::with_capacity(decl.type_params.len());
     let mut names = Vec::with_capacity(decl.type_params.len());
     for param in &decl.type_params {
         match records.intern_spelling(at, param.name_span) {
-            Ok(name) => names.push(name),
+            Ok(name) => {
+                names.push(name);
+                type_params.push(PreparedTypeParam {
+                    name,
+                    constraint: param.constraint.map(TypeConstraint::from_syntax),
+                    name_span: param.name_span,
+                    constraint_span: param.constraint_span,
+                    span: param.span,
+                });
+            }
             Err(InternRefusal::Spelling(SpellingRefusal::Generation(_))) => return Ok(None),
             Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
                 return Err(BuildError::Invariant(GenericInvariant::Normalization));
@@ -607,16 +619,23 @@ fn prepare_template(
         .iter()
         .map(|param| PreparedParam {
             keyed: keyed_marker(param),
+            name_span: param.name_span,
+            ty_span: param.ty.span(),
             ty: judged(records, records.plan_annotation(&param.ty, env)),
         })
         .collect();
     let ret = match &decl.return_type {
         None => PreparedReturn::Unit,
-        Some(annotation) => {
-            PreparedReturn::Value(judged(records, records.plan_annotation(annotation, env)))
-        }
+        Some(annotation) => PreparedReturn::Value {
+            prepared: judged(records, records.plan_annotation(annotation, env)),
+            span: annotation.span(),
+        },
     };
-    Ok(Some(PreparedTemplate { names, params, ret }))
+    Ok(Some(PreparedTemplate {
+        type_params,
+        params,
+        ret,
+    }))
 }
 
 /// The dotted module name a multi-segment `::` prefix spells. A module path joins on
@@ -721,7 +740,11 @@ impl<'p> GenericRegistry<'p> {
             // The parameter list is copied into the template below; a declaration
             // wider than the bound is refused before that copy exists, and is
             // retained refused so its call sites steer rather than read as absent.
-            let occurrence = if generation
+            // Both Step-0 refusals run the refused-row sequence — the name's
+            // fresh-spelling compound, its span row, the no-slot refused row —
+            // exactly as an M annotation refusal does; a crossing inside that
+            // sequence is the owner's terminal, met before the ledger declares.
+            let step_zero = if generation
                 .check_generic_params(
                     decl.type_params.len(),
                     GenerationSite {
@@ -731,12 +754,33 @@ impl<'p> GenericRegistry<'p> {
                 )
                 .is_err()
             {
-                DeclarationOccurrence::Refused(match generation.take_crossing() {
+                Some(match generation.take_crossing() {
                     Some(row) => refuse_row(diagnostics, at, row),
                     None => refuse_covered(at, Code::CheckGenerationLimit.as_str()),
                 })
-            } else if let Some(row) = repeated_type_param(&declared.file, &decl.type_params) {
-                DeclarationOccurrence::Refused(refuse_row(diagnostics, at, row))
+            } else {
+                repeated_type_param(&declared.file, &decl.type_params)
+                    .map(|row| refuse_row(diagnostics, at, row))
+            };
+            let occurrence = if let Some(refusal) = step_zero {
+                match emit_refused_signature(
+                    records,
+                    &mut rows,
+                    declared.at,
+                    &declared.module,
+                    decl,
+                    refusal.code(),
+                ) {
+                    Ok(()) => {}
+                    Err(EmitStop::CrossedMintedUnits) => {
+                        outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                        break;
+                    }
+                    Err(EmitStop::Invariant) => {
+                        return Err(GenericInvariant::Normalization.into());
+                    }
+                }
+                DeclarationOccurrence::Refused(refusal)
             } else {
                 let Some(prepared) = prepare_template(records, decl, declared.at)? else {
                     // The located crossing row belongs to the generation budget and
@@ -762,7 +806,7 @@ impl<'p> GenericRegistry<'p> {
                     &declared.module,
                     declared.ordinal,
                     decl,
-                    &prepared.names,
+                    &prepared.type_params,
                     prepared.params,
                     prepared.ret,
                     OwnerSlot::Template {
