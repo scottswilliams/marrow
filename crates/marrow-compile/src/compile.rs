@@ -1300,13 +1300,15 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
 /// population that stopped early. The caller seals its own terminal, which is what
 /// keeps the collector's single `finish` where the outcome is built.
 ///
-/// The *decision* to stop is not made here. The type phase stops on the sticky
-/// crossed state because everything it owns has already run; a signature owner
-/// stops only on its own immediate minted-units outcome
-/// ([`SignatureOwnerOutcome`]), because the sticky record keeps the FIRST crossing
-/// and a compilation that refused-and-continued past a `GenericParams` or
-/// count/depth refusal must go on to its constants, proofs, and bodies rather than
-/// be stopped by history.
+/// The *decision* to stop is not made here, and no caller reads the sticky record
+/// for a class that record cannot answer for. The type phase stops on the sticky
+/// TERMINAL state, because everything it owns has already run when it is
+/// consulted; a signature owner stops only on its own immediate minted-units
+/// outcome ([`SignatureOwnerOutcome`]), because the terminal slot keeps the FIRST
+/// crossing and a later owner's crossing is its own. Neither reads the continued
+/// slot: a compilation that refused-and-continued past a `GenericParams` or
+/// count/depth refusal owes its constants, proofs, and bodies their diagnostics
+/// rather than being stopped by history.
 fn crossing_stage(
     records: &mut TypeRegistry<'_>,
     diagnostics: &mut DiagnosticCollector,
@@ -1318,16 +1320,20 @@ fn crossing_stage(
 
 /// The stage a crossed bound stops the type phase at, or `None` when none has been
 /// crossed. See [`crossing_stage`] for why this sticky-state check belongs to the
-/// type phase alone. The condition reads crossings of BOTH classes — a continued
-/// `GenericParams` crossing stops here too, because every owner the type phase
-/// runs has already run when this seam is consulted, and its ruled terminal check
-/// sits exactly here — while the downstream predicates read the terminal class
-/// alone.
+/// type phase alone.
+///
+/// The condition reads the TERMINAL class, exactly as every predicate after it
+/// does. A continued `GenericParams` crossing refuses its own declaration and
+/// leaves the constants, proofs, and bodies behind it owing their own diagnostics,
+/// so a seam that stopped on any crossing emptied them — and the type phase is
+/// where the generic struct and enum owners record that crossing, which is what
+/// made the continued class reachable here at all. Its located row needs no stop
+/// to be published: the merge at the end of body lowering is unconditional.
 fn generation_stop(
     records: &mut TypeRegistry<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Option<CompileStage> {
-    if !records.has_instantiation_limit() && !records.any_generation_crossing() {
+    if !records.has_instantiation_limit() && !records.has_generation_limit() {
         return None;
     }
     Some(crossing_stage(records, diagnostics))

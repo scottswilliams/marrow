@@ -607,6 +607,31 @@ const fence: int = run()
                 ),
             )],
         ),
+        // J4's and J6's crossings are met by the FUNCTION owner, which runs after
+        // the type phase's seam. The same bound crossed at the generic STRUCT owner
+        // is recorded inside the type phase, before that seam — the only place a
+        // continued crossing can reach it — so these two are what hold the seam to
+        // the crossing's class rather than to the fact that something crossed.
+        (
+            "J7-type-phase-generic-params-crossing-continues-to-later-phases".to_string(),
+            vec![(
+                "src/main.mw".to_string(),
+                format!(
+                    "module main\n\npub fn run(): int {{\n    return 0\n}}{}\n\nfn p<T>(x: T): Nope {{\n    return x\n}}\n\nfn q<T>(x: T): Nope {{\n    return x\n}}\n\nconst fence: int = run()\n",
+                    over_bound_declaration()
+                ),
+            )],
+        ),
+        (
+            "J8-type-phase-generic-params-crossing-continues-to-body-diagnostics".to_string(),
+            vec![(
+                "src/main.mw".to_string(),
+                format!(
+                    "module main\n\npub fn run(): int {{\n    return \"x\"\n}}{}\n",
+                    over_bound_declaration()
+                ),
+            )],
+        ),
     ]
 }
 
@@ -723,6 +748,7 @@ src/main.mw:8:12..276 check.generation_limit `Wide` was declared, but its declar
 \n\
 ## D7-over-bound-application-direct\n\
 src/main.mw:3:8..11 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/main.mw:7:15..279 check.generation_limit `Wide` was declared, but its declaration was refused. A refused declaration keeps its name and binds no value, so this use cannot resolve. Correct the `check.generation_limit` report at the declaration of `Wide`.\n\
 \n\
 ## D8-over-bound-application-with-refused-head\n\
 src/main.mw:4:12..278 check.unsupported this struct field type is not yet supported on the beta line\n\
@@ -843,6 +869,16 @@ src/main.mw:15:16..19 check.unsupported this return type is not yet supported on
 \n\
 ## J6-generic-params-crossing-continues-to-body-diagnostics\n\
 src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/main.mw:4:12..14 check.type found string where int is required\n\
+\n\
+## J7-type-phase-generic-params-crossing-continues-to-later-phases\n\
+src/main.mw:7:8..11 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/main.mw:19:20..24 check.unsupported a constant must be a scalar literal on the beta line\n\
+src/main.mw:11:16..19 check.unsupported this return type is not yet supported on the beta line\n\
+src/main.mw:15:16..19 check.unsupported this return type is not yet supported on the beta line\n\
+\n\
+## J8-type-phase-generic-params-crossing-continues-to-body-diagnostics\n\
+src/main.mw:7:8..11 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
 src/main.mw:4:12..14 check.type found string where int is required\n\
 \n\
 ";

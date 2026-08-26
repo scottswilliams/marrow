@@ -409,15 +409,6 @@ impl GenerationBudget {
         !matches!(*self.0.crossing.borrow(), CrossingState::Open)
     }
 
-    /// Whether any crossing of either class has been recorded. The type phase's
-    /// own seam stops on this — every owner that phase runs has already run when
-    /// it is consulted — while every downstream terminal predicate reads
-    /// [`Self::crossed`].
-    pub(crate) fn any_crossing_recorded(&self) -> bool {
-        !matches!(*self.0.crossing.borrow(), CrossingState::Open)
-            || !matches!(*self.0.continued.borrow(), CrossingState::Open)
-    }
-
     /// Which bound was crossed, if one was: the terminal slot's kind first, else
     /// the continued slot's.
     #[cfg(test)]
@@ -508,12 +499,6 @@ impl super::TypeRegistry<'_> {
     /// fence bodies — its declaration is refused and everything else still runs.
     pub(crate) fn has_generation_limit(&self) -> bool {
         self.generation.crossed()
-    }
-
-    /// Whether any crossing of either class has been recorded, for the type
-    /// phase's own seam.
-    pub(crate) fn any_generation_crossing(&self) -> bool {
-        self.generation.any_crossing_recorded()
     }
 
     /// Merge the one located crossing into the stage's live collector, exactly once.
@@ -763,7 +748,11 @@ mod tests {
             !budget.crossed(),
             "a continued crossing does not end the compilation"
         );
-        assert!(budget.any_crossing_recorded());
+        assert_eq!(
+            budget.crossed_kind(),
+            Some(GenerationKind::GenericParams),
+            "the continued slot holds it, and only the continued slot"
+        );
 
         assert!(
             budget
