@@ -704,9 +704,16 @@ mod signature_row_order {
     use crate::lower::{ModuleLedger, SignatureOwnerOutcome};
 
     /// The mixed fixture: an accepted monomorphic declaration, a refused one, a
-    /// retained template, and both Step-0 refusals — the over-bound parameter
-    /// list built rather than written so the bound stays tested if it moves, and
-    /// the repeated parameter name.
+    /// retained template, a template whose parameter and return name a refused
+    /// declaration, and both Step-0 refusals — the over-bound parameter list built
+    /// rather than written so the bound stays tested if it moves, and the repeated
+    /// parameter name.
+    ///
+    /// `Refused` is a template annotation whose named declaration settled refused,
+    /// and it has its own law: the payload and the whole-annotation span row, and
+    /// no shape. Without `Wrong` in the fixture the arm was never reached, and
+    /// deleting either half of what it emits left both artifacts byte-identical —
+    /// an oracle blind to exactly the arm it was extended to hold.
     fn source() -> String {
         let wide_params = (0..=64)
             .map(|index| format!("T{index}"))
@@ -715,9 +722,11 @@ mod signature_row_order {
         format!(
             "module main\n\n\
              struct S {{\n    v: int\n}}\n\n\
+             struct Wrong {{\n    v: Nope\n}}\n\n\
              fn mono(a: int, b: S): S {{\n    return b\n}}\n\n\
              fn bad(x: Nope): int {{\n    return 0\n}}\n\n\
              fn tmpl<T supports equality, U>(x: T, ys: List<U>, id: Id(^r)): T {{\n    return x\n}}\n\n\
+             fn refl<T>(x: Wrong, y: T): Wrong {{\n    return x\n}}\n\n\
              fn wide<{wide_params}>(x: T0): int {{\n    return x\n}}\n\n\
              fn dup<Tq, Tq>(x: int): int {{\n    return x\n}}\n"
         )
@@ -803,8 +812,9 @@ mod signature_row_order {
             .collect();
         assert_eq!(
             functions.len(),
-            5,
-            "two monomorphic declarations, one template, two Step-0 refusals",
+            6,
+            "two monomorphic declarations, two templates — one of them annotated \
+             with a refused declaration — and two Step-0 refusals",
         );
         let mut rows = SignatureRows::default();
         let mut draft = admitted(&mut draft_owner);
@@ -853,12 +863,12 @@ mod signature_row_order {
 
     /// Captured from the tree that introduced the trace and pinned; one event per
     /// line, program order.
-    const EMISSION_TRACE_ARTIFACT: &str = "Spelling(CompilerSpellingId(10))\nSpan(SpanRow(1))\nCommitted(Some(ShapeId(3)))\nSpan(SpanRow(2))\nParamRow(0)\nSpelling(CompilerSpellingId(11))\nSpan(SpanRow(4))\nCommitted(Some(ShapeId(4)))\nSpan(SpanRow(5))\nParamRow(1)\nCommitted(Some(ShapeId(4)))\nSpan(SpanRow(6))\nSpelling(CompilerSpellingId(12))\nSpan(SpanRow(8))\nSpan(SpanRow(9))\nSpan(SpanRow(10))\nFinalRow(0)\nSpelling(CompilerSpellingId(13))\nSpan(SpanRow(12))\nRefusedRow(0)\nSpan(SpanRow(14))\nSpan(SpanRow(15))\nSpan(SpanRow(16))\nTypeParamRow(0)\nSpan(SpanRow(17))\nSpan(SpanRow(18))\nTypeParamRow(1)\nSpelling(CompilerSpellingId(15))\nSpan(SpanRow(20))\nCommitted(Some(ShapeId(1)))\nSpan(SpanRow(21))\nParamRow(2)\nSpelling(CompilerSpellingId(16))\nSpan(SpanRow(23))\nCommitted(Some(ShapeId(5)))\nSpan(SpanRow(24))\nParamRow(3)\nSpelling(CompilerSpellingId(17))\nSpan(SpanRow(26))\nCommitted(Some(ShapeId(6)))\nSpan(SpanRow(28))\nParamRow(4)\nCommitted(Some(ShapeId(1)))\nSpan(SpanRow(29))\nSpelling(CompilerSpellingId(19))\nSpan(SpanRow(31))\nSpan(SpanRow(32))\nSpan(SpanRow(33))\nFinalRow(1)\nSpelling(CompilerSpellingId(20))\nSpan(SpanRow(35))\nRefusedRow(1)\nSpelling(CompilerSpellingId(21))\nSpan(SpanRow(37))\nRefusedRow(2)";
+    const EMISSION_TRACE_ARTIFACT: &str = "Spelling(CompilerSpellingId(10))\nSpan(SpanRow(1))\nCommitted(Some(ShapeId(3)))\nSpan(SpanRow(2))\nParamRow(0)\nSpelling(CompilerSpellingId(11))\nSpan(SpanRow(4))\nCommitted(Some(ShapeId(5)))\nSpan(SpanRow(5))\nParamRow(1)\nCommitted(Some(ShapeId(5)))\nSpan(SpanRow(6))\nSpelling(CompilerSpellingId(12))\nSpan(SpanRow(8))\nSpan(SpanRow(9))\nSpan(SpanRow(10))\nFinalRow(0)\nSpelling(CompilerSpellingId(13))\nSpan(SpanRow(12))\nRefusedRow(0)\nSpan(SpanRow(14))\nSpan(SpanRow(15))\nSpan(SpanRow(16))\nTypeParamRow(0)\nSpan(SpanRow(17))\nSpan(SpanRow(18))\nTypeParamRow(1)\nSpelling(CompilerSpellingId(15))\nSpan(SpanRow(20))\nCommitted(Some(ShapeId(1)))\nSpan(SpanRow(21))\nParamRow(2)\nSpelling(CompilerSpellingId(16))\nSpan(SpanRow(23))\nCommitted(Some(ShapeId(6)))\nSpan(SpanRow(24))\nParamRow(3)\nSpelling(CompilerSpellingId(17))\nSpan(SpanRow(26))\nCommitted(Some(ShapeId(7)))\nSpan(SpanRow(28))\nParamRow(4)\nCommitted(Some(ShapeId(1)))\nSpan(SpanRow(29))\nSpelling(CompilerSpellingId(19))\nSpan(SpanRow(31))\nSpan(SpanRow(32))\nSpan(SpanRow(33))\nFinalRow(1)\nSpan(SpanRow(34))\nSpan(SpanRow(35))\nTypeParamRow(2)\nSpelling(CompilerSpellingId(15))\nSpan(SpanRow(36))\nCommitted(None)\nSpan(SpanRow(37))\nParamRow(5)\nSpelling(CompilerSpellingId(20))\nSpan(SpanRow(39))\nCommitted(Some(ShapeId(1)))\nSpan(SpanRow(40))\nParamRow(6)\nCommitted(None)\nSpan(SpanRow(41))\nSpelling(CompilerSpellingId(21))\nSpan(SpanRow(43))\nSpan(SpanRow(44))\nSpan(SpanRow(45))\nFinalRow(2)\nSpelling(CompilerSpellingId(22))\nSpan(SpanRow(47))\nRefusedRow(1)\nSpelling(CompilerSpellingId(23))\nSpan(SpanRow(49))\nRefusedRow(2)";
 
     /// Captured from the tree that introduced the emission and pinned; a change to
     /// any id in any position is a change to a carrier payload, and is reviewed
     /// as one.
-    const ROW_ORDER_ARTIFACT: &str = "tp[0] TypeParamRow { name: CompilerSpellingId(3), name_span: SpanRow(14), constraint: Some(Equality), constraint_span: Some(SpanRow(15)), span: SpanRow(16) }\ntp[1] TypeParamRow { name: CompilerSpellingId(14), name_span: SpanRow(17), constraint: None, constraint_span: None, span: SpanRow(18) }\nparam[0] ParamRow { name: CompilerSpellingId(10), name_span: SpanRow(1), keyed: Plain, ty: Lowered { shape: ShapeId(3), lowered: Scalar { scalar: Int, optional: false }, span: SpanRow(2) } }\nparam[1] ParamRow { name: CompilerSpellingId(11), name_span: SpanRow(4), keyed: Plain, ty: Lowered { shape: ShapeId(4), lowered: Struct { ty: TypeId(0), optional: false }, span: SpanRow(5) } }\nparam[2] ParamRow { name: CompilerSpellingId(15), name_span: SpanRow(20), keyed: Plain, ty: Abstract { shape: ShapeId(1), span: SpanRow(21) } }\nparam[3] ParamRow { name: CompilerSpellingId(16), name_span: SpanRow(23), keyed: Plain, ty: Abstract { shape: ShapeId(5), span: SpanRow(24) } }\nparam[4] ParamRow { name: CompilerSpellingId(17), name_span: SpanRow(26), keyed: Plain, ty: Abstract { shape: ShapeId(6), span: SpanRow(28) } }\nsig[0] SignatureRow { name: CompilerSpellingId(12), module: \"main\", owner: Monomorphic { slot: 0 }, public: false, file: FileRef(0), ordinal: 1, name_span: SpanRow(8), header_span: SpanRow(9), decl_range: SpanRow(10), decl_start_byte: 38, ret: Value(Lowered { shape: ShapeId(4), lowered: Struct { ty: TypeId(0), optional: false }, span: SpanRow(6) }), type_params: RowRun { base: 0, len: 0 }, params: RowRun { base: 0, len: 2 } }\nsig[1] SignatureRow { name: CompilerSpellingId(19), module: \"main\", owner: Template { slot: 0, display: \"fn tmpl<T, U>(T, List<U>, Id(^r)): T\" }, public: false, file: FileRef(0), ordinal: 3, name_span: SpanRow(31), header_span: SpanRow(32), decl_range: SpanRow(33), decl_start_byte: 120, ret: Value(Abstract { shape: ShapeId(1), span: SpanRow(29) }), type_params: RowRun { base: 0, len: 2 }, params: RowRun { base: 2, len: 3 } }\nrefused[0] RefusedSignatureRow { module: \"main\", name: CompilerSpellingId(13), at: FileRef(0), name_span: SpanRow(12), cause: \"check.unsupported\" }\nrefused[1] RefusedSignatureRow { module: \"main\", name: CompilerSpellingId(20), at: FileRef(0), name_span: SpanRow(35), cause: \"check.generation_limit\" }\nrefused[2] RefusedSignatureRow { module: \"main\", name: CompilerSpellingId(21), at: FileRef(0), name_span: SpanRow(37), cause: \"check.name_conflict\" }\n";
+    const ROW_ORDER_ARTIFACT: &str = "tp[0] TypeParamRow { name: CompilerSpellingId(3), name_span: SpanRow(14), constraint: Some(Equality), constraint_span: Some(SpanRow(15)), span: SpanRow(16) }\ntp[1] TypeParamRow { name: CompilerSpellingId(14), name_span: SpanRow(17), constraint: None, constraint_span: None, span: SpanRow(18) }\ntp[2] TypeParamRow { name: CompilerSpellingId(3), name_span: SpanRow(34), constraint: None, constraint_span: None, span: SpanRow(35) }\nparam[0] ParamRow { name: CompilerSpellingId(10), name_span: SpanRow(1), keyed: Plain, ty: Lowered { shape: ShapeId(3), lowered: Scalar { scalar: Int, optional: false }, span: SpanRow(2) } }\nparam[1] ParamRow { name: CompilerSpellingId(11), name_span: SpanRow(4), keyed: Plain, ty: Lowered { shape: ShapeId(5), lowered: Struct { ty: TypeId(0), optional: false }, span: SpanRow(5) } }\nparam[2] ParamRow { name: CompilerSpellingId(15), name_span: SpanRow(20), keyed: Plain, ty: Abstract { shape: ShapeId(1), span: SpanRow(21) } }\nparam[3] ParamRow { name: CompilerSpellingId(16), name_span: SpanRow(23), keyed: Plain, ty: Abstract { shape: ShapeId(6), span: SpanRow(24) } }\nparam[4] ParamRow { name: CompilerSpellingId(17), name_span: SpanRow(26), keyed: Plain, ty: Abstract { shape: ShapeId(7), span: SpanRow(28) } }\nparam[5] ParamRow { name: CompilerSpellingId(15), name_span: SpanRow(36), keyed: Plain, ty: Refused { refused: [DeclarationRefusalId { namespace: NamedType, index: 0 }], span: SpanRow(37) } }\nparam[6] ParamRow { name: CompilerSpellingId(20), name_span: SpanRow(39), keyed: Plain, ty: Abstract { shape: ShapeId(1), span: SpanRow(40) } }\nsig[0] SignatureRow { name: CompilerSpellingId(12), module: \"main\", owner: Monomorphic { slot: 0 }, public: false, file: FileRef(0), ordinal: 2, name_span: SpanRow(8), header_span: SpanRow(9), decl_range: SpanRow(10), decl_start_byte: 68, ret: Value(Lowered { shape: ShapeId(5), lowered: Struct { ty: TypeId(0), optional: false }, span: SpanRow(6) }), type_params: RowRun { base: 0, len: 0 }, params: RowRun { base: 0, len: 2 } }\nsig[1] SignatureRow { name: CompilerSpellingId(19), module: \"main\", owner: Template { slot: 0, display: \"fn tmpl<T, U>(T, List<U>, Id(^r)): T\" }, public: false, file: FileRef(0), ordinal: 4, name_span: SpanRow(31), header_span: SpanRow(32), decl_range: SpanRow(33), decl_start_byte: 150, ret: Value(Abstract { shape: ShapeId(1), span: SpanRow(29) }), type_params: RowRun { base: 0, len: 2 }, params: RowRun { base: 2, len: 3 } }\nsig[2] SignatureRow { name: CompilerSpellingId(21), module: \"main\", owner: Template { slot: 1, display: \"fn refl<T>(Wrong, T): Wrong\" }, public: false, file: FileRef(0), ordinal: 5, name_span: SpanRow(43), header_span: SpanRow(44), decl_range: SpanRow(45), decl_start_byte: 234, ret: Value(Refused { refused: [DeclarationRefusalId { namespace: NamedType, index: 0 }], span: SpanRow(41) }), type_params: RowRun { base: 2, len: 1 }, params: RowRun { base: 5, len: 2 } }\nrefused[0] RefusedSignatureRow { module: \"main\", name: CompilerSpellingId(13), at: FileRef(0), name_span: SpanRow(12), cause: \"check.unsupported\" }\nrefused[1] RefusedSignatureRow { module: \"main\", name: CompilerSpellingId(22), at: FileRef(0), name_span: SpanRow(47), cause: \"check.generation_limit\" }\nrefused[2] RefusedSignatureRow { module: \"main\", name: CompilerSpellingId(23), at: FileRef(0), name_span: SpanRow(49), cause: \"check.name_conflict\" }\n";
 }
 
 /// The replay guard's own red: prepared facts that disagree with the declaration
@@ -875,17 +885,21 @@ mod replay_guard {
     #[test]
     fn the_emission_refuses_prepared_facts_that_disagree_with_the_declaration() {
         let identity = crate::test_main_file_identity();
-        let source = "module main\n\nfn f(a: int, b: int): int {\n    return a\n}\n";
+        let source = "module main\n\nfn f(a: int, b: int): int {\n    return a\n}\n\n\
+                      fn t<T>(x: T): T {\n    return x\n}\n";
         let parsed = parse_source(source);
-        let decl = parsed
+        let functions: Vec<_> = parsed
             .file
             .declarations
             .iter()
-            .find_map(|declaration| match declaration {
+            .filter_map(|declaration| match declaration {
                 Declaration::Function(decl) => Some(decl),
                 _ => None,
             })
-            .expect("the fixture declares one function");
+            .collect();
+        let [decl, template] = functions[..] else {
+            panic!("the fixture declares the monomorphic function and the template");
+        };
         let mut draft_owner = marrow_image::ImageDraft::new();
         let mut draft = admitted(&mut draft_owner);
         let mut diagnostics = DiagnosticCollector::new();
@@ -904,75 +918,136 @@ mod replay_guard {
         .expect("the fixture registry builds");
         let mut rows = SignatureRows::default();
 
-        // One prepared parameter against two declared: the cardinality guard.
-        let short = vec![PreparedParam {
-            keyed: KeyedMarker::Plain,
-            name_span: decl.params[0].name_span,
-            ty_span: decl.params[0].ty.span(),
-            ty: PreparedAnnotation::Abstract {
-                plan: records
-                    .plan_annotation(&decl.params[0].ty, crate::types::ParamEnv::default()),
-            },
-        }];
-        assert!(matches!(
-            emit_signature(
-                &records,
-                &mut rows,
-                FileRef::admitted(0),
-                "main",
-                0,
-                decl,
-                &[],
-                short,
-                PreparedReturn::Value {
-                    prepared: PreparedAnnotation::Abstract {
-                        plan: records.plan_annotation(
-                            decl.return_type.as_ref().expect("a return is written"),
-                            crate::types::ParamEnv::default(),
-                        ),
-                    },
-                    span: decl
-                        .return_type
-                        .as_ref()
-                        .expect("a return is written")
-                        .span(),
-                },
-                OwnerSlot::Monomorphic { slot: 0 },
-            ),
-            Err(EmitStop::Invariant)
-        ));
-
-        // A unit return against a written return annotation: the arm guard.
-        let full: Vec<PreparedParam> = decl
-            .params
-            .iter()
-            .map(|param| PreparedParam {
+        let ((), events) = capture_emission(|| {
+            // One prepared parameter against two declared: the parameter-cardinality
+            // guard.
+            let short = vec![PreparedParam {
                 keyed: KeyedMarker::Plain,
-                name_span: param.name_span,
-                ty_span: param.ty.span(),
+                name_span: decl.params[0].name_span,
+                ty_span: decl.params[0].ty.span(),
                 ty: PreparedAnnotation::Abstract {
-                    plan: records.plan_annotation(&param.ty, crate::types::ParamEnv::default()),
+                    plan: records
+                        .plan_annotation(&decl.params[0].ty, crate::types::ParamEnv::default()),
                 },
-            })
-            .collect();
-        assert!(matches!(
-            emit_signature(
-                &records,
-                &mut rows,
-                FileRef::admitted(0),
-                "main",
-                0,
-                decl,
-                &[],
-                full,
-                PreparedReturn::Unit,
-                OwnerSlot::Monomorphic { slot: 0 },
-            ),
-            Err(EmitStop::Invariant)
-        ));
+            }];
+            assert!(matches!(
+                emit_signature(
+                    &records,
+                    &mut rows,
+                    FileRef::admitted(0),
+                    "main",
+                    0,
+                    decl,
+                    &[],
+                    short,
+                    PreparedReturn::Value {
+                        prepared: PreparedAnnotation::Abstract {
+                            plan: records.plan_annotation(
+                                decl.return_type.as_ref().expect("a return is written"),
+                                crate::types::ParamEnv::default(),
+                            ),
+                        },
+                        span: decl
+                            .return_type
+                            .as_ref()
+                            .expect("a return is written")
+                            .span(),
+                    },
+                    OwnerSlot::Monomorphic { slot: 0 },
+                ),
+                Err(EmitStop::Invariant)
+            ));
 
-        // Nothing was appended by either refusal.
+            // A unit return against a written return annotation: the arm guard.
+            let full: Vec<PreparedParam> = decl
+                .params
+                .iter()
+                .map(|param| PreparedParam {
+                    keyed: KeyedMarker::Plain,
+                    name_span: param.name_span,
+                    ty_span: param.ty.span(),
+                    ty: PreparedAnnotation::Abstract {
+                        plan: records.plan_annotation(&param.ty, crate::types::ParamEnv::default()),
+                    },
+                })
+                .collect();
+            assert!(matches!(
+                emit_signature(
+                    &records,
+                    &mut rows,
+                    FileRef::admitted(0),
+                    "main",
+                    0,
+                    decl,
+                    &[],
+                    full,
+                    PreparedReturn::Unit,
+                    OwnerSlot::Monomorphic { slot: 0 },
+                ),
+                Err(EmitStop::Invariant)
+            ));
+
+            // No prepared type parameter against one declared: the type-parameter
+            // guard, which the monomorphic fixture alone cannot falsify — it declares
+            // none, so `0 != 0` held in every arm and deleting the disjunct changed
+            // nothing. It is load-bearing: Step 1 stamps the prepared count onto the
+            // final row's type-parameter run, so a replay preparing a different count
+            // describes another declaration's carrier rows.
+            let one: Vec<PreparedParam> = template
+                .params
+                .iter()
+                .map(|param| PreparedParam {
+                    keyed: KeyedMarker::Plain,
+                    name_span: param.name_span,
+                    ty_span: param.ty.span(),
+                    ty: PreparedAnnotation::Abstract {
+                        plan: records.plan_annotation(&param.ty, crate::types::ParamEnv::default()),
+                    },
+                })
+                .collect();
+            assert!(matches!(
+                emit_signature(
+                    &records,
+                    &mut rows,
+                    FileRef::admitted(0),
+                    "main",
+                    1,
+                    template,
+                    &[],
+                    one,
+                    PreparedReturn::Value {
+                        prepared: PreparedAnnotation::Abstract {
+                            plan: records.plan_annotation(
+                                template.return_type.as_ref().expect("a return is written"),
+                                crate::types::ParamEnv::default(),
+                            ),
+                        },
+                        span: template
+                            .return_type
+                            .as_ref()
+                            .expect("a return is written")
+                            .span(),
+                    },
+                    OwnerSlot::Template {
+                        slot: 0,
+                        display: generic_signature_display(template),
+                    },
+                ),
+                Err(EmitStop::Invariant)
+            ));
+        });
+
+        // Nothing appended, anywhere: the trace observes every table the emission
+        // writes — spellings, span rows, committed annotations, carrier rows,
+        // refused rows, and final rows — where two table lengths observed two.
+        assert_eq!(
+            events.len(),
+            0,
+            "a guard that refuses before the first append leaves no event: {events:?}",
+        );
+        assert_eq!(rows.type_params.len(), 0);
         assert_eq!(rows.params.len(), 0);
         assert_eq!(rows.rows.len(), 0);
+        assert_eq!(rows.refused.len(), 0);
     }
 }
