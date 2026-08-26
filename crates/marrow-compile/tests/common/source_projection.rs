@@ -231,14 +231,35 @@ pub fn is_test_only_file(path: &Path) -> bool {
 /// `#[cfg(test)]`: that marker also spells a test-only `use`, after which thousands of
 /// lines of production code follow, and truncating there leaves the whole tail unexamined.
 pub fn last_production_item(source: &str) -> Option<String> {
-    without_cfg_test_items(source)
+    last_code_line(&without_cfg_test_items(source))
+}
+
+/// The last line of `scanned` that carries an identifier and no literal or comment.
+///
+/// A sentinel at or after the final closing delimiter of the last item's BODY. The
+/// predecessor of this function returned the last item's opening HEADER, which sits
+/// before that body — usually hundreds of lines before the end of the file — so a
+/// blanking runaway beginning anywhere inside it left the sentinel standing and the
+/// guard green over an erased tail. Lines carrying a string, a comment, or a char
+/// literal are excluded so the sentinel is text the projection must reproduce byte
+/// for byte.
+///
+/// `scanned` is the source already narrowed to the region the caller's own scans
+/// read: the cfg-test-blanked text for a production file, and the whole source for a
+/// test-only file, which `occurrences` reads in full.
+pub fn last_code_line(scanned: &str) -> Option<String> {
+    scanned
         .lines()
         .filter(|line| {
-            line.starts_with(|first: char| first.is_ascii_alphabetic())
-                && line.ends_with('{')
-                && !line.contains('"')
+            !line.contains('"')
                 && !line.contains("//")
                 && !contains_char_literal(line)
+                && line
+                    .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                    .any(|word| {
+                        word.len() >= 3
+                            && word.starts_with(|first: char| first.is_ascii_alphabetic())
+                    })
         })
         .next_back()
         .map(str::to_string)

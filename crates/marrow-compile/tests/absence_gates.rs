@@ -14,8 +14,7 @@ use source_projection::{is_ident_byte, is_test_only_file, production_code, witho
 mod readers;
 use readers::{
     declaration_drop_sites, occurrences, production_code_of, production_code_of_module,
-    production_occurrences, propagating_callees, scanned_lines, shared_receiver_mutators,
-    src_files, src_relative,
+    production_occurrences, propagating_callees, shared_receiver_mutators, src_files, src_relative,
 };
 
 /// A5: no collection of un-absorbed `ParsedSource` values can exist because the
@@ -52,51 +51,218 @@ fn no_mutable_source_diagnostic_vector_exists() {
 /// so the property above had no enforcement artifact at all.
 #[test]
 fn no_raw_source_diagnostic_vector_extend_exists() {
-    let mut found: Vec<(PathBuf, usize)> = Vec::new();
-    for receiver in DIAGNOSTIC_SINK_RECEIVERS {
-        found.extend(occurrences(&format!("{receiver}.extend(")));
-    }
-    found.extend(occurrences("impl Extend<SourceDiagnostic"));
-    found.extend(occurrences("Extend<SourceDiagnostic> for"));
-    assert!(
-        found.is_empty(),
-        "a diagnostic sink gained a raw-vector merge; syntax terminals enter through          `absorb_syntax` and finished terminals through `absorb`: {found:?}"
-    );
-}
-
-/// The receivers a raw merge would be written against, named once for the scan and
-/// its probe.
-const DIAGNOSTIC_SINK_RECEIVERS: [&str; 3] = ["diagnostics", "collector", "self.diagnostics"];
-
-/// The plant probe for the scan above: each shape it forbids is a shape this crate's
-/// projection can actually see. A needle that cannot match passes on every tree, and
-/// nothing else in the suite notices.
-#[test]
-fn the_raw_vector_merge_scan_can_see_the_shapes_it_forbids() {
-    let planted = "\nfn plant() {\n    diagnostics.extend(other);\n}\nimpl Extend<SourceDiagnostic> for Sink {}\n";
-    for needle in ["diagnostics.extend(", "impl Extend<SourceDiagnostic"] {
-        assert_eq!(
-            scanned_lines(planted, needle).len(),
-            1,
-            "the scan must see `{needle}` in code, or the absence it reports is blindness",
-        );
-    }
-    assert!(
-        scanned_lines("// diagnostics.extend(other);\n", "diagnostics.extend(").is_empty(),
-        "and must not see it in prose",
-    );
-}
-
-/// The generic instantiation-limit row is the sole one-row retention exception
-/// outside a collector or final output: exactly one `Pending(SourceDiagnostic)`
-/// state exists.
-#[test]
-fn the_one_row_exception_is_declared_exactly_once() {
-    let found = occurrences("Pending(SourceDiagnostic)");
+    // The collector's own surface, censused. Scanning CALL SITES by receiver
+    // spelling asked the wrong question: an inherent `extend` reached through any
+    // binding this list does not name — `sink.extend(rows)`, or a receiver written
+    // across two lines — is the same raw merge and matched none of the spellings.
+    // A method the collector does not have cannot be called by any spelling.
+    let methods = collector_methods();
     assert_eq!(
-        found.len(),
-        1,
-        "exactly one one-row exception may exist: {found:?}"
+        methods,
+        vec![
+            "new",
+            "push",
+            "absorb",
+            "absorb_syntax",
+            "finish",
+            "admit",
+            "absorb_limited",
+        ],
+        "the collector's method surface changed; syntax terminals enter through \
+         `absorb_syntax` and finished terminals through `absorb`, and a merge that \
+         takes a raw vector is the shape this gate deletes"
+    );
+    let traits = occurrences("Extend<SourceDiagnostic");
+    assert!(
+        traits.is_empty(),
+        "a diagnostic sink gained the `Extend` trait, which is a raw-vector merge \
+         written through the trait door instead of an inherent one: {traits:?}"
+    );
+}
+
+/// The method names declared in the one `impl DiagnosticCollector` block, in
+/// declaration order.
+fn collector_methods() -> Vec<String> {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("diag.rs"),
+    )
+    .expect("read the collector owner");
+    let code = production_code(&source);
+    let at = code
+        .find("impl DiagnosticCollector {")
+        .expect("the collector's inherent block is declared, so this census has a subject");
+    balanced_block(&code[at..])
+        .lines()
+        .filter_map(declared_method_name)
+        .collect()
+}
+
+/// The name a line declares as a method, if it declares one.
+fn declared_method_name(line: &str) -> Option<String> {
+    let text = line.trim();
+    let rest = text
+        .strip_prefix("pub(crate) fn ")
+        .or_else(|| text.strip_prefix("pub fn "))
+        .or_else(|| text.strip_prefix("fn "))?;
+    let end = rest
+        .find(|character: char| !is_ident_byte(character as u8))
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
+/// The text between the first `{` in `code` and the `}` that closes it.
+fn balanced_block(code: &str) -> &str {
+    let bytes = code.as_bytes();
+    let open = code.find('{').expect("a block opens");
+    let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &code[open + 1..index];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the block does not close");
+}
+
+/// The plant probe for the surface census: an inherent `extend` added to the block
+/// is seen however its receiver is later spelled, and a nested block does not end
+/// the census early.
+#[test]
+fn the_surface_census_sees_an_added_merge_whatever_calls_it() {
+    let planted = "impl DiagnosticCollector {\n    pub(crate) fn push(&mut self) {\n        if true {\n            return;\n        }\n    }\n    fn extend(&mut self, rows: Vec<SourceDiagnostic>) {}\n}\n";
+    let names: Vec<String> = balanced_block(planted)
+        .lines()
+        .filter_map(declared_method_name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["push".to_string(), "extend".to_string()],
+        "the census reads past a nested block and sees the added merge",
+    );
+}
+
+/// Every declaration that retains a diagnostic row is enumerated here WITH what
+/// drains it.
+///
+/// The scan matches the SHAPE — a variant declaration whose payload list carries the
+/// row type — rather than one spelling of it. Spelling `Pending(SourceDiagnostic)`
+/// saw the instantiation limit's slot and was blind to the generation budget's,
+/// which is a two-field variant holding the same row across the same distance; the
+/// gate reported "exactly one" while eight declarations and three live cross-owner
+/// slots existed. Keyed on the declaration text rather than a line number, so the
+/// list survives the files around it moving.
+///
+/// Two are the collector's own row sources, and two are terminals a stage hands its
+/// caller — both outside the class this gate bounds. Two hold a row from its
+/// construction to the caller that pushes it at the same site. The last two are the
+/// class that matters: a located row held across whole later owners.
+#[test]
+fn every_row_retaining_declaration_is_enumerated_with_its_drain() {
+    let found: Vec<(String, String)> = row_retaining_variants()
+        .into_iter()
+        .map(|(path, _, text)| (src_relative(&path), text))
+        .collect();
+    let expected = [
+        // The compile failure terminal, and a phase stop's staged terminal: final
+        // outputs, drained by the caller that receives them.
+        ("compile.rs", "Diagnostics(NonEmptySourceDiagnostics),"),
+        ("compile.rs", "Diagnostics(Vec<SourceDiagnostic>),"),
+        // The collector's own row sources, drained by its `admit`.
+        ("diag.rs", "One(SourceDiagnostic),"),
+        ("diag.rs", "Many(Vec<SourceDiagnostic>),"),
+        // A key-scalar refusal's own row and a member refusal's own row: each is
+        // built and pushed at one site, so neither outlives its caller.
+        ("durable.rs", "Row(Box<SourceDiagnostic>),"),
+        ("types/build.rs", "Row(SourceDiagnostic),"),
+        // The two that are held ACROSS owners. The budget's located crossing lives
+        // in two slots — the terminal class and the continued class — drained by
+        // `take_located` for the crossing that located it and by
+        // `merge_generation_crossing` for whatever is still pending at a publishing
+        // seam. The instantiation limit's located row is drained by
+        // `take_generic_diagnostics` at the stage that reports.
+        (
+            "types/generation.rs",
+            "Pending(GenerationKind, SourceDiagnostic),",
+        ),
+        ("types/mod.rs", "Pending(SourceDiagnostic),"),
+    ];
+    let expected: Vec<(String, String)> = expected
+        .into_iter()
+        .map(|(file, text)| (file.to_string(), text.to_string()))
+        .collect();
+    assert_eq!(
+        found, expected,
+        "a new declaration retaining a diagnostic row must be enumerated above with \
+         what drains it, and added here deliberately",
+    );
+}
+
+/// Every variant declaration in production code whose payload list retains a
+/// `SourceDiagnostic`, as `(file, line, the declaration)`.
+///
+/// A variant declaration, not a construction: a construction spells the enum's path
+/// with `::`, and the payload of a match arm is a binding rather than a retention.
+fn row_retaining_variants() -> Vec<(PathBuf, usize, String)> {
+    let mut found = Vec::new();
+    for path in src_files() {
+        if is_test_only_file(&path) {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read source file");
+        for (index, line) in production_code(&source).lines().enumerate() {
+            let text = line.trim();
+            let Some(open) = text.find('(') else { continue };
+            let name = &text[..open];
+            if name.is_empty()
+                || !name.starts_with(|first: char| first.is_ascii_uppercase())
+                || !name.bytes().all(is_ident_byte)
+                || !text.contains("SourceDiagnostic")
+                || text.contains("::")
+            {
+                continue;
+            }
+            found.push((path.clone(), index + 1, text.to_string()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The plant probe for the retention scan: it sees a one-field variant and a
+/// two-field one, and does not mistake a construction or a match arm for either.
+#[test]
+fn the_retention_scan_sees_every_payload_shape() {
+    let planted = "\nenum Slot {\n    Held(SourceDiagnostic),\n    Kept(GenerationKind, SourceDiagnostic),\n    Open,\n}\n";
+    let shapes: Vec<&str> = planted
+        .lines()
+        .map(str::trim)
+        .filter(|text| {
+            text.find('(').is_some_and(|open| {
+                let name = &text[..open];
+                !name.is_empty()
+                    && name.starts_with(|first: char| first.is_ascii_uppercase())
+                    && name.bytes().all(is_ident_byte)
+                    && text.contains("SourceDiagnostic")
+                    && !text.contains("::")
+            })
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        vec![
+            "Held(SourceDiagnostic),",
+            "Kept(GenerationKind, SourceDiagnostic),",
+        ],
+        "both payload shapes are retentions; spelling one of them is how the second \
+         went uncounted",
     );
 }
 
@@ -187,22 +353,80 @@ fn source_diagnostic_fields_stay_private() {
 /// forbidden name written in a comment.
 #[test]
 fn the_collector_is_concrete_not_generic() {
-    let mut declared = false;
+    let mut declarations: Vec<(String, bool)> = Vec::new();
     for path in src_files() {
         let source = fs::read_to_string(&path).expect("read source file");
-        let code = without_literals(&source);
-        declared |= code.contains("struct DiagnosticCollector");
-        for forbidden in ["DiagnosticCollector<", "BoundedDiagnosticCounter"] {
-            assert!(
-                !code.contains(forbidden),
-                "{} declares a generic collector shape: `{forbidden}`",
-                path.display()
-            );
+        // Production code, not every declaration the sources name: read through the
+        // literal-blanked projection alone, a `#[cfg(test)]` decoy satisfied the
+        // live subject, so the "if it was renamed, update this scan" guard kept
+        // passing over a production tree that no longer had the type.
+        let code = production_code(&source);
+        for generic in struct_declarations(&code, "DiagnosticCollector") {
+            declarations.push((src_relative(&path), generic));
         }
+        assert!(
+            !code.contains("BoundedDiagnosticCounter"),
+            "{} names the retired generic counter family",
+            path.display()
+        );
     }
+    assert_eq!(
+        declarations,
+        vec![("diag.rs".to_string(), false)],
+        "the collector is declared exactly once in production code, and concretely: \
+         a generic parameter list on it is the shape this gate deletes"
+    );
+}
+
+/// For every production declaration of `struct <name>`, whether a generic parameter
+/// list follows the name.
+///
+/// The tokens after the name are read through the projection, whose comments are
+/// blanked to spaces, so `struct DiagnosticCollector /* gap */ <T>` reads as the
+/// generic declaration it is. A substring test for `DiagnosticCollector<` sees the
+/// name and the `<` as non-adjacent and calls it concrete.
+fn struct_declarations(code: &str, name: &str) -> Vec<bool> {
+    let needle = format!("struct {name}");
+    code.match_indices(&needle)
+        .filter(|(at, _)| {
+            code.as_bytes()
+                .get(at + needle.len())
+                .is_none_or(|byte| !is_ident_byte(*byte))
+        })
+        .map(|(at, _)| code[at + needle.len()..].trim_start().starts_with('<'))
+        .collect()
+}
+
+/// The plant probe for the declaration reader, in both directions: a generic
+/// parameter list separated from the name by a comment is generic, and a longer
+/// name that merely starts with the same text is not this declaration at all.
+#[test]
+fn the_struct_declaration_reader_sees_a_separated_generic_list() {
+    let separated = production_code("struct DiagnosticCollector /* gap */ <T> {}\n");
+    assert_eq!(
+        struct_declarations(&separated, "DiagnosticCollector"),
+        vec![true],
+        "a comment between the name and its generic list does not make it concrete",
+    );
+    assert_eq!(
+        struct_declarations("struct DiagnosticCollector {}\n", "DiagnosticCollector"),
+        vec![false],
+        "and the concrete declaration reads as concrete",
+    );
     assert!(
-        declared,
-        "expected the concrete collector; if it was renamed, update this scan"
+        struct_declarations(
+            "struct DiagnosticCollectorState<T> {}\n",
+            "DiagnosticCollector"
+        )
+        .is_empty(),
+        "a longer name is a different declaration",
+    );
+    let test_only = production_code("#[cfg(test)]\nstruct DiagnosticCollector;\n");
+    assert!(
+        struct_declarations(&test_only, "DiagnosticCollector").is_empty(),
+        "a test-only declaration is not the production subject: satisfying the live \
+         subject with one is how the rename guard kept passing over a production \
+         tree that no longer had the type",
     );
 }
 
@@ -813,9 +1037,13 @@ fn the_deletion_scan_reads_production_code_and_only_production_code() {
 #[test]
 fn every_covered_refusal_names_its_covering_report() {
     let calls = production_occurrences("refuse_covered(");
-    let sites: Vec<(String, usize)> = calls
+    let sites: Vec<(String, String)> = calls
         .iter()
-        .map(|(path, line)| (src_relative(path), *line))
+        .map(|(path, line)| {
+            let source = fs::read_to_string(path).expect("read source file");
+            let code = production_code(&source);
+            (src_relative(path), covered_refusal_cause(&code, *line))
+        })
         .collect();
     // The definition, the two durable classes that use it — a repeated project-wide
     // identity anchor, reported by the first store to reach it, and a durable value
@@ -838,24 +1066,103 @@ fn every_covered_refusal_names_its_covering_report() {
     // spelling row the generation budget refuses. The budget's one located row is
     // taken by the first crossing in the pass and reported through `refuse_row`;
     // every later crossing names that report, exactly as the two arms above do.
-    let allowed = [
-        "decl.rs",
-        "durable.rs",
-        "durable.rs",
-        "lower/registry.rs",
-        "lower/registry.rs",
-        "types/build.rs",
-        "types/build.rs",
-        "types/build.rs",
-        "types/build.rs",
-        "types/build.rs",
-    ];
-    let names: Vec<&str> = sites.iter().map(|(name, _)| name.as_str()).collect();
+    let allowed: Vec<(String, String)> = COVERED_REFUSAL_SITES
+        .into_iter()
+        .map(|(file, cause)| (file.to_string(), cause.to_string()))
+        .collect();
     assert_eq!(
-        names, allowed,
+        sites, allowed,
         "a new `refuse_covered` call site must name the pass that reports its cause \
-         and be added here deliberately: {sites:?}"
+         and be added here deliberately"
     );
+}
+
+/// Each allowlisted site paired with the cause expression it passes.
+///
+/// The cause expression is what names the covering pass, so keying the allowlist on
+/// it is what makes the naming checkable. Keyed on file names alone, the naming
+/// lived entirely in the prose beside an assertion that could not see it, and
+/// re-pointing a site at a different covering pass left that prose describing the
+/// pass the site no longer names — which is exactly what happened to the two member
+/// owners when they stopped hardcoding the instantiation limit.
+const COVERED_REFUSAL_SITES: [(&str, &str); 10] = [
+    // The constructor itself.
+    ("decl.rs", "at: DeclarationSite<'_>, code: &'static str"),
+    // A repeated project-wide identity anchor, reported by the first store to reach
+    // it; and a durable value cycle, reported by `types::reject_value_cycles` after
+    // lowering.
+    ("durable.rs", "at, Code::CheckDurableIdentity.as_str()"),
+    ("durable.rs", "at, Code::CheckRecursion.as_str()"),
+    // A signature whose annotation names a cause an earlier use already steered to,
+    // or a crossed bound: the refusal channel carries the cause, so the site names
+    // whichever pass owns it rather than choosing one.
+    ("lower/registry.rs", "at, refused.code"),
+    // The template owner's Step 0, and the two generic type-declaration owners: the
+    // second and later crossings of the generation bound, whose located row the
+    // first crossing in the pass already reported through `refuse_row`.
+    (
+        "lower/registry.rs",
+        "at, Code::CheckGenerationLimit.as_str()",
+    ),
+    (
+        "types/build.rs",
+        "declared, Code::CheckGenerationLimit.as_str()",
+    ),
+    (
+        "types/build.rs",
+        "declared, Code::CheckGenerationLimit.as_str()",
+    ),
+    // A declared name whose fresh spelling row the generation budget refused, and
+    // the spelling table's own coordinate failure, which shares the arm.
+    (
+        "types/build.rs",
+        "declared, Code::CheckGenerationLimit.as_str()",
+    ),
+    // The two member owners. Since the cause-to-code owner landed, each names the
+    // bound that actually refused the member rather than the instantiation limit
+    // the pass used to hardcode.
+    ("types/build.rs", "declared, cause.code()"),
+    ("types/build.rs", "at, cause.code()"),
+];
+
+/// The cause expression the `refuse_covered` call on `line` passes, whitespace
+/// collapsed. The call's arguments are read to their closing parenthesis, so a site
+/// written across several lines is read whole rather than truncated at the line the
+/// scan found it on.
+fn covered_refusal_cause(code: &str, line: usize) -> String {
+    let at = code
+        .lines()
+        .take(line - 1)
+        .map(|text| text.len() + 1)
+        .sum::<usize>();
+    let call = code[at..]
+        .find("refuse_covered(")
+        .expect("the scan reported this line because the call is on it");
+    let open = at + call + "refuse_covered".len();
+    let bytes = code.as_bytes();
+    let mut depth = 0usize;
+    let mut end = open;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = index;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Whitespace collapsed and a trailing comma dropped, so a site written across
+    // several lines reads identically to the same site written on one.
+    code[open + 1..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(',')
+        .to_string()
 }
 
 /// E6 — the module and signature namespaces' parallel probe sets are gone, not
@@ -1990,11 +2297,17 @@ fn the_legacy_alias_expansion_bridge_is_gone() {
         "`named_type` is deleted with the expression unifier it served; the registry's \
          own lookup in `{NAMED_TYPE_OWNER}` is the one live owner of that name: {resolvers:?}",
     );
-    assert!(
-        !production_code_of(NAMED_TYPE_OWNER).is_empty()
-            && declares_fn(&production_code_of(NAMED_TYPE_OWNER), "named_type"),
-        "the excluded owner still declares the live lookup; if it moved, move the \
-         exclusion with it rather than widening the sweep's blind spot",
+    // Exactly one declaration inside the excluded owner, not at least one. The
+    // exclusion discards every `named_type` in that file, so a second free resolver
+    // written beside the live associated method is discarded with it while the
+    // positive half stays satisfied by the method — which is the whole of what
+    // excluding a file by path costs.
+    assert_eq!(
+        declaration_count(&production_code_of(NAMED_TYPE_OWNER), "named_type"),
+        1,
+        "the excluded owner declares the live lookup exactly once; a second \
+         declaration beside it is the resolver this gate deletes, hidden by the \
+         exclusion that lets the sweep run tree-wide",
     );
 }
 
@@ -2008,13 +2321,15 @@ const NAMED_TYPE_OWNER: &str = "types/mod.rs";
 /// Matching `fn name(` matches one spelling of a declaration and misses the two
 /// this crate uses as readily — `fn name<'a>(` and `fn name<T>(` — so an absence
 /// gate written that way is evaded by adding a lifetime.
-fn declares_fn(code: &str, name: &str) -> bool {
+fn declaration_count(code: &str, name: &str) -> usize {
     let needle = format!("fn {name}");
-    code.match_indices(&needle).any(|(at, _)| {
-        code.as_bytes()
-            .get(at + needle.len())
-            .is_none_or(|byte| !is_ident_byte(*byte))
-    })
+    code.match_indices(&needle)
+        .filter(|(at, _)| {
+            code.as_bytes()
+                .get(at + needle.len())
+                .is_none_or(|byte| !is_ident_byte(*byte))
+        })
+        .count()
 }
 
 /// The plant probe for the declaration matcher: every spelling of the declaration
@@ -2027,14 +2342,25 @@ fn the_declaration_matcher_sees_every_spelling_of_one_name() {
         "fn named_type<T>(name: T) {}",
         "fn named_type() {}",
     ] {
-        assert!(
-            declares_fn(spelling, "named_type"),
+        assert_eq!(
+            declaration_count(spelling, "named_type"),
+            1,
             "`{spelling}` declares `named_type`",
         );
     }
-    assert!(
-        !declares_fn("fn named_type_of(name: &str) {}", "named_type"),
+    assert_eq!(
+        declaration_count("fn named_type_of(name: &str) {}", "named_type"),
+        0,
         "a longer name that starts with it is a different declaration",
+    );
+    assert_eq!(
+        declaration_count(
+            "fn named_type(a: &str) {}\nfn named_type<'a>(b: &'a str) {}\n",
+            "named_type",
+        ),
+        2,
+        "and a second declaration beside the first is counted, which is what the \
+         excluded owner is held to",
     );
 }
 

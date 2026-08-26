@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::source_projection::{
-    is_ident_byte, is_test_only_file, last_production_item, production_code, without_literals,
+    is_ident_byte, is_test_only_file, last_code_line, last_production_item, production_code,
+    without_literals,
 };
 
 pub(crate) fn src_files() -> Vec<PathBuf> {
@@ -290,12 +291,17 @@ pub(crate) fn the_production_scanner_still_sees_the_real_compiler() {
 pub(crate) fn the_projection_reaches_the_end_of_every_scanned_file() {
     let mut unqualified: Vec<PathBuf> = Vec::new();
     for path in src_files() {
-        if is_test_only_file(&path) {
-            continue;
-        }
         let source = fs::read_to_string(&path).expect("read source file");
-        let code = production_code(&source);
-        let Some(sentinel) = last_production_item(&source) else {
+        // Test-only files are covered too. `occurrences` reads every file in the
+        // tree through the literal-blanked projection, so a runaway there erases
+        // shapes those scans are asked about exactly as one in a production file
+        // does; skipping them left the files with the least review least guarded.
+        let (code, sentinel) = if is_test_only_file(&path) {
+            (without_literals(&source), last_code_line(&source))
+        } else {
+            (production_code(&source), last_production_item(&source))
+        };
+        let Some(sentinel) = sentinel else {
             unqualified.push(path);
             continue;
         };
@@ -327,6 +333,36 @@ pub(crate) fn the_projection_reaches_the_end_of_every_scanned_file() {
         unqualified.is_empty(),
         "every scanned file must offer a sentinel this gate can follow to its end; \
          these no longer do: {unqualified:?}",
+    );
+}
+
+/// The plant probe for the sentinel's REACH: it lands after the last item's opening
+/// header, not on it.
+///
+/// A header sentinel is satisfied by a file whose entire tail is blanked, because
+/// the header sits before that tail. This probe holds the derivation to a line the
+/// header cannot stand in for.
+#[test]
+pub(crate) fn the_sentinel_lands_past_the_last_item_header() {
+    let sample = "fn first() {\n    let early = 1;\n}\n\nimpl Owner {\n    fn last(&self) -> usize {\n        self.retained\n    }\n}\n";
+    assert_eq!(
+        last_code_line(sample).as_deref(),
+        Some("        self.retained"),
+        "the sentinel is the last code-bearing line, which lies inside the last \
+         item's body — a header sentinel would answer with the header line and \
+         leave every byte after it unguarded",
+    );
+    let truncated =
+        "impl Owner {\n    fn last(&self) -> usize {\n        self.retained\n    }\n}\n"
+            .split_once('\n')
+            .map(|(header, _)| header.to_string())
+            .expect("the sample has a header");
+    assert_eq!(
+        last_code_line(&truncated).as_deref(),
+        Some("impl Owner {"),
+        "and a file truncated to its header offers only the header, which is what a \
+         runaway leaves behind and what the gate above then fails to find at its \
+         source offset",
     );
 }
 
