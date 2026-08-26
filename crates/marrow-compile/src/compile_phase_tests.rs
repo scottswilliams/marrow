@@ -287,15 +287,17 @@ fn diagnostic_failure_preserves_order_allocation_and_iteration_views() {
 
 /// A completeness artifact is minted for a declaration set only when every
 /// declaration in it took the index reserved for it. A stop on the shared
-/// instantiation limit leaves the loop's unvisited suffix unlowered, so it mints
-/// nothing — the artifact's documented claim would otherwise be false for every
-/// declaration after the stop, leaving the truncated set's honesty resting entirely
-/// on the caller's separate limit return.
+/// refused body mints nothing for its reserved index — the artifact's documented
+/// claim would otherwise be false for that declaration.
+///
+/// The set has exactly two exits since the count/depth bound stopped truncating it:
+/// that bound refuses the operation which needed an instantiation and the loop
+/// carries on, so a crossing reaches this enumeration as the ordinary refusal it is
+/// rather than as a third exit standing for an unvisited suffix.
 #[test]
 fn only_an_exhausted_declaration_set_is_complete() {
     assert!(DeclarationExit::Exhausted.complete());
     assert!(!DeclarationExit::Refused.complete());
-    assert!(!DeclarationExit::StoppedOnInstantiationLimit.complete());
 }
 
 /// Availability and the value are minted by one owner, and the availability

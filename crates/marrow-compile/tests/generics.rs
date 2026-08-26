@@ -646,7 +646,15 @@ pub fn driver(): int {
 }
 "#,
     );
-    assert_one_located_limit(&diagnostics, 7, 16);
+    // The use of the refused declaration steers to its cause. The fence used to
+    // suppress that steer by never lowering the body that carries it.
+    assert_diagnostic_sites(
+        &diagnostics,
+        &[
+            ("check.instantiation_limit", 12, 12),
+            ("check.instantiation_limit", 7, 16),
+        ],
+    );
 }
 
 /// A monomorphic signature return that reaches the depth bound must remain a
@@ -671,7 +679,13 @@ pub fn driver(): int {
 }
 "#,
     );
-    assert_one_located_limit(&diagnostics, 7, 12);
+    assert_diagnostic_sites(
+        &diagnostics,
+        &[
+            ("check.instantiation_limit", 12, 19),
+            ("check.instantiation_limit", 7, 12),
+        ],
+    );
 }
 
 /// Resolving a local's explicit annotation is a lowering boundary. A limit there
@@ -714,7 +728,12 @@ pub fn driver(): int {
 }
 "#,
     );
-    assert_one_located_limit(&diagnostics, 8, 18);
+    // The body's own mismatch reports too: the fence used to end lowering for
+    // every body once any body had crossed.
+    assert_diagnostic_sites(
+        &diagnostics,
+        &[("check.type", 10, 5), ("check.instantiation_limit", 8, 18)],
+    );
 }
 
 /// The mutable checked-result binding takes the same `coerce_int_result` path. Its
@@ -735,7 +754,10 @@ pub fn driver(): int {
 }
 "#,
     );
-    assert_one_located_limit(&diagnostics, 8, 16);
+    assert_diagnostic_sites(
+        &diagnostics,
+        &[("check.type", 10, 5), ("check.instantiation_limit", 8, 16)],
+    );
 }
 
 /// The `if const` annotation path currently ignores a failed `resolve_type`. A
@@ -1120,12 +1142,19 @@ pub fn safe(): int {
     );
 }
 
-/// A body-time limit in an ordinary monomorphic function is taken before visiting
-/// later ordinary or test bodies. The concrete `Cycle` makes the currently
-/// unconditional value-cycle audit observable; that audit is also downstream of the
-/// stopped body pass.
+/// A body-time count/depth limit refuses the operation that needed an
+/// instantiation and leaves every later body, and the value-cycle audit behind
+/// them, to report their own.
+///
+/// This fixture was written to pin the opposite, and its own name said so: three
+/// diagnostics it deliberately contains — the two `missing()` calls in the bodies
+/// after the crossing, and the concrete `Cycle` the audit exists to catch — were
+/// suppressed by a predicate reading the registry's sticky record of a bound one
+/// earlier body had crossed. The bound refuses an operation; a body that never
+/// asked for an instantiation has nothing to refuse, and the audit asked for none
+/// at all.
 #[test]
-fn ordinary_body_limit_stops_later_bodies_and_the_value_cycle_audit() {
+fn an_ordinary_body_limit_leaves_later_bodies_and_the_value_cycle_audit_reporting() {
     let diagnostics = compile_tests_err(
         r#"module main
 
@@ -1157,14 +1186,21 @@ struct Cycle {
 }
 "#,
     );
-    assert_one_located_limit(&diagnostics, 8, 18);
+    assert_diagnostic_sites(
+        &diagnostics,
+        &[
+            ("check.type", 14, 12),
+            ("check.type", 19, 12),
+            ("check.instantiation_limit", 8, 18),
+            ("check.recursion", 26, 8),
+        ],
+    );
 }
 
-/// Test bodies use the same coordinator boundary. Once the first test reaches a
-/// type limit, no later test body is visited, and the currently unconditional
-/// value-cycle audit remains downstream of that stop.
+/// Test bodies use the same coordinator boundary, and it carries the same law: the
+/// later test body and the value-cycle audit behind it each report their own.
 #[test]
-fn test_body_limit_stops_later_test_bodies_and_the_value_cycle_audit() {
+fn a_test_body_limit_leaves_later_test_bodies_and_the_value_cycle_audit_reporting() {
     let diagnostics = compile_tests_err(
         r#"module main
 
@@ -1190,7 +1226,14 @@ struct Cycle {
 }
 "#,
     );
-    assert_one_located_limit(&diagnostics, 8, 18);
+    assert_diagnostic_sites(
+        &diagnostics,
+        &[
+            ("check.type", 13, 12),
+            ("check.instantiation_limit", 8, 18),
+            ("check.recursion", 20, 8),
+        ],
+    );
 }
 
 /// A generic template can reach the type-instantiation limit while resolving a

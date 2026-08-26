@@ -1330,7 +1330,7 @@ fn generation_stop(
     records: &mut TypeRegistry<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Option<CompileStage> {
-    if !records.has_instantiation_limit() && !records.has_generation_limit() {
+    if !records.has_generation_limit() {
         return None;
     }
     Some(crossing_stage(records, diagnostics))
@@ -1826,7 +1826,7 @@ fn run_semantic(
     // full set of concrete types and generic instantiations minted anywhere (a
     // monomorphized `Tree[int]` containing `Tree[int]` is an ordinary record cycle),
     // now that every field and body annotation has been resolved.
-    let stopped_on_limit = records.has_instantiation_limit() || records.has_generation_limit();
+    let stopped_on_limit = records.has_generation_limit();
     records
         .take_generic_diagnostics()
         .merge_into(&mut diagnostics);
@@ -1956,9 +1956,6 @@ enum DeclarationExit {
     Exhausted,
     /// A body was refused; its reserved index was never minted.
     Refused,
-    /// The shared instantiation limit stopped the loop, leaving its unvisited suffix
-    /// unlowered.
-    StoppedOnInstantiationLimit,
 }
 
 impl DeclarationExit {
@@ -2029,11 +2026,11 @@ fn template_proof_phase(
         }
         diagnostics.absorb(outcome.diagnostics);
         records.adopt_generic_diagnostics(outcome.generic);
-        if records.has_instantiation_limit() || records.has_generation_limit() {
+        if records.has_generation_limit() {
             break;
         }
     }
-    if records.has_instantiation_limit() || records.has_generation_limit() {
+    if records.has_generation_limit() {
         records.take_generic_diagnostics().merge_into(diagnostics);
         records.merge_generation_crossing(diagnostics);
         return Err(PhaseStop::StageDiagnostics(CompileStage::TemplateProof));
@@ -2299,13 +2296,6 @@ fn lower_declared_functions(
             };
             let Some(result) = lowered_body else {
                 settle_body(batch.commit(), staged, staged_facts, diagnostics, facts);
-                if records.has_instantiation_limit() {
-                    return Ok(LoweredFunctions {
-                        lowered,
-                        exports,
-                        exit: DeclarationExit::StoppedOnInstantiationLimit,
-                    });
-                }
                 exit = DeclarationExit::Refused;
                 continue;
             };
@@ -2358,13 +2348,6 @@ fn lower_declared_functions(
             };
             settle_body(batch.commit(), staged, staged_facts, diagnostics, facts);
             exports.extend(export);
-            if records.has_instantiation_limit() {
-                return Ok(LoweredFunctions {
-                    lowered,
-                    exports,
-                    exit: DeclarationExit::StoppedOnInstantiationLimit,
-                });
-            }
         }
     }
     Ok(LoweredFunctions {
@@ -2396,13 +2379,6 @@ fn lower_declared_tests(
             lowered,
             entries,
             exit: DeclarationExit::Exhausted,
-        });
-    }
-    if records.has_instantiation_limit() {
-        return Ok(LoweredTests {
-            lowered,
-            entries,
-            exit: DeclarationExit::StoppedOnInstantiationLimit,
         });
     }
     let mut exit = DeclarationExit::Exhausted;
@@ -2468,13 +2444,6 @@ fn lower_declared_tests(
             };
             let Some(result) = lowered_body else {
                 settle_body(batch.commit(), staged, staged_facts, diagnostics, facts);
-                if records.has_instantiation_limit() {
-                    return Ok(LoweredTests {
-                        lowered,
-                        entries,
-                        exit: DeclarationExit::StoppedOnInstantiationLimit,
-                    });
-                }
                 exit = DeclarationExit::Refused;
                 continue;
             };
@@ -2510,13 +2479,6 @@ fn lower_declared_tests(
                 line: test.name_span.line,
                 column: test.name_span.column,
             });
-            if records.has_instantiation_limit() {
-                return Ok(LoweredTests {
-                    lowered,
-                    entries,
-                    exit: DeclarationExit::StoppedOnInstantiationLimit,
-                });
-            }
         }
     }
     Ok(LoweredTests {

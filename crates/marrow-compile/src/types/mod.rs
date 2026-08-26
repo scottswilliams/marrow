@@ -2863,10 +2863,6 @@ impl<'src> TypeRegistry<'src> {
         }
     }
 
-    pub(crate) fn has_instantiation_limit(&self) -> bool {
-        !matches!(self.generics.borrow().limit, LimitState::Open)
-    }
-
     /// Adopt a proof pass's transfer back into this owner: the limit state is
     /// restored first exactly as taken (an already non-open owner keeps its
     /// state — the transferred row is dropped, never double-charged), then the

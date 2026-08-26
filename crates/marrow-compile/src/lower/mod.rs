@@ -68,10 +68,11 @@ use crate::konst::{ConstRegistry, ConstScalar};
 use crate::scalar::ScalarType;
 use crate::types::{
     CollSpec, CollectionKind, EnumVariantSelection, GArg, GenerationSite, GenericDiagnostics,
-    GenericInvariant as LowerInvariant, GenericOwnerTxn, MintSite, NominalId, OPTION_NONE,
-    OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs, ResolveError,
-    ResolveRefusal, ShapeId, ShapePlan, ShapeProjection, StaticNamedType, StructFieldProjection,
-    SupportSet, TypeConstraint, TypeInstId, TypeMetadataSession, TypeParamIndex, TypeRegistry,
+    GenericInvariant as LowerInvariant, GenericOwnerTxn, LimitCause, MintSite, NominalId,
+    OPTION_NONE, OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs,
+    ResolveError, ResolveRefusal, ShapeId, ShapePlan, ShapeProjection, StaticNamedType,
+    StructFieldProjection, SupportSet, TypeConstraint, TypeInstId, TypeMetadataSession,
+    TypeParamIndex, TypeRegistry,
 };
 
 /// Whether control continues past a statement or block, leaves it (via `return`,
@@ -393,6 +394,13 @@ pub(crate) struct FnLowerer<'a, 'd, 's> {
     /// Keeping this state distinct from `failed` suppresses duplicate reports and
     /// makes every nested flow owner stop before it can use a missing slot.
     local_limit_reached: bool,
+    /// Whether THIS body met the shared count/depth bound. Terminal for this body —
+    /// the operation that needed an instantiation could not have one, and every
+    /// later handler here would build on a value that does not exist — and terminal
+    /// for nothing else. The registry's record of that bound is sticky across the
+    /// whole compilation, so reading it instead fenced every body that merely
+    /// started after some other body crossed.
+    instantiation_limit_reached: bool,
     ret: RetType,
     /// Whether this is a function or a test body; gates the owned `assert`.
     body_kind: BodyKind,
@@ -494,6 +502,7 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
             loops: Vec::new(),
             slot_count: 0,
             local_limit_reached: false,
+            instantiation_limit_reached: false,
             ret,
             body_kind,
             failed: false,
@@ -1132,6 +1141,13 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return;
             }
         };
+        // A crossed count/depth bound is terminal for THIS body: the operation that
+        // needed a new instantiation could not have one, so nothing after it here
+        // can be built. Recorded per body rather than read back from the registry,
+        // whose record answers for the whole compilation.
+        if matches!(refusal, ResolveRefusal::Limit(LimitCause::Instantiations)) {
+            self.instantiation_limit_reached = true;
+        }
         // A use of a declaration this project refused is steered to that
         // declaration's own cause, once, rather than described as a form the
         // language does not support.
@@ -1313,11 +1329,17 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
     }
 
     /// Whether lowering must stop before any later handler, interning, patching, or
-    /// emission. The shared instantiation limit, a crossed public generation bound,
-    /// the frame's first over-bound local request, and the first private generic
-    /// invariant are terminal for this body.
+    /// emission. This body's own crossing of the shared count/depth bound, a crossed
+    /// terminal generation bound, the frame's first over-bound local request, and
+    /// the first private generic invariant are terminal for this body.
+    ///
+    /// The count/depth bound is read from this body's own state, not from the
+    /// registry's record of it: that record is sticky for the whole compilation, so
+    /// asking it here made one body's crossing the end of every body after it — the
+    /// bound refuses an operation, and a body that never asked for an instantiation
+    /// has nothing to refuse.
     fn terminal_rejection(&self) -> bool {
-        self.records.has_instantiation_limit()
+        self.instantiation_limit_reached
             || self.records.has_generation_limit()
             || self.local_limit_reached
             || self.invariant.is_some()
