@@ -334,7 +334,7 @@ impl TypeRegistry<'_> {
         self.generation
             .check_generic_params(args.len(), site.into())
             .map_err(|crossed| {
-                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.0)))
+                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.kind)))
             })?;
         let mut resolved = Vec::with_capacity(args.len());
         for arg in args {

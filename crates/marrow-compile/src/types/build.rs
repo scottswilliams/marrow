@@ -225,18 +225,14 @@ pub(super) fn register_type_templates<'a>(
         // declaration wider than the bound is refused before any of those copies
         // exists. It is refused and RETAINED, so a `Name<Args>` use is steered to
         // this cause rather than told the name was never declared.
-        if registry
-            .generation()
-            .check_generic_params(
-                decl.type_params.len(),
-                GenerationSite {
-                    file,
-                    span: decl.name_span,
-                },
-            )
-            .is_err()
-        {
-            let refusal = match registry.generation().take_crossing() {
+        if let Err(crossed) = registry.generation().check_generic_params(
+            decl.type_params.len(),
+            GenerationSite {
+                file,
+                span: decl.name_span,
+            },
+        ) {
+            let refusal = match registry.generation().take_located(crossed) {
                 Some(row) => refuse_row(diagnostics, declared, row),
                 None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
             };
@@ -378,18 +374,14 @@ pub(super) fn register_type_templates<'a>(
         // declaration wider than the bound is refused before any of those copies
         // exists. It is refused and RETAINED, so a `Name<Args>` use is steered to
         // this cause rather than told the name was never declared.
-        if registry
-            .generation()
-            .check_generic_params(
-                decl.type_params.len(),
-                GenerationSite {
-                    file,
-                    span: decl.name_span,
-                },
-            )
-            .is_err()
-        {
-            let refusal = match registry.generation().take_crossing() {
+        if let Err(crossed) = registry.generation().check_generic_params(
+            decl.type_params.len(),
+            GenerationSite {
+                file,
+                span: decl.name_span,
+            },
+        ) {
+            let refusal = match registry.generation().take_located(crossed) {
                 Some(row) => refuse_row(diagnostics, declared, row),
                 None => refuse_covered(declared, Code::CheckGenerationLimit.as_str()),
             };
@@ -634,23 +626,30 @@ fn intern_declared_name(
     declared: DeclarationSite<'_>,
     refusal: &mut Option<DeclarationRefusalSummary>,
 ) -> Option<CompilerSpellingId> {
-    match registry.intern_name(at, span) {
-        Ok(id) => Some(id),
-        Err(_) => {
-            match registry.generation().take_crossing() {
-                Some(row) => refuse_first(refusal, diagnostics, declared, row),
-                None => {
-                    if refusal.is_none() {
-                        *refusal = Some(refuse_covered(
-                            declared,
-                            Code::CheckGenerationLimit.as_str(),
-                        ));
-                    }
-                }
+    let crossed = match registry.intern_name(at, span) {
+        Ok(id) => return Some(id),
+        Err(refused) => refused,
+    };
+    // The row THIS crossing located, if it located one. A later crossing of the
+    // same class located nothing — the first owns its class's location — and a
+    // taker that answered with whatever the slot held would stamp one
+    // declaration's location onto this declaration's refusal.
+    let row = match crossed {
+        SpellingRefusal::Generation(crossed) => registry.generation().take_located(crossed),
+        SpellingRefusal::Coordinate => None,
+    };
+    match row {
+        Some(row) => refuse_first(refusal, diagnostics, declared, row),
+        None => {
+            if refusal.is_none() {
+                *refusal = Some(refuse_covered(
+                    declared,
+                    Code::CheckGenerationLimit.as_str(),
+                ));
             }
-            None
         }
     }
+    None
 }
 
 /// The interned type-parameter names and constraints of a generic template, or

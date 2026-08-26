@@ -2755,3 +2755,59 @@ fn a_signature_refused_across_the_generation_bound_steers_under_the_budget_code(
         "the steer names the budget's code, not the instantiation limit's",
     );
 }
+
+/// A declaration refused at its own crossing never carries a located row belonging
+/// to a different declaration.
+///
+/// Each class's crossing slot keeps its FIRST crossing's location, and the
+/// nonterminal annotation channel does not drain it — a monomorphic signature
+/// refused across the generation bound leaves its row pending across the whole
+/// owner. The next declaration to cross the same bound has no row of its own, and
+/// a taker that answered with whatever the slot held handed it `g`'s row, which
+/// `refuse_row` then stamped as `wide`'s own `AtDeclaration` cause: one
+/// declaration's location published as another declaration's refusal. `wide` is
+/// covered by the row that stands, and says so.
+#[test]
+fn a_second_crossing_is_covered_rather_than_handed_the_first_crossing_row() {
+    let args = vec!["int"; 65].join(",");
+    let wide = (0..=64)
+        .map(|index| format!("T{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let diagnostics = diagnostics(&format!(
+        "module main\n\nstruct Pair<A,B> {{\n    first: A\n    second: B\n}}\n\nstruct Box<T> {{\n    value: Pair<{args}>\n}}\n\nfn g(x: Box<int>): int {{\n    return 0\n}}\n\nfn wide<{wide}>(y: int): int {{\n    return y\n}}\n\npub fn run(): int {{\n    return wide(0)\n}}\n",
+    ));
+    assert_eq!(
+        rows(&diagnostics)
+            .iter()
+            .filter(|(_, code, _, _)| *code == "check.generation_limit")
+            .count(),
+        2,
+        "the use's steer and the budget's one located row: {:#?}",
+        rows(&diagnostics),
+    );
+    let located: Vec<(u32, u32)> = diagnostics
+        .iter()
+        .filter(|row| {
+            row.message()
+                .starts_with("compiling this program generates")
+        })
+        .map(|row| (row.span().line, row.span().column))
+        .collect();
+    assert_eq!(
+        located,
+        vec![(12, 9)],
+        "one located crossing row, at the annotation that caused it — not \
+         republished at the later declaration that met the same bound: {:#?}",
+        rows(&diagnostics),
+    );
+    // The steer is the FIRST row here, not the last: the located crossing is
+    // published by the seam's merge after every owner has run, which is exactly
+    // what leaves it at `g` instead of republished at `wide`.
+    assert_steers_to(
+        &diagnostics[..1],
+        DeclarationNamespace::GenericFunction,
+        "check.generation_limit",
+        RefusalReport::ByCoveringPass,
+    );
+}

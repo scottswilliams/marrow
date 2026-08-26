@@ -36,9 +36,7 @@ use marrow_project::FileIdentity;
 use marrow_syntax::SourceSpan;
 
 use crate::analysis::FileRef;
-use crate::types::generation::{
-    GenerationBudget, GenerationCrossed, GenerationKind, GenerationSite,
-};
+use crate::types::generation::{GenerationBudget, GenerationCrossed, GenerationSite};
 
 /// The reserved vocabulary, in the fixed order that pins ids `1..=9`.
 ///
@@ -171,7 +169,7 @@ pub(crate) enum SpellingRefusal {
     /// with the refusal itself, because the budget's own crossing record is
     /// first-crossing-sticky and a signature owner deciding whether this refusal is
     /// its terminal must read the kind of *this* crossing, not the first one.
-    Generation(GenerationKind),
+    Generation(GenerationCrossed),
     /// The coordinate names a module this table holds no source for, or the id or
     /// span domain is exhausted. Either is a compiler coherence failure rather than
     /// a property of the program.
@@ -180,7 +178,7 @@ pub(crate) enum SpellingRefusal {
 
 impl From<GenerationCrossed> for SpellingRefusal {
     fn from(crossed: GenerationCrossed) -> Self {
-        Self::Generation(crossed.0)
+        Self::Generation(crossed)
     }
 }
 

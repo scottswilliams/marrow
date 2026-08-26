@@ -53,8 +53,7 @@ mod generation;
 mod intern;
 pub(crate) use function_index::narrow_function_index;
 pub(crate) use generation::{
-    BodyKey, GenerationBudget, GenerationCrossed, GenerationKind, GenerationSite, LimitCause,
-    LowerPass,
+    BodyKey, GenerationBudget, GenerationKind, GenerationSite, LimitCause, LowerPass,
 };
 mod metadata;
 mod owner_txn;
@@ -459,8 +458,8 @@ impl From<GenericInvariant> for ResolveError {
 impl From<InternRefusal> for ResolveError {
     fn from(refusal: InternRefusal) -> Self {
         match refusal {
-            InternRefusal::Spelling(SpellingRefusal::Generation(kind)) => {
-                Self::Refusal(ResolveRefusal::Limit(LimitCause::Generation(kind)))
+            InternRefusal::Spelling(SpellingRefusal::Generation(crossed)) => {
+                Self::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.kind)))
             }
             InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena => {
                 Self::Invariant(GenericInvariant::Normalization)
@@ -2140,7 +2139,7 @@ impl<'src> TypeRegistry<'src> {
             .charge_spelling(template_name.len(), site.into())
             .and_then(|()| charge.charge_minted(1, site.into()))
             .map_err(|crossed| {
-                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.0)))
+                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.kind)))
             })?;
         let name_id = self.image_string(draft, template_info.name)?;
         let id = if template_info.is_enum() {
@@ -3364,7 +3363,7 @@ impl<'src> TypeRegistry<'src> {
             &generation,
         ) {
             Ok(admission) => admission,
-            Err(GenerationCrossed(_)) => AdmissionDirectory::crossed(),
+            Err(_) => AdmissionDirectory::crossed(),
         };
         let mut named = DeclarationLedger::new(DeclarationNamespace::NamedType, budget.clone());
         let (aliases_table, acyclic) =

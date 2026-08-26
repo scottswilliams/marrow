@@ -242,7 +242,7 @@ fn a_fill_point_minted_crossing_terminates_before_any_consumer_of_the_arena() {
         "a settlement was written for the operation the crossing refused",
     );
     let crossing = generation
-        .take_crossing()
+        .take_any_crossing()
         .expect("the located crossing row belongs to the budget");
     assert_eq!(
         crossing.code(),

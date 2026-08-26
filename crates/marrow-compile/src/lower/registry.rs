@@ -744,23 +744,19 @@ impl<'p> GenericRegistry<'p> {
             // fresh-spelling compound, its span row, the no-slot refused row —
             // exactly as an M annotation refusal does; a crossing inside that
             // sequence is the owner's terminal, met before the ledger declares.
-            let step_zero = if generation
-                .check_generic_params(
-                    decl.type_params.len(),
-                    GenerationSite {
-                        file: &declared.file,
-                        span: decl.name_span,
-                    },
-                )
-                .is_err()
-            {
-                Some(match generation.take_crossing() {
+            let step_zero = match generation.check_generic_params(
+                decl.type_params.len(),
+                GenerationSite {
+                    file: &declared.file,
+                    span: decl.name_span,
+                },
+            ) {
+                Err(crossed) => Some(match generation.take_located(crossed) {
                     Some(row) => refuse_row(diagnostics, at, row),
                     None => refuse_covered(at, Code::CheckGenerationLimit.as_str()),
-                })
-            } else {
-                repeated_type_param(&declared.file, &decl.type_params)
-                    .map(|row| refuse_row(diagnostics, at, row))
+                }),
+                Ok(()) => repeated_type_param(&declared.file, &decl.type_params)
+                    .map(|row| refuse_row(diagnostics, at, row)),
             };
             let occurrence = if let Some(refusal) = step_zero {
                 match emit_refused_signature(

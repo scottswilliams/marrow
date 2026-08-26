@@ -51,7 +51,7 @@ impl TypeRegistry<'_> {
         self.generation()
             .check_generic_params(args.len(), site.into())
             .map_err(|crossed| {
-                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.0)))
+                ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(crossed.kind)))
             })?;
         self.validate_type_arguments(&args)?;
         let generics = self.generics.borrow();
@@ -86,7 +86,7 @@ impl TypeRegistry<'_> {
         drop(generics);
         if let Err(crossed) = self.generation().charge_minted(1, site.into()) {
             return Err(ResolveError::Refusal(ResolveRefusal::Limit(
-                LimitCause::Generation(crossed.0),
+                LimitCause::Generation(crossed.kind),
             )));
         }
         let generics = &mut *self.generics.borrow_mut();

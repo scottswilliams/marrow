@@ -1202,17 +1202,14 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
     // the admission parse rather than on a second, invisible one.
     let mut parsed: Vec<Module> = Vec::new();
     for (file, at, name, source) in decoded {
-        if generation
-            .charge_parse(
-                source.len(),
-                GenerationSite {
-                    file: &file,
-                    span: FILE_START,
-                },
-            )
-            .is_err()
-        {
-            if let Some(crossing) = generation.take_crossing() {
+        if let Err(crossed) = generation.charge_parse(
+            source.len(),
+            GenerationSite {
+                file: &file,
+                span: FILE_START,
+            },
+        ) {
+            if let Some(crossing) = generation.take_located(crossed) {
                 parse.push(crossing);
             }
             break;

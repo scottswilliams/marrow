@@ -115,8 +115,18 @@ impl GenerationKind {
 /// The located diagnostic is already recorded against the budget when this is
 /// returned, so a caller neither builds nor relocates one: it refuses its own
 /// operation and lets the phase reach its terminal.
+///
+/// `located` says whether THIS crossing is the one whose source location its
+/// class's slot kept. Each slot keeps its class's FIRST crossing, so a later
+/// crosser has no row of its own; a caller that folds a row into its own
+/// declaration's refusal must ask for the row this crossing caused rather than for
+/// whatever the budget happens to hold, or it publishes one declaration's located
+/// row as another declaration's `AtDeclaration` cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GenerationCrossed(pub(crate) GenerationKind);
+pub(crate) struct GenerationCrossed {
+    pub(crate) kind: GenerationKind,
+    pub(super) located: bool,
+}
 
 /// Which bound a resolution's `Limit` refusal crossed — the refusal's own immediate
 /// provenance, spanning the shared instantiation bound and the public generation
@@ -420,16 +430,39 @@ impl GenerationBudget {
             .or_else(|| self.0.continued.borrow().kind())
     }
 
-    /// Take one untaken located crossing diagnostic: the terminal slot's first,
-    /// then the continued slot's.
+    /// The located row THIS crossing caused, or `None` when its class's location
+    /// was already owned by an earlier crossing — in which case the caller carries
+    /// no row of its own and is covered by the one that stands.
     ///
-    /// Terminal-first is load-bearing for the takers that fold the row they just
-    /// caused into a refusal: a continued row can sit pending through a whole
-    /// fill — its report is owed to the seam that drains it — while a terminal
-    /// refusal's taker runs immediately, and must not be handed the older
-    /// continued row in its place. Callers that drain rather than fold loop until
-    /// `None`.
-    pub(crate) fn take_crossing(&self) -> Option<SourceDiagnostic> {
+    /// This is the only taker a refusal may fold from. Selecting by priority
+    /// instead rested on an unenforced claim — that a folding taker always runs
+    /// before another class's row can be pending — which the durable phase
+    /// falsifies: `resolve_key_scalars` and the member walk collapse a spelling
+    /// crossing to `None` and continue, leaving a located row pending across whole
+    /// later owners. A fold that took that row stamped one declaration's location
+    /// onto another declaration's refusal, which is the one thing an
+    /// `AtDeclaration` steer may never do.
+    pub(crate) fn take_located(&self, crossed: GenerationCrossed) -> Option<SourceDiagnostic> {
+        if !crossed.located {
+            return None;
+        }
+        Self::take_slot(self.slot_of(crossed.kind))
+    }
+
+    /// Drain one located crossing for a test that observes a crossing some owner
+    /// inside the build caused, where production would report it through the seam's
+    /// merge. Not a production route: a production caller either folds the row its
+    /// own crossing located, or drains every pending row at a stage that publishes.
+    #[cfg(test)]
+    pub(crate) fn take_any_crossing(&self) -> Option<SourceDiagnostic> {
+        self.take_crossing()
+    }
+
+    /// Drain one untaken located crossing, terminal slot first. For the seams that
+    /// publish every pending row rather than folding one: they loop until `None`,
+    /// so the order between the two slots is a rendering order, not a claim about
+    /// which crossing belongs to the caller.
+    fn take_crossing(&self) -> Option<SourceDiagnostic> {
         Self::take_slot(&self.0.crossing).or_else(|| Self::take_slot(&self.0.continued))
     }
 
@@ -461,13 +494,10 @@ impl GenerationBudget {
     }
 
     fn record(&self, kind: GenerationKind, site: GenerationSite<'_>) -> GenerationCrossed {
-        let slot = if terminal(kind) {
-            &self.0.crossing
-        } else {
-            &self.0.continued
-        };
+        let slot = self.slot_of(kind);
         let mut crossing = slot.borrow_mut();
-        if matches!(*crossing, CrossingState::Open) {
+        let located = matches!(*crossing, CrossingState::Open);
+        if located {
             *crossing = CrossingState::Pending(
                 kind,
                 SourceDiagnostic::at(
@@ -482,7 +512,16 @@ impl GenerationBudget {
                 ),
             );
         }
-        GenerationCrossed(kind)
+        GenerationCrossed { kind, located }
+    }
+
+    /// The slot a crossing of `kind` is recorded in.
+    fn slot_of(&self, kind: GenerationKind) -> &RefCell<CrossingState> {
+        if terminal(kind) {
+            &self.0.crossing
+        } else {
+            &self.0.continued
+        }
     }
 }
 
@@ -586,7 +625,10 @@ mod tests {
 
         assert_eq!(
             budget.charge_work(1, site(&file, LATER_SPAN)),
-            Err(GenerationCrossed(GenerationKind::Work))
+            Err(GenerationCrossed {
+                kind: GenerationKind::Work,
+                located: true,
+            })
         );
         assert_eq!(budget.crossed_kind(), Some(GenerationKind::Work));
         assert_eq!(
@@ -617,12 +659,33 @@ mod tests {
 
         assert_eq!(
             budget.charge_minted(1, site(&file, LATER_SPAN)),
-            Err(GenerationCrossed(GenerationKind::MintedUnits))
+            Err(GenerationCrossed {
+                kind: GenerationKind::MintedUnits,
+                located: true,
+            })
         );
         assert_eq!(budget.crossed_kind(), Some(GenerationKind::MintedUnits));
         assert_eq!(budget.minted_spent(), MAX_MINTED_UNITS);
 
-        let diagnostic = budget.take_crossing().expect("the crossing is located");
+        let crossed = budget
+            .charge_minted(1, site(&file, SPAN))
+            .expect_err("the bound stays crossed");
+        assert!(
+            !crossed.located,
+            "the second crossing of a class located nothing: the first owns the row"
+        );
+        assert!(
+            budget.take_located(crossed).is_none(),
+            "and a taker holding it is answered with no row rather than the first \
+             crossing's, which belongs to another operation"
+        );
+
+        let diagnostic = budget
+            .take_located(GenerationCrossed {
+                kind: GenerationKind::MintedUnits,
+                located: true,
+            })
+            .expect("the crossing is located");
         assert_eq!(located(&diagnostic), ("check.generation_limit", LATER_SPAN));
     }
 
@@ -639,9 +702,17 @@ mod tests {
 
         assert_eq!(
             budget.check_generic_params(MAX_GENERIC_PARAMS + 1, site(&file, LATER_SPAN)),
-            Err(GenerationCrossed(GenerationKind::GenericParams))
+            Err(GenerationCrossed {
+                kind: GenerationKind::GenericParams,
+                located: true,
+            })
         );
-        let diagnostic = budget.take_crossing().expect("the crossing is located");
+        let diagnostic = budget
+            .take_located(GenerationCrossed {
+                kind: GenerationKind::GenericParams,
+                located: true,
+            })
+            .expect("the crossing is located");
         assert_eq!(located(&diagnostic), ("check.generation_limit", LATER_SPAN));
     }
 
