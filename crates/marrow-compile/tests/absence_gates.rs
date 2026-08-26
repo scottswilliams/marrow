@@ -14,7 +14,8 @@ use source_projection::{is_ident_byte, is_test_only_file, production_code, witho
 mod readers;
 use readers::{
     declaration_drop_sites, occurrences, production_code_of, production_code_of_module,
-    production_occurrences, propagating_callees, shared_receiver_mutators, src_files, src_relative,
+    production_occurrences, propagating_callees, scanned_lines, shared_receiver_mutators,
+    src_files, src_relative,
 };
 
 /// A5: no collection of un-absorbed `ParsedSource` values can exist because the
@@ -43,12 +44,46 @@ fn no_mutable_source_diagnostic_vector_exists() {
 
 /// The collector has no raw-vector merge: syntax terminals enter through
 /// `absorb_syntax`, finished compiler terminals through `absorb`.
+///
+/// The shapes scanned for are ones that can exist. The needle this replaced —
+/// `extend(Vec<SourceDiagnostic` — is a byte sequence no compiling Rust can carry:
+/// a call site writes the value and not the type, a turbofish spells `Vec::<`, and
+/// a bound spells `Extend<` with a capital E. It was green on every possible tree,
+/// so the property above had no enforcement artifact at all.
 #[test]
 fn no_raw_source_diagnostic_vector_extend_exists() {
-    let found = occurrences("extend(Vec<SourceDiagnostic");
+    let mut found: Vec<(PathBuf, usize)> = Vec::new();
+    for receiver in DIAGNOSTIC_SINK_RECEIVERS {
+        found.extend(occurrences(&format!("{receiver}.extend(")));
+    }
+    found.extend(occurrences("impl Extend<SourceDiagnostic"));
+    found.extend(occurrences("Extend<SourceDiagnostic> for"));
     assert!(
         found.is_empty(),
-        "extend(Vec<SourceDiagnostic>) must not exist: {found:?}"
+        "a diagnostic sink gained a raw-vector merge; syntax terminals enter through          `absorb_syntax` and finished terminals through `absorb`: {found:?}"
+    );
+}
+
+/// The receivers a raw merge would be written against, named once for the scan and
+/// its probe.
+const DIAGNOSTIC_SINK_RECEIVERS: [&str; 3] = ["diagnostics", "collector", "self.diagnostics"];
+
+/// The plant probe for the scan above: each shape it forbids is a shape this crate's
+/// projection can actually see. A needle that cannot match passes on every tree, and
+/// nothing else in the suite notices.
+#[test]
+fn the_raw_vector_merge_scan_can_see_the_shapes_it_forbids() {
+    let planted = "\nfn plant() {\n    diagnostics.extend(other);\n}\nimpl Extend<SourceDiagnostic> for Sink {}\n";
+    for needle in ["diagnostics.extend(", "impl Extend<SourceDiagnostic"] {
+        assert_eq!(
+            scanned_lines(planted, needle).len(),
+            1,
+            "the scan must see `{needle}` in code, or the absence it reports is blindness",
+        );
+    }
+    assert!(
+        scanned_lines("// diagnostics.extend(other);\n", "diagnostics.extend(").is_empty(),
+        "and must not see it in prose",
     );
 }
 
@@ -90,6 +125,9 @@ fn source_diagnostic_fields_stay_private() {
             .join("diag.rs"),
     )
     .expect("read the diagnostic owner");
+    // Through the shared projection: the split anchor is a declaration, and a doc
+    // comment or message carrying that text would otherwise answer for one.
+    let diag = without_literals(&diag);
     let body = diag
         .split_once("pub struct SourceDiagnostic {")
         .expect("the public diagnostic type is declared")
@@ -116,6 +154,9 @@ fn source_diagnostic_fields_stay_private() {
 
     // The doctests are the enforcement; this gate only pins the names they must use,
     // so assert they actually name each declared field rather than trusting the note.
+    // Raw source, deliberately: the doctests being pinned LIVE in doc comments, and
+    // the shared projection blanks those. This is the one shape in the suite whose
+    // subject is prose.
     let lib = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
@@ -137,15 +178,23 @@ fn source_diagnostic_fields_stay_private() {
 
 /// The collector is one concrete private type: no generic collector or the
 /// retired generic counter family reappears.
+///
+/// Read through the shared projection, like every other scan in this suite. Reading
+/// raw source made both halves lie in opposite directions: the live-subject half
+/// was satisfied by any doc comment or diagnostic message naming the type, so after
+/// a rename the "update this scan" guard kept passing while the two needles scanned
+/// for a concept the crate no longer had — and the absence half fired on the
+/// forbidden name written in a comment.
 #[test]
 fn the_collector_is_concrete_not_generic() {
     let mut declared = false;
     for path in src_files() {
         let source = fs::read_to_string(&path).expect("read source file");
-        declared |= source.contains("struct DiagnosticCollector");
+        let code = without_literals(&source);
+        declared |= code.contains("struct DiagnosticCollector");
         for forbidden in ["DiagnosticCollector<", "BoundedDiagnosticCounter"] {
             assert!(
-                !source.contains(forbidden),
+                !code.contains(forbidden),
                 "{} declares a generic collector shape: `{forbidden}`",
                 path.display()
             );
@@ -181,6 +230,7 @@ fn no_parse_tree_is_retained_for_a_query() {
             .join("analysis.rs"),
     )
     .expect("read the analysis fact owner");
+    let analysis = without_literals(&analysis);
     let body = analysis
         .split_once("pub struct AnalysisSnapshot {")
         .expect("the snapshot type is declared")
@@ -354,6 +404,7 @@ fn fact_coordinates_declare_private_fields() {
             .join("analysis.rs"),
     )
     .expect("read the analysis fact owner");
+    let analysis = without_literals(&analysis);
     let declaration = "pub(crate) struct FileRef(u16);";
     assert!(
         analysis.contains(declaration),
@@ -372,6 +423,7 @@ fn definition_fact_fields_stay_private() {
             .join("analysis.rs"),
     )
     .expect("read the analysis fact owner");
+    let analysis = without_literals(&analysis);
     let body = analysis
         .split_once("pub struct Definition {")
         .expect("the public definition fact is declared")
@@ -389,6 +441,8 @@ fn definition_fact_fields_stay_private() {
         .collect();
     assert_eq!(fields, ["file", "name_span", "declaration_range"]);
 
+    // Raw source, deliberately: the doctests being pinned live in doc comments,
+    // which the shared projection blanks.
     let lib = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
@@ -1921,11 +1975,66 @@ fn the_legacy_alias_expansion_bridge_is_gone() {
         );
     }
     // The unifier's concrete-name resolver went with it. Its name collides with the
-    // registry's live `named_type` lookup, so the absence is scoped to the file that
-    // held the deleted one rather than swept tree-wide.
+    // registry's live `named_type` lookup, so that ONE owner is excluded by path and
+    // everything else is swept: scoping the scan to the file the deleted resolver
+    // happened to live in made a resolver reintroduced in any sibling module
+    // invisible, and matching the literal `fn named_type(` made one reintroduced as
+    // `fn named_type<'a>(` invisible too, which is how this crate spells a generic
+    // free function.
+    let resolvers: Vec<(PathBuf, usize)> = production_occurrences("fn named_type")
+        .into_iter()
+        .filter(|(path, _)| src_relative(path) != NAMED_TYPE_OWNER)
+        .collect();
     assert!(
-        !production_code_of("lower/types.rs").contains("fn named_type("),
-        "`named_type` in `lower/types.rs` is deleted with the expression unifier it served",
+        resolvers.is_empty(),
+        "`named_type` is deleted with the expression unifier it served; the registry's \
+         own lookup in `{NAMED_TYPE_OWNER}` is the one live owner of that name: {resolvers:?}",
+    );
+    assert!(
+        !production_code_of(NAMED_TYPE_OWNER).is_empty()
+            && declares_fn(&production_code_of(NAMED_TYPE_OWNER), "named_type"),
+        "the excluded owner still declares the live lookup; if it moved, move the \
+         exclusion with it rather than widening the sweep's blind spot",
+    );
+}
+
+/// The one file whose `named_type` is the registry's live lookup rather than the
+/// deleted unifier's resolver.
+const NAMED_TYPE_OWNER: &str = "types/mod.rs";
+
+/// Whether `code` declares a function named exactly `name`, however its generic and
+/// lifetime parameters are written.
+///
+/// Matching `fn name(` matches one spelling of a declaration and misses the two
+/// this crate uses as readily — `fn name<'a>(` and `fn name<T>(` — so an absence
+/// gate written that way is evaded by adding a lifetime.
+fn declares_fn(code: &str, name: &str) -> bool {
+    let needle = format!("fn {name}");
+    code.match_indices(&needle).any(|(at, _)| {
+        code.as_bytes()
+            .get(at + needle.len())
+            .is_none_or(|byte| !is_ident_byte(*byte))
+    })
+}
+
+/// The plant probe for the declaration matcher: every spelling of the declaration
+/// is a hit, and a longer name that merely starts with it is not.
+#[test]
+fn the_declaration_matcher_sees_every_spelling_of_one_name() {
+    for spelling in [
+        "fn named_type(name: &str) {}",
+        "fn named_type<'a>(name: &'a str) {}",
+        "fn named_type<T>(name: T) {}",
+        "fn named_type() {}",
+    ] {
+        assert!(
+            declares_fn(spelling, "named_type"),
+            "`{spelling}` declares `named_type`",
+        );
+    }
+    assert!(
+        !declares_fn("fn named_type_of(name: &str) {}", "named_type"),
+        "a longer name that starts with it is a different declaration",
     );
 }
 
