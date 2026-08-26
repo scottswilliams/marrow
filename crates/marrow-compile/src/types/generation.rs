@@ -163,6 +163,21 @@ impl LimitCause {
         }
     }
 
+    /// The code the bound this cause names reports under.
+    ///
+    /// One owner for every channel that renders a refused declaration's retained
+    /// cause — the annotation channel, the member channel, and the covered-refusal
+    /// constructor all read this — so a steer and the budget's own located row can
+    /// never name two different limits for one crossing. Each channel deciding for
+    /// itself is how a signature refused across the generation bound came to cite
+    /// the instantiation bound instead.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Instantiations => Code::CheckInstantiationLimit.as_str(),
+            Self::Generation(_) => Code::CheckGenerationLimit.as_str(),
+        }
+    }
+
     /// Combine two limit causes for one provisional row or one annotation: the
     /// maximum of the severity order, so the fold is commutative and no
     /// dependency or discovery order can mask a terminal cause behind a continued

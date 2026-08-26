@@ -2811,3 +2811,36 @@ fn a_second_crossing_is_covered_rather_than_handed_the_first_crossing_row() {
         RefusalReport::ByCoveringPass,
     );
 }
+
+/// A type declaration refused across the generation bound retains that bound as its
+/// cause, so a sibling naming it steers under the code the terminal actually
+/// carries.
+///
+/// The member channel is the annotation channel's twin and had the same hole: every
+/// crossed bound collapsed to one answer with no cause in it, and both callers
+/// supplied the instantiation limit's code by hand. The one located row in this
+/// program is a `check.generation_limit`, so a sibling told to correct a
+/// `check.instantiation_limit` is pointed at a bound this compilation never crossed.
+#[test]
+fn a_member_refused_across_the_generation_bound_retains_the_budget_code() {
+    let args = vec!["int"; 65].join(",");
+    let diagnostics = diagnostics(&format!(
+        "module main\n\nstruct Pair<A,B> {{\n    first: A\n    second: B\n}}\n\nstruct Holder {{\n    value: Pair<{args}>\n}}\n\nstruct Uses {{\n    h: Holder\n}}\n\npub fn run(): int {{\n    return 0\n}}\n",
+    ));
+    assert!(
+        messages(&diagnostics)
+            .iter()
+            .any(|row| row.contains("`Holder` was declared")
+                && row.contains("Correct the reported `check.generation_limit`")),
+        "the sibling steers under the bound that refused `Holder`, which is the \
+         bound the one located row in this terminal names: {:#?}",
+        messages(&diagnostics),
+    );
+    assert!(
+        !messages(&diagnostics)
+            .iter()
+            .any(|row| row.contains("check.instantiation_limit")),
+        "and never under the instantiation limit, which nothing here crossed: {:#?}",
+        messages(&diagnostics),
+    );
+}

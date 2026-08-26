@@ -77,10 +77,10 @@ use admission::{
     AdmissionDirectory, BindingSettlement, DeclarationBinding, NameAdmission, TypeDeclId, WinnerId,
 };
 use build::{
-    RESERVED_PREFIX_UNITS, TerminalCoordinate, build_alias_table, build_nominals, declare_enums,
-    declare_records, declare_structs, fill_enums, fill_records, fill_structs, fill_template_bodies,
-    intern_alias_rows, intern_reserved_prefix, register_type_templates, reserved_templates,
-    validate_alias_targets,
+    MemberRefusal, RESERVED_PREFIX_UNITS, TerminalCoordinate, build_alias_table, build_nominals,
+    declare_enums, declare_records, declare_structs, fill_enums, fill_records, fill_structs,
+    fill_template_bodies, intern_alias_rows, intern_reserved_prefix, register_type_templates,
+    reserved_templates, validate_alias_targets,
 };
 use decl_coords::DeclarationCoordinates;
 use metadata::{DeclaredCounts, RowDirectory, RowDirectoryGuard};
@@ -3087,28 +3087,29 @@ impl<'src> TypeRegistry<'src> {
         Ok(unsupported(file, ty.span(), subject))
     }
 
-    /// The row a member whose type could not resolve is reported with: the causal
-    /// steer when the type names a declaration this project refused, the
-    /// subset-gap phrase when the name is genuinely outside the admitted set, and
-    /// `None` for the shared instantiation limit, which the monomorphization owner
-    /// reports once on its own.
+    /// What a member whose type could not resolve reports: the causal steer when
+    /// the type names a declaration this project refused, the subset-gap phrase
+    /// when the name is genuinely outside the admitted set, and for a crossed bound
+    /// the cause itself, whose row a covering pass publishes once.
     ///
     /// The one place a member-position resolution failure becomes a report, so a
     /// refused sibling declaration can never be described as an unsupported
-    /// language form.
+    /// language form — and the covered arm carries WHICH bound, because a
+    /// declaration retained under a code no row in the terminal carries points its
+    /// reader at a limit that was never crossed.
     pub(crate) fn member_refusal_row(
         &self,
         refusal: ResolveRefusal,
         file: &FileIdentity,
         span: SourceSpan,
         subject: &str,
-    ) -> Result<Option<SourceDiagnostic>, GenericInvariant> {
+    ) -> Result<MemberRefusal, GenericInvariant> {
         match refusal {
-            ResolveRefusal::Limit(_) => Ok(None),
-            ResolveRefusal::Unsupported => Ok(Some(unsupported(file, span, subject))),
+            ResolveRefusal::Limit(cause) => Ok(MemberRefusal::Covered(cause)),
+            ResolveRefusal::Unsupported => Ok(MemberRefusal::Row(unsupported(file, span, subject))),
             ResolveRefusal::RefusedDeclaration(id) => {
                 let summary = self.refusal(id)?;
-                Ok(Some(declaration_refused(file, span, summary)))
+                Ok(MemberRefusal::Row(declaration_refused(file, span, summary)))
             }
         }
     }

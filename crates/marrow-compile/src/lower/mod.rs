@@ -68,11 +68,10 @@ use crate::konst::{ConstRegistry, ConstScalar};
 use crate::scalar::ScalarType;
 use crate::types::{
     CollSpec, CollectionKind, EnumVariantSelection, GArg, GenerationSite, GenericDiagnostics,
-    GenericInvariant as LowerInvariant, GenericOwnerTxn, LimitCause, MintSite, NominalId,
-    OPTION_NONE, OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs,
-    ResolveError, ResolveRefusal, ShapeId, ShapePlan, ShapeProjection, StaticNamedType,
-    StructFieldProjection, SupportSet, TypeConstraint, TypeInstId, TypeMetadataSession,
-    TypeParamIndex, TypeRegistry,
+    GenericInvariant as LowerInvariant, GenericOwnerTxn, MintSite, NominalId, OPTION_NONE,
+    OPTION_SOME, ProductFieldProjection, RESULT_ERR, RESULT_OK, ReservedEnumArgs, ResolveError,
+    ResolveRefusal, ShapeId, ShapePlan, ShapeProjection, StaticNamedType, StructFieldProjection,
+    SupportSet, TypeConstraint, TypeInstId, TypeMetadataSession, TypeParamIndex, TypeRegistry,
 };
 
 /// Whether control continues past a statement or block, leaves it (via `return`,
@@ -297,16 +296,12 @@ pub(super) fn annotation_refusal_row(
     subject: &str,
 ) -> Result<AnnotationRefusal, LowerInvariant> {
     Ok(match refusal {
-        // The cause maps by its typed arm: a signature refused across a crossed
-        // generation bound must retain the budget's own code, not the
-        // instantiation limit's, or its steer would disagree with the located row
-        // the budget reports.
+        // The cause names its own bound: a signature refused across a crossed
+        // generation bound retains the budget's own code, not the instantiation
+        // limit's, or its steer disagrees with the located row the budget reports.
         ResolveRefusal::Limit(cause) => AnnotationRefusal {
             row: None,
-            code: match cause {
-                LimitCause::Instantiations => Code::CheckInstantiationLimit.as_str(),
-                LimitCause::Generation(_) => Code::CheckGenerationLimit.as_str(),
-            },
+            code: cause.code(),
         },
         ResolveRefusal::Unsupported => {
             let row = unsupported(file, span, subject);

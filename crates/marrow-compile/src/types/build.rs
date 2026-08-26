@@ -903,6 +903,19 @@ pub(super) struct TerminalCoordinate {
 /// so adding a `FileRef` rounds the pair to 32 rather than packing to 28.
 const _: () = assert!(size_of::<TerminalCoordinate>() == 32);
 
+/// What a member-position resolution failure reports.
+///
+/// Two arms rather than an `Option`, because the absence of a row is not the
+/// absence of a cause: a member refused across a bound owes its declaration that
+/// bound's code, and the pass that publishes the located row publishes exactly one.
+pub(crate) enum MemberRefusal {
+    /// The member's own report, at the member's own span.
+    Row(SourceDiagnostic),
+    /// The member is refused for a bound whose one located row a covering pass
+    /// publishes; the declaration retains that bound as its cause.
+    Covered(LimitCause),
+}
+
 /// Partition the alias declarations into the declared-name set and the acyclic
 /// targets, each still exactly as written. A duplicate alias name, or a name
 /// already written as a resource, struct, or enum, is a `check.name_conflict`
@@ -1831,7 +1844,7 @@ fn struct_fields(
     let mut field_defs = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut refusal = None;
-    let mut limited = false;
+    let mut limited: Option<LimitCause> = None;
     for member in &decl.members {
         let ResourceMember::Field(field) = member else {
             refuse_first(
@@ -1869,10 +1882,11 @@ fn struct_fields(
         // content is classified once and charged once rather than at each question.
         let field_shape = match registry.intern(&field.ty, declared.at, ParamEnv::default()) {
             Ok(shape) => shape,
-            // A crossing here is the shared instantiation limit, which the
-            // monomorphization owner reports once on its own.
-            Err(InternRefusal::Spelling(SpellingRefusal::Generation(_))) => {
-                limited = true;
+            // A crossing here is a public generation bound, whose one located row
+            // the covering pass publishes; the kind travels so the declaration's
+            // retained cause names the bound that actually refused it.
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation(crossed))) => {
+                limited = hold(limited, LimitCause::Generation(crossed.kind));
                 continue;
             }
             Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
@@ -1919,8 +1933,10 @@ fn struct_fields(
                     field.ty.span(),
                     "this struct field type",
                 )? {
-                    Some(row) => refuse_first(&mut refusal, diagnostics, declared, row),
-                    None => limited = true,
+                    MemberRefusal::Row(row) => {
+                        refuse_first(&mut refusal, diagnostics, declared, row);
+                    }
+                    MemberRefusal::Covered(cause) => limited = hold(limited, cause),
                 }
                 continue;
             }
@@ -1940,14 +1956,19 @@ fn struct_fields(
     }
     Ok(match (refusal, limited) {
         (Some(refusal), _) => DeclarationOccurrence::Refused(refusal),
-        // The shared instantiation limit reports once, at the monomorphization
-        // owner; this declaration is refused for a cause that pass owns.
-        (None, true) => DeclarationOccurrence::Refused(refuse_covered(
-            declared,
-            Code::CheckInstantiationLimit.as_str(),
-        )),
-        (None, false) => DeclarationOccurrence::Accepted((fields, field_defs)),
+        // The crossed bound reports once, at the pass that owns it; this
+        // declaration is refused for that cause and cites that cause's own code.
+        (None, Some(cause)) => {
+            DeclarationOccurrence::Refused(refuse_covered(declared, cause.code()))
+        }
+        (None, None) => DeclarationOccurrence::Accepted((fields, field_defs)),
     })
+}
+
+/// Keep the more severe of a declaration's crossed bounds, so which limit it cites
+/// does not depend on which member the walk reached first.
+fn hold(held: Option<LimitCause>, next: LimitCause) -> Option<LimitCause> {
+    Some(held.map_or(next, |held| held.join(next)))
 }
 
 /// One enum reserved in pass one: the file it was declared in, its declaration,
@@ -2617,14 +2638,14 @@ fn resource_member(
             )),
             Err(ResolveError::Refusal(refused)) => {
                 match registry.member_refusal_row(refused, file, field.ty.span(), subject)? {
-                    Some(row) => DeclarationOccurrence::Refused(refuse_row(diagnostics, at, row)),
-                    // The shared instantiation limit reports once, at the
-                    // monomorphization owner; this member is refused for a cause that
-                    // pass owns.
-                    None => DeclarationOccurrence::Refused(refuse_covered(
-                        at,
-                        Code::CheckInstantiationLimit.as_str(),
-                    )),
+                    MemberRefusal::Row(row) => {
+                        DeclarationOccurrence::Refused(refuse_row(diagnostics, at, row))
+                    }
+                    // The crossed bound reports once, at the pass that owns it; this
+                    // member is refused for that cause and cites that cause's code.
+                    MemberRefusal::Covered(cause) => {
+                        DeclarationOccurrence::Refused(refuse_covered(at, cause.code()))
+                    }
                 }
             }
             Err(ResolveError::Invariant(invariant)) => return Err(invariant),
