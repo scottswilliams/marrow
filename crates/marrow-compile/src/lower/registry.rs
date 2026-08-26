@@ -577,14 +577,14 @@ struct PreparedTemplate {
     ret: PreparedReturn,
 }
 
-/// Judge one planned annotation for the template owner: the causal steer exactly
-/// when the fold concludes a refused declaration, the plan otherwise.
+/// Judge one planned annotation for the template owner: every refused declaration
+/// the walk met, in the walk's order, or the plan.
 fn judged(records: &TypeRegistry, plan: ShapePlan) -> PreparedAnnotation {
-    match records.plan_judgment(&plan) {
-        Some(cause @ ResolveRefusal::RefusedDeclaration(_)) => {
-            PreparedAnnotation::Refused { cause }
-        }
-        _ => PreparedAnnotation::Abstract { plan },
+    let refused = records.plan_refused_provenance(&plan);
+    if refused.is_empty() {
+        PreparedAnnotation::Abstract { plan }
+    } else {
+        PreparedAnnotation::Refused { refused }
     }
 }
 

@@ -904,10 +904,15 @@ pub(super) struct TerminalCoordinate {
 /// so adding a `FileRef` rounds the pair to 32 rather than packing to 28.
 const _: () = assert!(size_of::<TerminalCoordinate>() == 32);
 
-/// Resolve the alias declarations to an alias-free name → target map. A
-/// duplicate alias name, or a name already written as a resource, struct, or
-/// enum, is a `check.name_conflict` naming the form it is first written as; an
-/// alias on a cyclic chain is a `check.recursion` and does not enter the map.
+/// Partition the alias declarations into the declared-name set and the acyclic
+/// targets, each still exactly as written. A duplicate alias name, or a name
+/// already written as a resource, struct, or enum, is a `check.name_conflict`
+/// naming the form it is first written as; an alias on a cyclic chain is a
+/// `check.recursion` and enters neither half.
+///
+/// What a target denotes is decided once, later: `intern_alias_rows` walks this
+/// partition in dependency order at the fill point and interns each target into
+/// the row a chained alias then resolves through in one lookup.
 pub(super) fn build_alias_table<'a>(
     named: &mut DeclarationLedger<String, NamedTypeKind>,
     aliases: &'a [(FileRef, FileIdentity, &'a AliasDecl)],

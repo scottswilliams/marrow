@@ -19,7 +19,8 @@
 
 use super::ltype::LTy;
 use crate::analysis::FileRef;
-use crate::types::{CompilerSpellingId, ResolveRefusal, ShapeId, SpanRow, TypeConstraint};
+use crate::decl::DeclarationRefusalId;
+use crate::types::{CompilerSpellingId, ShapeId, SpanRow, TypeConstraint};
 
 /// One declared type parameter: the phase-A spelling, its spans, and the
 /// constraint discriminant. The constraint is the typed fact `supports` wrote —
@@ -68,10 +69,13 @@ pub(in crate::lower) enum SignatureAnnotation {
     /// lowered type persists — an abstract type is proof-only and is constructed
     /// at the proof or after substitution.
     Abstract { shape: ShapeId, span: SpanRow },
-    /// A template annotation whose named declarations settled refused: the causal
-    /// steer and the whole-annotation span, and no shape.
+    /// A template annotation whose refusal content is refused declarations alone:
+    /// every one of their causes in the walk's own order, the whole-annotation
+    /// span, and no shape. Keeping the whole run rather than one picked cause is
+    /// what lets each refused name reach a reader, and carrying no shape is what
+    /// keeps an annotation the project refused out of unification.
     Refused {
-        cause: ResolveRefusal,
+        refused: Box<[DeclarationRefusalId]>,
         span: SpanRow,
     },
 }
@@ -433,8 +437,9 @@ pub(in crate::lower) enum PreparedAnnotation {
     /// The template owner's classification: the shape plan is the abstract
     /// descriptor's recipe, and nothing lowers until the proof or substitution.
     Abstract { plan: ShapePlan },
-    /// A template annotation whose named declarations settled refused.
-    Refused { cause: ResolveRefusal },
+    /// A template annotation whose refusal content is refused declarations alone:
+    /// their causes, in the walk's own order.
+    Refused { refused: Vec<DeclarationRefusalId> },
 }
 
 /// One prepared parameter, in written order, carrying the source coordinates its
@@ -526,10 +531,10 @@ fn commit_annotation(
                 span: span_row(records, span)?,
             }
         }
-        PreparedAnnotation::Refused { cause } => {
+        PreparedAnnotation::Refused { refused } => {
             record(EmitEvent::Committed(None));
             SignatureAnnotation::Refused {
-                cause,
+                refused: refused.into_boxed_slice(),
                 span: span_row(records, span)?,
             }
         }

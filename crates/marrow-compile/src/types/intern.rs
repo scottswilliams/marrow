@@ -35,7 +35,7 @@ use marrow_syntax::TypeExpr;
 use super::admission::{AdmissionDirectory, BindingSettlement, TypeDeclId};
 use super::shape::{AliasRow, ArenaExhausted, ShapeArena, ShapeHead, ShapeId, UnsupportedShape};
 use super::spelling::{CompilerSpellingId, CompilerSpellings, SpellingRefusal};
-use super::{Reserved, ResolveRefusal, TypeParamIndex};
+use super::{DeclarationRefusalId, Reserved, TypeParamIndex};
 use crate::analysis::FileRef;
 use crate::scalar::ScalarType;
 
@@ -447,42 +447,44 @@ pub(crate) struct ShapePlan {
 }
 
 impl ShapePlan {
-    /// What a resolver would conclude about the declarations this annotation
-    /// names, folded over the plan by the refusal lattice: a name whose winning
-    /// declaration was refused contributes its causal steer, an unresolvable
-    /// name or unadmitted form contributes the genuine gap, and everything
-    /// classified contributes nothing. `Some(RefusedDeclaration)` is the one
-    /// answer with a cause to steer to; a gap still dominates a steer, exactly as
-    /// the resolver's own join rules.
-    pub(crate) fn judgment(&self, admission: &AdmissionDirectory) -> Option<ResolveRefusal> {
-        let mut folded: Option<ResolveRefusal> = None;
+    /// Every declaration this annotation names whose winner settled refused, in
+    /// the walk's own order and each once — empty exactly when the annotation
+    /// names no refused declaration.
+    ///
+    /// Provenance is deliberately not the diagnostic join, which is lossy in both
+    /// directions where provenance need not be: two distinct refused declarations
+    /// meet there as the genuine gap, and a gap absorbs a refused declaration
+    /// entirely, so the fold answered `Unsupported` for annotations whose names
+    /// the project had resolved and refused — and the shape that answer commits
+    /// reaches unification, which reports a mismatch about text the source
+    /// resolved to nothing.
+    ///
+    /// A refused declaration therefore carries its cause and no shape whatever
+    /// else the annotation names. Nothing is lost by not deferring to a gap
+    /// beside it: an unresolvable name reports at the annotation on its own
+    /// account, and the mismatch the committed shape used to produce named
+    /// neither the gap nor the refusal.
+    pub(crate) fn refused_provenance(
+        &self,
+        admission: &AdmissionDirectory,
+    ) -> Vec<DeclarationRefusalId> {
+        let mut refused: Vec<DeclarationRefusalId> = Vec::new();
         for op in &self.ops {
-            let contribution = match op {
+            let winner = match op {
                 PlanOp::Named(winner)
                 | PlanOp::Applied {
                     head: ShapeHead::Declared(winner),
                     ..
-                } => match admission.settlement_of(*winner) {
-                    Some(BindingSettlement::Refused(id)) => {
-                        Some(ResolveRefusal::RefusedDeclaration(id))
-                    }
-                    _ => None,
-                },
-                PlanOp::UnresolvedName
-                | PlanOp::Root { .. }
-                | PlanOp::Unsupported(_)
-                | PlanOp::Applied {
-                    head: ShapeHead::Unresolved,
-                    ..
-                } => Some(ResolveRefusal::Unsupported),
-                _ => None,
+                } => *winner,
+                _ => continue,
             };
-            folded = match (folded, contribution) {
-                (Some(held), Some(next)) => Some(held.join(next)),
-                (held, next) => held.or(next),
-            };
+            if let Some(BindingSettlement::Refused(id)) = admission.settlement_of(winner)
+                && !refused.contains(&id)
+            {
+                refused.push(id);
+            }
         }
-        folded
+        refused
     }
 }
 

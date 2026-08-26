@@ -1544,12 +1544,19 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                     return None;
                 }
                 SignatureAnnotation::Abstract { shape, .. } => *shape,
-                SignatureAnnotation::Refused { cause, .. } => {
-                    self.reject_resolution(
-                        ResolveError::Refusal(*cause),
-                        argument.value.span(),
-                        "this parameter type",
-                    );
+                SignatureAnnotation::Refused { refused, .. } => {
+                    // Every refused declaration the annotation names steers, in
+                    // the walk's own order. Steering to one and dropping the rest
+                    // would leave a refused name in a written composite with no
+                    // reader at all, since the once-per-key steer the earlier
+                    // report already spent belongs to whichever cause was picked.
+                    for cause in refused {
+                        self.reject_resolution(
+                            ResolveError::Refusal(ResolveRefusal::RefusedDeclaration(*cause)),
+                            argument.value.span(),
+                            "this parameter type",
+                        );
+                    }
                     return None;
                 }
             };

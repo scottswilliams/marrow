@@ -3228,9 +3228,10 @@ impl<'src> TypeRegistry<'src> {
         .plan(ty, env)
     }
 
-    /// What a plan's named declarations settled as, for the owner's refused arm.
-    pub(crate) fn plan_judgment(&self, plan: &ShapePlan) -> Option<ResolveRefusal> {
-        plan.judgment(&self.admission)
+    /// The refused declarations a plan names, in traversal order, for the owner's
+    /// refused arm and the steers it owes.
+    pub(crate) fn plan_refused_provenance(&self, plan: &ShapePlan) -> Vec<DeclarationRefusalId> {
+        plan.refused_provenance(&self.admission)
     }
 
     /// Commit a prepared plan: replay its appends, reclassifying nothing.
@@ -3312,11 +3313,10 @@ impl<'src> TypeRegistry<'src> {
         })
     }
 
-    /// `FunctionAnnotationLegacyExpand` — the retained alias-expansion bridge.
-    ///
-    /// Build the registry: the alias table (duplicates, collisions with a declared
-    /// type name, and cycles rejected; targets pre-expanded to alias-free form and
-    /// validated against the known types), then the value types in two passes.
+    /// Build the registry: the aliases declare-then-fill (duplicates, collisions
+    /// with a declared type name, and cycles rejected at the declare half; each
+    /// surviving target interned into its row at the fill point and validated
+    /// against the known types after it), then the value types in two passes.
     ///
     /// Value types (the resource records, the dense structs, and the closed
     /// enums) are built declare-then-fill: pass one reserves every type's image

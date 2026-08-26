@@ -2577,6 +2577,148 @@ fn a_call_through_an_evicted_alias_parameter_steers_to_the_alias_cause() {
          `check.unsupported` report at the declaration of `A`.",
         "the use steers to the alias's own cause",
     );
+    // The whole spans, not the start points: a steer that widened onto the whole
+    // parameter or narrowed onto one segment keeps its start and moves only its
+    // end.
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|row| (row.span().start_byte, row.span().end_byte))
+            .collect::<Vec<_>>(),
+        vec![(13, 36), (52, 53)],
+        "each row covers exactly the written text it is about",
+    );
+    // The typed steer payload: the ledger namespace holding the refusal, the code
+    // the reader must act on, and where that report sits.
+    assert_steers_to(
+        &diagnostics,
+        DeclarationNamespace::NamedType,
+        "check.unsupported",
+        RefusalReport::AtDeclaration,
+    );
+}
+
+/// A composite annotation over two evicted aliases refuses whole and steers to
+/// both causes, in the order they are written: a shape normalized from refused
+/// names would reach unification and fabricate a mismatch about text the source
+/// resolved to nothing, and a single picked steer would hide the other cause.
+#[test]
+fn a_composite_over_two_evicted_aliases_steers_to_each_cause_in_written_order() {
+    let diagnostics = diagnostics(
+        "module main\n\n\
+         alias A = List<int,int>\n\
+         alias B = Map<int>\n\n\
+         fn take<T>(x: Map<A, B>, t: T): int {\n\
+         \x20   return 1\n\
+         }\n\n\
+         pub fn run(): int {\n\
+         \x20   return take(1, 2)\n\
+         }\n",
+    );
+    assert_eq!(
+        rows(&diagnostics),
+        vec![
+            ("src/main.mw", "check.unsupported", 3, 1),
+            ("src/main.mw", "check.unsupported", 4, 1),
+            ("src/main.mw", "check.unsupported", 6, 15),
+            ("src/main.mw", "check.unsupported", 11, 17),
+        ],
+        "both alias refusals, then one steer per cause and nothing fabricated: {:#?}",
+        messages(&diagnostics),
+    );
+    assert!(
+        messages(&diagnostics)[2].starts_with("`A` was declared"),
+        "the first written cause steers first, where the annotation is written",
+    );
+    assert!(
+        messages(&diagnostics)[3].starts_with("`B` was declared"),
+        "the second cause reaches the argument the annotation types, and the \
+         `check.type` mismatch that stood here — `expected a Map, found `int`` — \
+         is gone with the shape that fabricated it",
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|row| (row.span().start_byte, row.span().end_byte))
+            .collect::<Vec<_>>(),
+        vec![(13, 36), (37, 55), (71, 80), (147, 148)],
+        "each row covers exactly the written text it is about: the two alias \
+         targets, the whole composite annotation, and the argument",
+    );
+    assert_steers_to(
+        &diagnostics,
+        DeclarationNamespace::NamedType,
+        "check.unsupported",
+        RefusalReport::AtDeclaration,
+    );
+}
+
+/// A refused declaration written beside a genuine gap keeps both readers: the gap
+/// reports at the annotation on its own account, and the refused name still steers
+/// at the use.
+///
+/// This is the arm that decides whether the carrier defers to a gap. It does not:
+/// deferring committed a shape, and the mismatch that shape produced at the call —
+/// `expected a Map, found `int`` — named neither the unresolvable name nor the
+/// refused one, so the deferral bought a fabrication and no report. The sibling
+/// below is the same annotation with nothing refused in it, holding today's bytes
+/// exactly: the change reaches annotations naming a refused declaration and no
+/// others.
+#[test]
+fn a_gap_written_beside_a_refused_name_reports_the_gap_and_still_steers_the_name() {
+    let with_refusal = diagnostics(
+        "module main\n\n\
+         alias A = List<int,int>\n\n\
+         fn take<T>(x: Map<Missing, A>, t: T): int {\n\
+         \x20   return 1\n\
+         }\n\n\
+         pub fn run(): int {\n\
+         \x20   return take(1, 2)\n\
+         }\n",
+    );
+    assert_eq!(
+        rows(&with_refusal),
+        vec![
+            ("src/main.mw", "check.unsupported", 3, 1),
+            ("src/main.mw", "check.unsupported", 5, 15),
+            ("src/main.mw", "check.unsupported", 10, 17),
+        ],
+        "the alias's refusal, the unresolvable name's own report at the whole \
+         annotation, and the refused name's steer at the argument — no fabricated \
+         mismatch between them: {:#?}",
+        messages(&with_refusal),
+    );
+    assert_eq!(
+        messages(&with_refusal)[1],
+        "this parameter type is not yet supported on the beta line",
+        "the gap keeps the report it would have had with no refusal beside it",
+    );
+    assert_steers_to(
+        &with_refusal,
+        DeclarationNamespace::NamedType,
+        "check.unsupported",
+        RefusalReport::AtDeclaration,
+    );
+
+    let without_refusal = diagnostics(
+        "module main\n\n\
+         fn take<T>(x: Map<int, Missing>, t: T): int {\n\
+         \x20   return 1\n\
+         }\n\n\
+         pub fn run(): int {\n\
+         \x20   return take(1, 2)\n\
+         }\n",
+    );
+    assert_eq!(
+        rows(&without_refusal),
+        vec![
+            ("src/main.mw", "check.unsupported", 3, 15),
+            ("src/main.mw", "check.type", 8, 17),
+        ],
+        "an annotation naming no refused declaration commits its shape and reports \
+         from unification exactly as before: {:#?}",
+        messages(&without_refusal),
+    );
 }
 
 /// A monomorphic signature refused across the generation bound retains the
