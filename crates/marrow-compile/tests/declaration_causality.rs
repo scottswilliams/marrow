@@ -33,6 +33,8 @@ mod project_capture;
 /// The member-namespace family, lifted into its own file at the workspace line cap
 /// and reading this file's helpers. It stays in this binary because it asserts the
 /// same declaration-ledger facts these fixtures do.
+#[path = "declaration_causality/bound_crossings.rs"]
+mod bound_crossings;
 #[path = "declaration_causality/member_namespaces.rs"]
 mod member_namespaces;
 
@@ -101,6 +103,32 @@ fn rows(diagnostics: &[SourceDiagnostic]) -> Vec<(&str, &str, u32, u32)> {
         .map(|row| {
             let span = row.span();
             (row.file().as_str(), row.code(), span.line, span.column)
+        })
+        .collect()
+}
+
+/// Every row at full fidelity: the narrow shape plus the whole span and the
+/// message.
+///
+/// `rows` deliberately projects `(file, code, line, column)`, which is the shape a
+/// red asserts about WHERE a report sits. It cannot see an end span that moved, a
+/// message that changed, or a fabricated row that happens to land on an already
+/// asserted coordinate — so a golden claiming a complete ordered outcome asserts
+/// this one instead, and keeps `rows` for the cases whose claim really is positional.
+fn full_rows(diagnostics: &[SourceDiagnostic]) -> Vec<(&str, &str, u32, u32, usize, usize, &str)> {
+    diagnostics
+        .iter()
+        .map(|row| {
+            let span = row.span();
+            (
+                row.file().as_str(),
+                row.code(),
+                span.line,
+                span.column,
+                span.start_byte,
+                span.end_byte,
+                row.message(),
+            )
         })
         .collect()
 }
@@ -2653,20 +2681,68 @@ fn a_composite_over_two_evicted_aliases_steers_to_each_cause_in_written_order() 
     );
 }
 
-/// A refused declaration written beside a genuine gap keeps both readers: the gap
-/// reports at the annotation on its own account, and the refused name still steers
-/// at the use.
+/// A refused declaration written beside a genuine gap drops no report that
+/// previously existed, and the fabricated mismatch between them is gone.
 ///
-/// This is the arm that decides whether the carrier defers to a gap. It does not:
-/// deferring committed a shape, and the mismatch that shape produced at the call —
-/// `expected a Map, found `int`` — named neither the unresolvable name nor the
-/// refused one, so the deferral bought a fabrication and no report. The sibling
-/// below is the same annotation with nothing refused in it, holding today's bytes
-/// exactly: the change reaches annotations naming a refused declaration and no
-/// others.
+/// This is the arm that decides whether the carrier defers to a gap. It does not,
+/// and the grounds are measured rather than argued: with the deferral in place this
+/// program reported the alias refusal, one steer, and `expected a Map, found `int``
+/// at the call — a mismatch naming neither the unresolvable name nor the refused
+/// one — and it reported nothing about `Missing` at all. Removing the deferral
+/// removes the mismatch and loses no row, because the annotation's one report was
+/// already spent on the first refusal the resolver reached.
+///
+/// Both operand orders are pinned. Map resolution is key-first and short-circuits,
+/// so which refusal the annotation reaches depends on which side is written first,
+/// and the A-first case is the one the measurement was made on. The third fixture
+/// is the same annotation with nothing refused in it, holding today's bytes exactly
+/// — the change reaches annotations naming a refused declaration and no others.
 #[test]
-fn a_gap_written_beside_a_refused_name_reports_the_gap_and_still_steers_the_name() {
-    let with_refusal = diagnostics(
+fn a_gap_written_beside_a_refused_name_drops_no_report_and_fabricates_none() {
+    // A first: the refused alias is the key, so the annotation's own report is the
+    // steer to it and `Missing` is never reached. This is the measured case.
+    let refused_first = diagnostics(
+        "module main\n\n\
+         alias A = List<int,int>\n\n\
+         fn take<T>(x: Map<A, Missing>, t: T): int {\n\
+         \x20   return 1\n\
+         }\n\n\
+         pub fn run(): int {\n\
+         \x20   return take(1, 2)\n\
+         }\n",
+    );
+    assert_eq!(
+        full_rows(&refused_first),
+        vec![
+            (
+                "src/main.mw",
+                "check.unsupported",
+                3,
+                1,
+                13,
+                36,
+                "the target type of alias `A` is not yet supported on the beta line",
+            ),
+            (
+                "src/main.mw",
+                "check.unsupported",
+                5,
+                15,
+                52,
+                67,
+                "`A` was declared, but its declaration was refused. A refused \
+                 declaration keeps its name and binds no value, so this use cannot \
+                 resolve. Correct the `check.unsupported` report at the declaration \
+                 of `A`.",
+            ),
+        ],
+        "the alias's refusal and the annotation's steer to it, whole: no third row, \
+         and in particular no mismatch fabricated at the call",
+    );
+
+    // The operand order reversed: the gap is the key, so the annotation's own report
+    // is the gap's, and the refused name still reaches a reader at the argument.
+    let gap_first = diagnostics(
         "module main\n\n\
          alias A = List<int,int>\n\n\
          fn take<T>(x: Map<Missing, A>, t: T): int {\n\
@@ -2677,30 +2753,47 @@ fn a_gap_written_beside_a_refused_name_reports_the_gap_and_still_steers_the_name
          }\n",
     );
     assert_eq!(
-        rows(&with_refusal),
+        full_rows(&gap_first),
         vec![
-            ("src/main.mw", "check.unsupported", 3, 1),
-            ("src/main.mw", "check.unsupported", 5, 15),
-            ("src/main.mw", "check.unsupported", 10, 17),
+            (
+                "src/main.mw",
+                "check.unsupported",
+                3,
+                1,
+                13,
+                36,
+                "the target type of alias `A` is not yet supported on the beta line",
+            ),
+            (
+                "src/main.mw",
+                "check.unsupported",
+                5,
+                15,
+                52,
+                67,
+                "this parameter type is not yet supported on the beta line",
+            ),
+            (
+                "src/main.mw",
+                "check.unsupported",
+                10,
+                17,
+                134,
+                135,
+                "`A` was declared, but its declaration was refused. A refused \
+                 declaration keeps its name and binds no value, so this use cannot \
+                 resolve. Correct the `check.unsupported` report at the declaration \
+                 of `A`.",
+            ),
         ],
-        "the alias's refusal, the unresolvable name's own report at the whole \
-         annotation, and the refused name's steer at the argument — no fabricated \
-         mismatch between them: {:#?}",
-        messages(&with_refusal),
-    );
-    assert_eq!(
-        messages(&with_refusal)[1],
-        "this parameter type is not yet supported on the beta line",
-        "the gap keeps the report it would have had with no refusal beside it",
-    );
-    assert_steers_to(
-        &with_refusal,
-        DeclarationNamespace::NamedType,
-        "check.unsupported",
-        RefusalReport::AtDeclaration,
+        "the gap keeps the report it would have had with no refusal beside it, and \
+         the refused name steers at the argument instead of the call fabricating a \
+         mismatch",
     );
 
-    let without_refusal = diagnostics(
+    // Nothing refused: the annotation commits its shape and unification reports from
+    // it exactly as before.
+    let unrefused = diagnostics(
         "module main\n\n\
          fn take<T>(x: Map<int, Missing>, t: T): int {\n\
          \x20   return 1\n\
@@ -2710,137 +2803,27 @@ fn a_gap_written_beside_a_refused_name_reports_the_gap_and_still_steers_the_name
          }\n",
     );
     assert_eq!(
-        rows(&without_refusal),
+        full_rows(&unrefused),
         vec![
-            ("src/main.mw", "check.unsupported", 3, 15),
-            ("src/main.mw", "check.type", 8, 17),
+            (
+                "src/main.mw",
+                "check.unsupported",
+                3,
+                15,
+                27,
+                44,
+                "this parameter type is not yet supported on the beta line",
+            ),
+            (
+                "src/main.mw",
+                "check.type",
+                8,
+                17,
+                111,
+                112,
+                "expected a Map, found `int`",
+            ),
         ],
-        "an annotation naming no refused declaration commits its shape and reports \
-         from unification exactly as before: {:#?}",
-        messages(&without_refusal),
-    );
-}
-
-/// A monomorphic signature refused across the generation bound retains the
-/// budget's own cause — not the instantiation limit's — and its uses steer under
-/// that same code, beside the budget's one located row.
-///
-/// The over-bound argument list hides inside a template body, so the crossing is
-/// only reachable through the delegated fill the parameter's annotation performs:
-/// the declaration compiles clean until `g` mints `Box<int>`, the fill meets the
-/// sixty-five-argument member, and the refused charge crosses with the
-/// generic-parameters kind. Erasing that kind into `check.instantiation_limit`
-/// is exactly the disagreement this pins against.
-#[test]
-fn a_signature_refused_across_the_generation_bound_steers_under_the_budget_code() {
-    let args = vec!["int"; 65].join(",");
-    let diagnostics = diagnostics(&format!(
-        "module main\n\nstruct Pair<A,B> {{\n    first: A\n    second: B\n}}\n\nstruct Box<T> {{\n    value: Pair<{args}>\n}}\n\nfn g(x: Box<int>): int {{\n    return 0\n}}\n\npub fn run(): int {{\n    return g(0)\n}}\n",
-    ));
-    assert_eq!(
-        rows(&diagnostics),
-        vec![
-            ("src/main.mw", "check.generation_limit", 17, 12),
-            ("src/main.mw", "check.generation_limit", 12, 9),
-        ],
-        "the use's steer at the call and the budget's one located row at the \
-         refused parameter annotation, both under the budget's own code: {:#?}",
-        messages(&diagnostics),
-    );
-    assert_eq!(
-        messages(&diagnostics)[0],
-        "`g` was declared, but its declaration was refused. A refused declaration \
-         keeps its name and binds no value, so this use cannot resolve. Correct \
-         the reported `check.generation_limit`.",
-        "the steer names the budget's code, not the instantiation limit's",
-    );
-}
-
-/// A declaration refused at its own crossing never carries a located row belonging
-/// to a different declaration.
-///
-/// Each class's crossing slot keeps its FIRST crossing's location, and the
-/// nonterminal annotation channel does not drain it — a monomorphic signature
-/// refused across the generation bound leaves its row pending across the whole
-/// owner. The next declaration to cross the same bound has no row of its own, and
-/// a taker that answered with whatever the slot held handed it `g`'s row, which
-/// `refuse_row` then stamped as `wide`'s own `AtDeclaration` cause: one
-/// declaration's location published as another declaration's refusal. `wide` is
-/// covered by the row that stands, and says so.
-#[test]
-fn a_second_crossing_is_covered_rather_than_handed_the_first_crossing_row() {
-    let args = vec!["int"; 65].join(",");
-    let wide = (0..=64)
-        .map(|index| format!("T{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let diagnostics = diagnostics(&format!(
-        "module main\n\nstruct Pair<A,B> {{\n    first: A\n    second: B\n}}\n\nstruct Box<T> {{\n    value: Pair<{args}>\n}}\n\nfn g(x: Box<int>): int {{\n    return 0\n}}\n\nfn wide<{wide}>(y: int): int {{\n    return y\n}}\n\npub fn run(): int {{\n    return wide(0)\n}}\n",
-    ));
-    assert_eq!(
-        rows(&diagnostics)
-            .iter()
-            .filter(|(_, code, _, _)| *code == "check.generation_limit")
-            .count(),
-        2,
-        "the use's steer and the budget's one located row: {:#?}",
-        rows(&diagnostics),
-    );
-    let located: Vec<(u32, u32)> = diagnostics
-        .iter()
-        .filter(|row| {
-            row.message()
-                .starts_with("compiling this program generates")
-        })
-        .map(|row| (row.span().line, row.span().column))
-        .collect();
-    assert_eq!(
-        located,
-        vec![(12, 9)],
-        "one located crossing row, at the annotation that caused it — not \
-         republished at the later declaration that met the same bound: {:#?}",
-        rows(&diagnostics),
-    );
-    // The steer is the FIRST row here, not the last: the located crossing is
-    // published by the seam's merge after every owner has run, which is exactly
-    // what leaves it at `g` instead of republished at `wide`.
-    assert_steers_to(
-        &diagnostics[..1],
-        DeclarationNamespace::GenericFunction,
-        "check.generation_limit",
-        RefusalReport::ByCoveringPass,
-    );
-}
-
-/// A type declaration refused across the generation bound retains that bound as its
-/// cause, so a sibling naming it steers under the code the terminal actually
-/// carries.
-///
-/// The member channel is the annotation channel's twin and had the same hole: every
-/// crossed bound collapsed to one answer with no cause in it, and both callers
-/// supplied the instantiation limit's code by hand. The one located row in this
-/// program is a `check.generation_limit`, so a sibling told to correct a
-/// `check.instantiation_limit` is pointed at a bound this compilation never crossed.
-#[test]
-fn a_member_refused_across_the_generation_bound_retains_the_budget_code() {
-    let args = vec!["int"; 65].join(",");
-    let diagnostics = diagnostics(&format!(
-        "module main\n\nstruct Pair<A,B> {{\n    first: A\n    second: B\n}}\n\nstruct Holder {{\n    value: Pair<{args}>\n}}\n\nstruct Uses {{\n    h: Holder\n}}\n\npub fn run(): int {{\n    return 0\n}}\n",
-    ));
-    assert!(
-        messages(&diagnostics)
-            .iter()
-            .any(|row| row.contains("`Holder` was declared")
-                && row.contains("Correct the reported `check.generation_limit`")),
-        "the sibling steers under the bound that refused `Holder`, which is the \
-         bound the one located row in this terminal names: {:#?}",
-        messages(&diagnostics),
-    );
-    assert!(
-        !messages(&diagnostics)
-            .iter()
-            .any(|row| row.contains("check.instantiation_limit")),
-        "and never under the instantiation limit, which nothing here crossed: {:#?}",
-        messages(&diagnostics),
+        "an annotation naming no refused declaration holds today's bytes exactly",
     );
 }

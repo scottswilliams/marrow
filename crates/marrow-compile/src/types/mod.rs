@@ -1386,10 +1386,12 @@ pub(crate) struct TypeRegistry<'src> {
     ///
     /// The kind-specific tables below stay the authority for what an *accepted*
     /// name resolves to and for image order; this ledger is the authority for
-    /// whether a name was declared at all. A refused declaration is dropped from
-    /// its table exactly as before — so no construction or match resolves against
-    /// a broken type — and is retained here, so the use that can no longer resolve
-    /// is steered to the cause instead of being told the name was never written.
+    /// whether a name was declared at all. A refused declaration keeps the row it
+    /// reserved in its table, addressable by id so the ids around it do not move,
+    /// and its refused settlement excludes that row from every lookup keyed on a
+    /// source name — so no construction or match resolves against a broken type —
+    /// while the ledger retains the name, so the use that can no longer resolve is
+    /// steered to the cause instead of being told the name was never written.
     named: DeclarationLedger<String, NamedTypeKind>,
     /// Every member declared by a resource record or one of its unkeyed groups,
     /// accepted or refused, in declaration order.
