@@ -672,12 +672,15 @@ mod tests {
         assert_eq!(budget.minted_spent(), MAX_MINTED_UNITS);
         assert!(!budget.crossed(), "the exact bound is admitted");
 
+        let first = budget
+            .charge_minted(1, site(&file, LATER_SPAN))
+            .expect_err("one unit past the bound crosses");
         assert_eq!(
-            budget.charge_minted(1, site(&file, LATER_SPAN)),
-            Err(GenerationCrossed {
+            first,
+            GenerationCrossed {
                 kind: GenerationKind::MintedUnits,
                 located: true,
-            })
+            }
         );
         assert_eq!(budget.crossed_kind(), Some(GenerationKind::MintedUnits));
         assert_eq!(budget.minted_spent(), MAX_MINTED_UNITS);
@@ -695,12 +698,7 @@ mod tests {
              crossing's, which belongs to another operation"
         );
 
-        let diagnostic = budget
-            .take_located(GenerationCrossed {
-                kind: GenerationKind::MintedUnits,
-                located: true,
-            })
-            .expect("the crossing is located");
+        let diagnostic = budget.take_located(first).expect("the crossing is located");
         assert_eq!(located(&diagnostic), ("check.generation_limit", LATER_SPAN));
     }
 
@@ -715,19 +713,17 @@ mod tests {
         );
         assert!(!budget.crossed(), "exactly the bound is admitted");
 
+        let first = budget
+            .check_generic_params(MAX_GENERIC_PARAMS + 1, site(&file, LATER_SPAN))
+            .expect_err("one parameter past the bound crosses");
         assert_eq!(
-            budget.check_generic_params(MAX_GENERIC_PARAMS + 1, site(&file, LATER_SPAN)),
-            Err(GenerationCrossed {
+            first,
+            GenerationCrossed {
                 kind: GenerationKind::GenericParams,
                 located: true,
-            })
+            }
         );
-        let diagnostic = budget
-            .take_located(GenerationCrossed {
-                kind: GenerationKind::GenericParams,
-                located: true,
-            })
-            .expect("the crossing is located");
+        let diagnostic = budget.take_located(first).expect("the crossing is located");
         assert_eq!(located(&diagnostic), ("check.generation_limit", LATER_SPAN));
     }
 
@@ -818,6 +814,54 @@ mod tests {
             ("check.generation_limit", SPAN),
             "the first crossing keeps its span and its kind"
         );
+    }
+
+    /// With BOTH slots holding a located row, a fold is answered from its OWN
+    /// crossing's class.
+    ///
+    /// The taker makes two independent promises: it refuses a crossing that located
+    /// nothing, and it answers from that crossing's own class slot. Only the first
+    /// had a red — every integration case reaching the second is same-class, so the
+    /// `located` guard returns before a slot is ever chosen, and replacing the slot
+    /// selection with the priority drain left the whole tree green. This is the
+    /// state the durable phase produces and the signature owners then meet: a
+    /// terminal minted-units row pending from a member walk that collapsed its
+    /// refusal and carried on, and a continued generic-parameters row from a later
+    /// declaration's own crossing.
+    #[test]
+    fn a_fold_is_answered_from_its_own_class_while_both_slots_hold_a_row() {
+        let file = file();
+        let budget = GenerationBudget::default();
+
+        let terminal = budget
+            .charge_minted(MAX_MINTED_UNITS + 1, site(&file, SPAN))
+            .expect_err("the minted bound crosses");
+        let continued = budget
+            .check_generic_params(MAX_GENERIC_PARAMS + 1, site(&file, LATER_SPAN))
+            .expect_err("the generic-parameter bound crosses");
+        assert!(
+            terminal.located && continued.located,
+            "each is the first crossing of its own class, so each located a row"
+        );
+
+        // The continued crossing's fold runs first, and is answered with ITS row.
+        // Terminal-first priority would hand it the minted-units row here, which is
+        // another operation's location published as this declaration's cause.
+        let folded = budget
+            .take_located(continued)
+            .expect("the continued crossing located a row");
+        assert_eq!(
+            located(&folded),
+            ("check.generation_limit", LATER_SPAN),
+            "the fold is answered from the continued slot, not from whichever slot a \
+             fixed priority would reach first"
+        );
+
+        // And the terminal row is still there, untaken, for the seam that publishes it.
+        let drained = budget
+            .take_located(terminal)
+            .expect("the terminal crossing's row was not spent by the other class's fold");
+        assert_eq!(located(&drained), ("check.generation_limit", SPAN));
     }
 
     #[test]
