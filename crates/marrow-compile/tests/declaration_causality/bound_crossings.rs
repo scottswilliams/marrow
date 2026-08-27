@@ -8,7 +8,8 @@
 //! so a fixture over one of them cannot stand for the others.
 
 use super::{
-    DeclarationNamespace, RefusalReport, assert_steers_to, diagnostics, full_rows, messages, rows,
+    DeclarationNamespace, RefusalReport, assert_steers_to, diagnostics, diagnostics_of, full_rows,
+    messages, rows, with_minted_ids,
 };
 
 /// A monomorphic signature refused across the generation bound retains the
@@ -205,5 +206,85 @@ fn a_member_refused_across_the_generation_bound_retains_the_budget_code() {
         DeclarationNamespace::ResourceMember,
         "check.generation_limit",
         RefusalReport::ByCoveringPass,
+    );
+}
+
+/// The three positions that admit only a scalar steer a refused declaration to its
+/// own cause instead of calling the position unsupported.
+///
+/// A constant's type, a store key column, and a keyed group's member each resolve
+/// their annotation and keep only "is it a scalar". That collapsed five different
+/// statements into one: the scalar, a name the project resolved and REFUSED, a shape
+/// that is genuinely not a scalar, a bound the charge crossed, and the normalization
+/// owner failing. The reader whose `Wide` was refused across the generation bound was
+/// told the position is not yet supported — a true sentence about the shape and the
+/// wrong one about their program, which the declaration ledger can answer exactly.
+#[test]
+fn a_scalar_only_position_naming_a_refused_declaration_steers_to_its_cause() {
+    let wide = (0..=64)
+        .map(|index| format!("T{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = vec!["int"; 65].join(",");
+
+    let constant = diagnostics(&format!(
+        "module main\n\nstruct Wide<{wide}> {{\n    value: T0\n}}\n\nconst limit: Wide<{args}> = 1\n\npub fn run(): int {{\n    return 0\n}}\n",
+    ));
+    assert!(
+        messages(&constant)
+            .iter()
+            .any(|row| row.contains("`Wide` was declared")
+                && row.contains("`check.generation_limit`")),
+        "the constant's annotation steers to the refused declaration: {:#?}",
+        rows(&constant),
+    );
+    assert!(
+        !messages(&constant)
+            .iter()
+            .any(|row| row.contains("this constant type")),
+        "and does not call the position unsupported: {:#?}",
+        rows(&constant),
+    );
+
+    // A store key column, whose owner answers through its own refusal channel.
+    let key = diagnostics(&format!(
+        "module main\n\nstruct Wide<{wide}> {{\n    value: T0\n}}\n\nresource Widget {{\n    required name: string\n}}\n\nstore ^items[id: Wide<{args}>]: Widget\n\npub fn run(): int {{\n    return 0\n}}\n",
+    ));
+    assert!(
+        messages(&key)
+            .iter()
+            .any(|row| row.contains("`Wide` was declared")),
+        "the key column steers to the refused declaration: {:#?}",
+        rows(&key),
+    );
+    assert!(
+        !messages(&key)
+            .iter()
+            .any(|row| row.contains("this key type")),
+        "and does not call the position unsupported: {:#?}",
+        rows(&key),
+    );
+
+    // A keyed group's member, whose owner answers through the identity walk.
+    let sources = vec![(
+        "src/main.mw",
+        format!(
+            "module main\n\nstruct Wide<{wide}> {{\n    value: T0\n}}\n\nresource Widget {{\n    required name: string\n\n    notes[nid: int] {{\n        required body: Wide<{args}>\n    }}\n}}\n\nstore ^items[id: int]: Widget\n\npub fn run(): int {{\n    return 0\n}}\n",
+        ),
+    )];
+    let member = diagnostics_of(&with_minted_ids(&sources));
+    assert!(
+        messages(&member)
+            .iter()
+            .any(|row| row.contains("`Wide` was declared")),
+        "the keyed member steers to the refused declaration: {:#?}",
+        rows(&member),
+    );
+    assert!(
+        !messages(&member)
+            .iter()
+            .any(|row| row.contains("a non-scalar field")),
+        "and does not call the position a non-scalar field: {:#?}",
+        rows(&member),
     );
 }

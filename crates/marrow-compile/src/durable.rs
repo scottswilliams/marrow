@@ -45,13 +45,13 @@ use crate::compile::admitted;
 use crate::decl::{
     Binding, DeclarationBudget, DeclarationIndexDrift, DeclarationLedger, DeclarationNamespace,
     DeclarationOccurrence, DeclarationRefusalId, DeclarationRefusalSummary, DeclarationSite,
-    RefusalReport, refuse_covered, refuse_row,
+    RefusalReport, declaration_refused, refuse_covered, refuse_row,
 };
 use crate::demand::{DurableNaming, PathSigil};
 use crate::diag::{DiagnosticCollector, IdentityGap, SourceDiagnostic, StagedDiagnostics};
 use crate::scalar::ScalarType;
 use crate::types::{
-    BuildError, GArg, GenericInvariant, InternRefusal, ParamEnv, RecordInfo, TypeMetadataSession,
+    BuildError, GArg, GenericInvariant, RecordInfo, ScalarClassification, TypeMetadataSession,
     TypeRegistry,
 };
 
@@ -1542,24 +1542,41 @@ fn resolve_key_scalars(
     let span = keys.span();
     let mut scalars = Vec::with_capacity(keys.rows().len());
     for column in keys.rows() {
-        // A key column is a scalar spelling or it is not a key. Normalizing it
-        // charges nothing in the first case, and in the second the shape it produces
-        // is refused below whether or not the charge succeeded — so a crossed budget
-        // and a refused shape reach the reader as the same true statement about the
-        // column, and only an exhausted arena is a coherence failure.
-        let scalar = match records.intern(column.ty, at, ParamEnv::default()) {
-            Ok(shape) => records.shape_scalar(shape),
-            Err(InternRefusal::Spelling(_)) => None,
-            Err(InternRefusal::Arena) => {
-                return Err(KeyScalarRefusal::Invariant(GenericInvariant::Normalization));
+        // A key column is a scalar spelling or it is not a key — and which of those
+        // it is, and why, are separate answers. A column naming a declaration this
+        // project refused is steered to that declaration's cause; a crossed budget
+        // reaches the reader as the bound it crossed; only the normalization owner
+        // failing is a coherence failure.
+        let key = match records.classify_scalar(column.ty, at) {
+            ScalarClassification::Scalar(scalar) => scalar,
+            ScalarClassification::RefusedDeclaration(id) => {
+                let summary = records
+                    .refusal(id)
+                    .map_err(|_| KeyScalarRefusal::Invariant(GenericInvariant::Normalization))?;
+                return Err(KeyScalarRefusal::Row(Box::new(declaration_refused(
+                    file, span, summary,
+                ))));
             }
-        };
-        let Some(key) = scalar else {
-            return Err(KeyScalarRefusal::Row(Box::new(unsupported(
-                file,
-                span,
-                "this key type",
-            ))));
+            ScalarClassification::Crossed(cause) => {
+                return Err(KeyScalarRefusal::Row(Box::new(SourceDiagnostic::at(
+                    cause.code(),
+                    file,
+                    span,
+                    "this key type could not be normalized within the compilation's \
+                     generation bounds"
+                        .to_string(),
+                ))));
+            }
+            ScalarClassification::Invariant(invariant) => {
+                return Err(KeyScalarRefusal::Invariant(invariant));
+            }
+            ScalarClassification::NotAScalar => {
+                return Err(KeyScalarRefusal::Row(Box::new(unsupported(
+                    file,
+                    span,
+                    "this key type",
+                ))));
+            }
         };
         // The closed orderable durable-key scalar set (frozen at C04): int, string,
         // bool, bytes, date, and instant. `duration` is a span, not an identity, so
@@ -1682,6 +1699,16 @@ impl<'a> IdentityResolver<'a> {
     /// steer names the first thing that went wrong rather than the last.
     fn refuse(&mut self, refusal: DurableRefusal<'_>) {
         let summary = refuse_store(self.diagnostics, self.declared, refusal);
+        if self.refusal.is_none() {
+            self.refusal = Some(summary);
+        }
+    }
+
+    /// Refuse with a row another owner built — a steer to a refused declaration, or
+    /// a crossed bound's own code — keeping the first refusal as the retained cause
+    /// exactly as [`Self::refuse`] does.
+    fn refuse_row(&mut self, row: SourceDiagnostic) {
+        let summary = crate::decl::refuse_row(self.diagnostics, self.declared, row);
         if self.refusal.is_none() {
             self.refusal = Some(summary);
         }
@@ -2232,24 +2259,45 @@ impl<'a> IdentityResolver<'a> {
             });
             return None;
         }
-        let scalar = match records.intern(&field.ty, self.resource_at, ParamEnv::default()) {
-            Ok(shape) => records.shape_scalar(shape),
-            // A charge refusal leaves a member that is not a scalar, which is the
-            // statement this site already makes; an exhausted arena is the
-            // normalization owner failing and aborts the graph.
-            Err(InternRefusal::Spelling(_)) => None,
-            Err(InternRefusal::Arena) => {
-                self.invariant
-                    .get_or_insert(GenericInvariant::Normalization);
+        // A member naming a declaration this project refused is steered to that
+        // declaration's cause rather than described as a non-scalar field: the
+        // reader's problem is the refusal, which the ledger can name exactly.
+        let scalar = match records.classify_scalar(&field.ty, self.resource_at) {
+            ScalarClassification::Scalar(scalar) => scalar,
+            ScalarClassification::RefusedDeclaration(id) => {
+                match records.refusal(id) {
+                    Ok(summary) => {
+                        self.refuse_row(declaration_refused(self.file, field.span, summary))
+                    }
+                    Err(_) => {
+                        self.invariant
+                            .get_or_insert(GenericInvariant::Normalization);
+                    }
+                }
                 return None;
             }
-        };
-        let Some(scalar) = scalar else {
-            self.refuse(DurableRefusal::Member {
-                subject: "a non-scalar field of a group or branch",
-                span: field.span,
-            });
-            return None;
+            ScalarClassification::Crossed(cause) => {
+                self.refuse_row(SourceDiagnostic::at(
+                    cause.code(),
+                    self.file,
+                    field.span,
+                    "this field type could not be normalized within the \
+                     compilation's generation bounds"
+                        .to_string(),
+                ));
+                return None;
+            }
+            ScalarClassification::Invariant(invariant) => {
+                self.invariant.get_or_insert(invariant);
+                return None;
+            }
+            ScalarClassification::NotAScalar => {
+                self.refuse(DurableRefusal::Member {
+                    subject: "a non-scalar field of a group or branch",
+                    span: field.span,
+                });
+                return None;
+            }
         };
         let id = self.resolve(IdentityKind::Field, &format!("{container}.{}", field.name));
         self.name_step(id, PathSigil::Child, &field.name);

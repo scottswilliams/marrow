@@ -14,6 +14,28 @@
 use super::*;
 use crate::image_strings::ImageStrings;
 
+/// What an annotation denotes at a position that admits only a scalar.
+///
+/// Five answers, because the positions asking this question had been collapsing five
+/// different statements into "not a scalar": the scalar itself; a name the project
+/// resolved and REFUSED, which owes the reader that declaration's own cause; a shape
+/// that is genuinely not a scalar; a bound the charge crossed, which the pass owning
+/// that bound reports once; and the normalization owner failing, which is a
+/// coherence failure and never a source diagnostic.
+///
+/// One owner for the constant, store-key and keyed-member positions alike. Each had
+/// its own two-arm reduction, and each reduction lost a different pair of the five.
+pub(crate) enum ScalarClassification {
+    Scalar(ScalarType),
+    /// The annotation names a declaration this project refused; the reader is
+    /// steered to that declaration's cause through the ledger holding it.
+    RefusedDeclaration(DeclarationRefusalId),
+    NotAScalar,
+    /// The charge crossed this bound before the shape existed.
+    Crossed(LimitCause),
+    Invariant(GenericInvariant),
+}
+
 /// What a normalized member shape denotes, projected for a consumer outside this
 /// owner. See [`TypeRegistry::shape_projection`].
 pub(crate) enum ShapeProjection {
@@ -71,6 +93,36 @@ impl TypeRegistry<'_> {
         match self.arena.borrow().shape(shape) {
             Some(Shape::Scalar(scalar)) => Some(scalar),
             _ => None,
+        }
+    }
+
+    /// Classify an annotation at a position that admits only a scalar.
+    ///
+    /// The normalization and the classification happen here together because the
+    /// two halves of the answer come from different places: whether the charge
+    /// crossed is known only at the intern, and whether the text names a refused
+    /// declaration is known only from the walk's own provenance, which survives a
+    /// shape that normalized to something unsupported.
+    pub(crate) fn classify_scalar(&self, ty: &TypeExpr, at: FileRef) -> ScalarClassification {
+        match self.intern(ty, at, ParamEnv::default()) {
+            Ok(shape) => match self.shape_scalar(shape) {
+                Some(scalar) => ScalarClassification::Scalar(scalar),
+                None => match self
+                    .plan_refused_provenance(&self.plan_annotation(ty, ParamEnv::default()))
+                    .first()
+                {
+                    // The first refused declaration in the walk's own order: the
+                    // reader's first cause is the first name they wrote.
+                    Some(id) => ScalarClassification::RefusedDeclaration(*id),
+                    None => ScalarClassification::NotAScalar,
+                },
+            },
+            Err(InternRefusal::Spelling(SpellingRefusal::Generation(crossed))) => {
+                ScalarClassification::Crossed(LimitCause::Generation(crossed.kind))
+            }
+            Err(InternRefusal::Spelling(SpellingRefusal::Coordinate) | InternRefusal::Arena) => {
+                ScalarClassification::Invariant(GenericInvariant::Normalization)
+            }
         }
     }
 

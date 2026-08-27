@@ -61,7 +61,7 @@ mod render;
 mod resolve;
 mod shape;
 use resolve::NamedShape;
-pub(crate) use resolve::ShapeProjection;
+pub(crate) use resolve::{ScalarClassification, ShapeProjection};
 mod spelling;
 use intern::{AliasLedger, AliasRows, Interner, ShapePlanner};
 pub(crate) use intern::{InternRefusal, ParamEnv, ShapePlan};

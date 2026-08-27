@@ -16,12 +16,12 @@ use crate::analysis::FileRef;
 use crate::decl::{
     Binding, DeclarationBudget, DeclarationIndexDrift, DeclarationLedger, DeclarationNamespace,
     DeclarationOccurrence, DeclarationRefusalSummary, DeclarationSite, DeclareError,
-    ModuleScopedName, refuse, refuse_row,
+    ModuleScopedName, declaration_refused, refuse, refuse_covered, refuse_row,
 };
 use crate::diag::{DiagnosticCollector, SourceDiagnostic};
 use crate::lower::parse_int;
 use crate::scalar::ScalarType;
-use crate::types::{ParamEnv, TypeRegistry};
+use crate::types::{ScalarClassification, TypeRegistry};
 
 /// A folded module-constant value: one scalar literal.
 #[derive(Debug, Clone)]
@@ -168,16 +168,13 @@ fn evaluate(
     let value = literal_value(declared, expression, diagnostics)?;
     if let Some(annotation) = &decl.ty {
         // A constant's declared type is a scalar spelling or it is not a constant
-        // type. Normalizing a scalar spelling charges nothing, so a normalization
-        // that cannot complete is over an annotation this arm refuses either way,
-        // and the refusal below is the same true statement in both cases.
-        let annotated = types
-            .intern(annotation, declared.at, ParamEnv::default())
-            .ok()
-            .and_then(|shape| types.shape_scalar(shape));
-        match annotated {
-            Some(scalar) if scalar == value.scalar() => {}
-            Some(scalar) => {
+        // type — but WHY it is not one is several different statements, and telling
+        // a reader who named a declaration this project refused that the position is
+        // unsupported is a true sentence about the shape and the wrong one about
+        // their program.
+        match types.classify_scalar(annotation, declared.at) {
+            ScalarClassification::Scalar(scalar) if scalar == value.scalar() => {}
+            ScalarClassification::Scalar(scalar) => {
                 return Err(refuse(
                     diagnostics,
                     declared,
@@ -190,7 +187,25 @@ fn evaluate(
                     ),
                 ));
             }
-            None => {
+            ScalarClassification::RefusedDeclaration(id) => {
+                let summary = types.refusal(id).map_err(|_| {
+                    unsupported(diagnostics, declared, declared.span, "this constant type")
+                })?;
+                return Err(refuse_row_at(
+                    diagnostics,
+                    declared,
+                    declaration_refused(declared.file, declared.span, summary),
+                ));
+            }
+            ScalarClassification::Crossed(cause) => {
+                // The crossed bound's one located row belongs to the pass that owns
+                // it; this constant retains that bound as its cause rather than
+                // claiming the position is unsupported.
+                return Err(refuse_covered(declared, cause.code()));
+            }
+            // A normalization the compiler could not complete is the same true
+            // statement this arm already made: nothing here names a scalar.
+            ScalarClassification::NotAScalar | ScalarClassification::Invariant(_) => {
                 return Err(unsupported(
                     diagnostics,
                     declared,
@@ -289,6 +304,15 @@ fn literal_value(
             "a constant must be a scalar literal on the beta line".to_string(),
         )),
     }
+}
+
+/// Refuse `declared` with a row another owner built, at the declaration's own site.
+fn refuse_row_at(
+    diagnostics: &mut DiagnosticCollector,
+    declared: DeclarationSite<'_>,
+    row: SourceDiagnostic,
+) -> DeclarationRefusalSummary {
+    refuse_row(diagnostics, declared, row)
 }
 
 /// Refuse `declared` at a span inside its declaration rather than at the

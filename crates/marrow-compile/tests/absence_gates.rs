@@ -1085,7 +1085,7 @@ fn every_covered_refusal_names_its_covering_report() {
 /// re-pointing a site at a different covering pass left that prose describing the
 /// pass the site no longer names — which is exactly what happened to the two member
 /// owners when they stopped hardcoding the instantiation limit.
-const COVERED_REFUSAL_SITES: [(&str, &str); 10] = [
+const COVERED_REFUSAL_SITES: [(&str, &str); 11] = [
     // The constructor itself.
     ("decl.rs", "at: DeclarationSite<'_>, code: &'static str"),
     // A repeated project-wide identity anchor, reported by the first store to reach
@@ -1093,6 +1093,10 @@ const COVERED_REFUSAL_SITES: [(&str, &str); 10] = [
     // lowering.
     ("durable.rs", "at, Code::CheckDurableIdentity.as_str()"),
     ("durable.rs", "at, Code::CheckRecursion.as_str()"),
+    // A constant whose declared type crossed a bound before its shape existed: the
+    // bound's one located row belongs to the pass that owns it, and the constant
+    // retains that bound as its cause rather than calling the position unsupported.
+    ("konst.rs", "declared, cause.code()"),
     // A signature whose annotation names a cause an earlier use already steered to,
     // or a crossed bound: the refusal channel carries the cause, so the site names
     // whichever pass owns it rather than choosing one.
