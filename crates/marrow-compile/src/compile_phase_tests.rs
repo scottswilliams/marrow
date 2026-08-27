@@ -356,7 +356,7 @@ fn signature_registry(
     )
     .expect("the test registry stays within the ledger budget");
     draft.commit();
-    let durable = crate::durable::DurableRegistry::build(
+    let (durable, _) = crate::durable::DurableRegistry::build(
         &mut draft_owner,
         &records,
         &[],

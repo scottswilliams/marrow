@@ -784,7 +784,7 @@ mod signature_row_order {
         )
         .expect("the fixture's type registry builds");
         draft.commit();
-        let durable = crate::durable::DurableRegistry::build(
+        let (durable, _) = crate::durable::DurableRegistry::build(
             &mut draft_owner,
             &records,
             &[],

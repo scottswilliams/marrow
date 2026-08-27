@@ -595,6 +595,41 @@ const fence: int = run()
                 ),
             )],
         ),
+        // Both crossing classes located in ONE compilation, each keeping its own row:
+        // a declared name's fresh spelling crosses the minted bound in a priming
+        // module, and an over-bound generic struct crosses the continued bound in
+        // `main`. Each row reports at its own site.
+        //
+        // This is NOT W6's fold case, and the difference is the point. A fold can only
+        // be handed another class's row while that class's row is still PENDING, and
+        // no source reaches that state: every minted crossing inside the type phase is
+        // folded by the site that caused it — the declared-name interner here — which
+        // leaves the slot Reported, and the sites that do not fold either terminate
+        // their owner (durable, constants, the signature owners) or short-circuit the
+        // build before any Step 0 runs (admission). W6's invariant is held at unit
+        // level, where both slots can be put in the Pending state a source program
+        // cannot produce.
+        brim_case(
+            "J11-both-crossing-classes-located-in-one-compilation",
+            0,
+            &format!(
+                "module main\n\nstruct Wide<{}> {{\n    value: T0\n}}\n\npub fn run(): int {{\n    return 0\n}}\n",
+                (0..=64)
+                    .map(|index| format!("T{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        // The durable owner's own minted-units terminal. A store key column's
+        // annotation interns a fresh root spelling, so the crossing happens INSIDE the
+        // durable builder — which had been turning it into an ordinary store refusal
+        // and handing the compile to the monomorphic owner, whose annotations resolve
+        // through the very registry that stopped filling. The body error is the fence.
+        brim_case(
+            "J10-durable-owner-minted-units-terminal",
+            1,
+            "module main\n\nresource Widget {\n    required name: string\n}\n\nstore ^items[id: Id(^zzz)]: Widget\n\npub fn run(): int {\n    return \"x\"\n}\n",
+        ),
         // The constant owner's own minted-units terminal. The annotation interns a
         // fresh root spelling — the one charge a constant's type can make — so the
         // crossing happens INSIDE the constant owner, which had been turning it into
@@ -876,6 +911,13 @@ src/main.mw:7:4..7 check.generation_limit compiling this program generates more 
 src/main.mw:19:20..24 check.unsupported a constant must be a scalar literal on the beta line\n\
 src/main.mw:11:16..19 check.unsupported this return type is not yet supported on the beta line\n\
 src/main.mw:15:16..19 check.unsupported this return type is not yet supported on the beta line\n\
+\n\
+## J11-both-crossing-classes-located-in-one-compilation\n\
+src/main.mw:3:8..11 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\
+src/prime41.mw:8:12..374368 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
+\n\
+## J10-durable-owner-minted-units-terminal\n\
+src/main.mw:7:22..24 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
 \n\
 ## J9-constant-owner-minted-units-terminal\n\
 src/main.mw:7:18..20 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\

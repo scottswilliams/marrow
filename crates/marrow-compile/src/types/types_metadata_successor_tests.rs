@@ -658,7 +658,7 @@ store ^second[id: int]: Second
         "the durable build reuses the directory the type-registry build already classified \
          across every store and repeated enum anchor; it never rebuilds"
     );
-    let durable = outcome.expect("valid durable registry builds");
+    let (durable, _) = outcome.expect("valid durable registry builds");
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     for root_name in ["first", "second"] {
         assert_eq!(

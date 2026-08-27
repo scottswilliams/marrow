@@ -180,7 +180,7 @@ fn every_row_retaining_declaration_is_enumerated_with_its_drain() {
         ("diag.rs", "Many(Vec<SourceDiagnostic>),"),
         // A key-scalar refusal's own row and a member refusal's own row: each is
         // built and pushed at one site, so neither outlives its caller.
-        ("durable.rs", "Row(Box<SourceDiagnostic>),"),
+        ("durable/key_scalars.rs", "Row(Box<SourceDiagnostic>),"),
         ("types/build.rs", "Row(SourceDiagnostic),"),
         // The two that are held ACROSS owners. The budget's located crossing lives
         // in two slots — the terminal class and the continued class — drained by

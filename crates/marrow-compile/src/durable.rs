@@ -49,15 +49,19 @@ use crate::decl::{
 };
 use crate::demand::{DurableNaming, PathSigil};
 use crate::diag::{DiagnosticCollector, IdentityGap, SourceDiagnostic, StagedDiagnostics};
+use crate::lower::OwnerOutcome;
 use crate::scalar::ScalarType;
 use crate::types::{
-    BuildError, GArg, GenericInvariant, RecordInfo, ScalarClassification, TypeMetadataSession,
-    TypeRegistry,
+    BuildError, GArg, GenerationKind, GenericInvariant, LimitCause, RecordInfo,
+    ScalarClassification, TypeMetadataSession, TypeRegistry,
 };
 
 mod descriptors;
+mod key_scalars;
 mod rows;
+
 use descriptors::{build_executable_branches, build_executable_groups};
+use key_scalars::{KeyScalarRefusal, resolve_key_scalars};
 
 use rows::{
     IndexArgReach, IndexArgRow, IndexRow, IndexTable, KeyOwner, KeyTable, LayerNamespace,
@@ -706,10 +710,11 @@ impl DurableRegistry {
         ledger: Option<&IdentityLedger>,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<(Self, OwnerOutcome), BuildError> {
         if stores.is_empty() {
-            return Ok(Self::empty(budget));
+            return Ok((Self::empty(budget), OwnerOutcome::Complete));
         }
+        let mut outcome = OwnerOutcome::Complete;
         // Decide every Product's occurrence multiplicity before the first store is built,
         // so no root emits a site under a policy a later store would change. A Product's
         // multiplicity is a property of the whole declaration set, not of the store being
@@ -810,6 +815,15 @@ impl DurableRegistry {
                         let authority = txn.rollback();
                         (DeclarationOccurrence::Refused(refusal), authority)
                     }
+                    StoreBuild::CrossedMintedUnits => {
+                        // The compilation ends at this owner. The inverse runs exactly
+                        // as it does for a refusal, and no occurrence is declared for
+                        // this store and none for any store behind it: the located row
+                        // belongs to the budget and the seam after this owner merges it.
+                        txn.rollback();
+                        outcome = OwnerOutcome::CrossedMintedUnits;
+                        break;
+                    }
                 };
                 settled.absorb(staged.settle(&authority));
                 // The resource projection is appended in the same statement as the
@@ -862,7 +876,7 @@ impl DurableRegistry {
             // Every store settled; only now does the whole build's custody reach the
             // caller.
             diagnostics.absorb(settled.finish());
-            Ok(registry)
+            Ok((registry, outcome))
         })
     }
 }
@@ -876,6 +890,9 @@ enum StoreBuild {
     /// refusal outcome and no silent one: a store that leaves no trace in the registry
     /// is what makes every later `^name` reference read as a name never written.
     Refused(DeclarationRefusalSummary),
+    /// The build met the minted-units bound. The compilation ends at this owner, so
+    /// no refusal row is fabricated for the store and no later store is built.
+    CrossedMintedUnits,
 }
 
 /// Why one `store` declaration was refused.
@@ -1191,6 +1208,7 @@ fn build_one(
         Ok(scalars) => scalars,
         Err(KeyScalarRefusal::Row(row)) => return refuse(diagnostics, *row),
         Err(KeyScalarRefusal::Invariant(invariant)) => return Err(invariant),
+        Err(KeyScalarRefusal::CrossedMintedUnits) => return Ok(StoreBuild::CrossedMintedUnits),
     };
     // The declaration and the record it was built from are read from one row, so a
     // store cannot reach a record whose declaration the durable build does not hold.
@@ -1351,6 +1369,12 @@ fn build_one(
     // (the identity gap is the diagnosis, whatever the shape). The placement name
     // is retained so a reference to `^name` steers to those identity reports
     // rather than reading as an unknown name.
+    // A crossed minted-units bound outranks the graph's own refusal: it ends the
+    // compilation, so this store reports nothing of its own and no store behind it is
+    // built.
+    if resolver.crossed_minted {
+        return Ok(StoreBuild::CrossedMintedUnits);
+    }
     if let Some(refusal) = resolver.refusal.take() {
         return Ok(StoreBuild::Refused(refusal));
     }
@@ -1524,96 +1548,6 @@ fn build_one(
     }))
 }
 
-/// Resolve each key column's scalar in declared tuple order, rejecting a key type
-/// outside the closed orderable durable-key set. A singleton placement has no columns
-/// and yields an empty vector. Shared by root and branch key tuples.
-///
-/// The rejection row is returned rather than pushed: both callers refuse a store with
-/// it, and a refusal is summarized from the row that reports it in one statement, so
-/// the row cannot be spent here and the summary invented separately. It is boxed
-/// because a diagnostic is wide next to a key-scalar vector and this path runs once
-/// per refused store, never per admitted column.
-fn resolve_key_scalars(
-    file: &FileIdentity,
-    at: FileRef,
-    keys: &KeyTable<'_>,
-    records: &TypeRegistry,
-) -> Result<Vec<ScalarType>, KeyScalarRefusal> {
-    let span = keys.span();
-    let mut scalars = Vec::with_capacity(keys.rows().len());
-    for column in keys.rows() {
-        // A key column is a scalar spelling or it is not a key — and which of those
-        // it is, and why, are separate answers. A column naming a declaration this
-        // project refused is steered to that declaration's cause; a crossed budget
-        // reaches the reader as the bound it crossed; only the normalization owner
-        // failing is a coherence failure.
-        let key = match records.classify_scalar(column.ty, at) {
-            ScalarClassification::Scalar(scalar) => scalar,
-            ScalarClassification::RefusedDeclaration(id) => {
-                let summary = records
-                    .refusal(id)
-                    .map_err(|_| KeyScalarRefusal::Invariant(GenericInvariant::Normalization))?;
-                return Err(KeyScalarRefusal::Row(Box::new(declaration_refused(
-                    file, span, summary,
-                ))));
-            }
-            ScalarClassification::Crossed(cause) => {
-                return Err(KeyScalarRefusal::Row(Box::new(SourceDiagnostic::at(
-                    cause.code(),
-                    file,
-                    span,
-                    "this key type could not be normalized within the compilation's \
-                     generation bounds"
-                        .to_string(),
-                ))));
-            }
-            ScalarClassification::Invariant(invariant) => {
-                return Err(KeyScalarRefusal::Invariant(invariant));
-            }
-            ScalarClassification::NotAScalar => {
-                return Err(KeyScalarRefusal::Row(Box::new(unsupported(
-                    file,
-                    span,
-                    "this key type",
-                ))));
-            }
-        };
-        // The closed orderable durable-key scalar set (frozen at C04): int, string,
-        // bool, bytes, date, and instant. `duration` is a span, not an identity, so
-        // it is not a durable key.
-        if !matches!(
-            key,
-            ScalarType::Int
-                | ScalarType::Text
-                | ScalarType::Bool
-                | ScalarType::Bytes
-                | ScalarType::Date
-                | ScalarType::Instant
-        ) {
-            return Err(KeyScalarRefusal::Row(Box::new(SourceDiagnostic::at(
-                Code::CheckType.as_str(),
-                file,
-                span,
-                "a durable key column must be an orderable durable-key scalar (int, string, bool, bytes, date, or instant)"
-                    .to_string(),
-            ))));
-        }
-        scalars.push(key);
-    }
-    Ok(scalars)
-}
-
-/// Why a key tuple's scalars could not be resolved.
-///
-/// The two arms report at different boundaries and must not be collapsed: a row is a
-/// statement about the program at the tuple's span, while a normalization failure is
-/// the compiler running out of room and belongs at the compile-invariant boundary,
-/// where it aborts the durable build instead of describing a key type.
-enum KeyScalarRefusal {
-    Row(Box<SourceDiagnostic>),
-    Invariant(GenericInvariant),
-}
-
 /// Resolves durable `(kind, path)` anchors against the committed ledger, pushing a
 /// precise `check.durable_identity` diagnostic for each missing or retired anchor,
 /// and building the group/branch member tree. `refusal` holds the first refusal of
@@ -1634,6 +1568,10 @@ struct IdentityResolver<'a> {
     span: SourceSpan,
     ledger: Option<&'a IdentityLedger>,
     refusal: Option<DeclarationRefusalSummary>,
+    /// Whether this walk met the minted-units bound. Terminal for the compilation,
+    /// so it leaves the graph through the owner's seam rather than as a refusal row:
+    /// the located row belongs to the budget and the seam merges it.
+    crossed_minted: bool,
     /// The value shape already built for each concrete durable value type reached by
     /// this resolver. It is what keeps the walk linear in the program's declared types
     /// rather than exponential in its nesting: a shared subshape is visited once, and
@@ -1684,6 +1622,7 @@ impl<'a> IdentityResolver<'a> {
             span,
             ledger,
             refusal: None,
+            crossed_minted: false,
             value_memo: HashMap::new(),
             invariant: None,
             value_path: Vec::new(),
@@ -2182,6 +2121,10 @@ impl<'a> IdentityResolver<'a> {
                 self.invariant.get_or_insert(invariant);
                 return Vec::new();
             }
+            Err(KeyScalarRefusal::CrossedMintedUnits) => {
+                self.crossed_minted = true;
+                return Vec::new();
+            }
         };
         keys.rows()
             .iter()
@@ -2274,6 +2217,10 @@ impl<'a> IdentityResolver<'a> {
                             .get_or_insert(GenericInvariant::Normalization);
                     }
                 }
+                return None;
+            }
+            ScalarClassification::Crossed(LimitCause::Generation(GenerationKind::MintedUnits)) => {
+                self.crossed_minted = true;
                 return None;
             }
             ScalarClassification::Crossed(cause) => {

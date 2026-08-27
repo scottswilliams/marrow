@@ -1650,7 +1650,7 @@ fn run_semantic(
             })
         })
         .collect();
-    let durable = match DurableRegistry::build(
+    let (durable, durable_owner) = match DurableRegistry::build(
         &mut draft,
         &records,
         &resources,
@@ -1659,9 +1659,16 @@ fn run_semantic(
         &mut diagnostics,
         budget.clone(),
     ) {
-        Ok(durable) => durable,
+        Ok(built) => built,
         Err(error) => return error.into(),
     };
+    // The durable owner's own minted-units terminal, taken before the monomorphic
+    // owner runs: M resolves annotations through a registry this owner stopped
+    // filling, and the crossing's located row is merged by the seam rather than
+    // fabricated as a store refusal.
+    if let Some(stage) = owner_stop(durable_owner, &mut records, &mut diagnostics) {
+        return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
+    }
     // The type registry resolved every declared type: every later phase resolves its
     // annotations through it.
     let types = Some(CompleteTypeRegistry);
