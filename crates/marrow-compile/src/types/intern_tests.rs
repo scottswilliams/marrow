@@ -296,3 +296,52 @@ fn the_alias_population_law_refuses_a_one_sided_write() {
     ledger.evict("Amount");
     assert!(ledger.populations_agree());
 }
+
+/// Refused provenance is collected in CLASSIFICATION order, head before arguments,
+/// each declaration once.
+///
+/// The carrier vector itself is asserted, not a rendering of it: the diagnostic
+/// channel cannot distinguish these orders, because a steer is once-per-key and the
+/// steer helper reads only the last row — so a reordered or duplicated vector shows
+/// the same diagnostics. `Wrong<A, B, A>` names four positions over three refused
+/// declarations, which pins the order and the deduplication together.
+#[test]
+fn refused_provenance_reports_the_head_before_its_arguments_and_each_once() {
+    let registry = built_with(
+        "module main\n\n         struct Wrong<T> {\n    value: Nope\n}\n\n         struct A {\n    value: Nope\n}\n\n         struct B {\n    value: Nope\n}\n",
+        GenerationBudget::default(),
+        false,
+    );
+    let source = "module main\n\nstruct Probe {\n    value: Wrong<A, B, A>\n}\n";
+    let parsed = parse_source(source);
+    let annotation = parsed
+        .file
+        .declarations
+        .iter()
+        .find_map(|declaration| match declaration {
+            Declaration::Struct(decl) => decl.members.first().and_then(|member| match member {
+                marrow_syntax::ResourceMember::Field(field) => Some(&field.ty),
+                marrow_syntax::ResourceMember::Group(_) => None,
+            }),
+            _ => None,
+        })
+        .expect("the probe declares one annotated field");
+
+    let plan = registry.plan_annotation(annotation, ParamEnv::default());
+    let refused = registry.plan_refused_provenance(&plan);
+    let named: Vec<&str> = refused
+        .iter()
+        .map(|id| {
+            registry
+                .refusal(*id)
+                .expect("the refusal ledger stays coherent")
+                .name()
+        })
+        .collect();
+    assert_eq!(
+        named,
+        vec!["Wrong", "A", "B"],
+        "the head is the reader's first cause, the arguments follow in source order, \
+         and the repeated argument is not repeated in the run",
+    );
+}

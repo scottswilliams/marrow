@@ -444,6 +444,15 @@ pub(crate) enum PlanOp {
 #[derive(Debug)]
 pub(crate) struct ShapePlan {
     ops: Vec<PlanOp>,
+    /// Every declaration the walk classified, in CLASSIFICATION order: an
+    /// application's head before its arguments, and arguments in source order.
+    ///
+    /// Separate from `ops`, which is the POSTORDER the commit replays — an applied
+    /// node cannot be appended until its children exist, so `ops` necessarily holds
+    /// a head after its arguments. Provenance read off that order reported a refused
+    /// child before a refused head, which is the reverse of the order the resolver
+    /// refuses in and the reverse of what the reader must fix first.
+    named: Vec<TypeDeclId>,
 }
 
 impl ShapePlan {
@@ -469,16 +478,8 @@ impl ShapePlan {
         admission: &AdmissionDirectory,
     ) -> Vec<DeclarationRefusalId> {
         let mut refused: Vec<DeclarationRefusalId> = Vec::new();
-        for op in &self.ops {
-            let winner = match op {
-                PlanOp::Named(winner)
-                | PlanOp::Applied {
-                    head: ShapeHead::Declared(winner),
-                    ..
-                } => *winner,
-                _ => continue,
-            };
-            if let Some(BindingSettlement::Refused(id)) = admission.settlement_of(winner)
+        for winner in &self.named {
+            if let Some(BindingSettlement::Refused(id)) = admission.settlement_of(*winner)
                 && !refused.contains(&id)
             {
                 refused.push(id);
@@ -501,65 +502,81 @@ impl ShapePlanner<'_, '_> {
     /// Plan `ty` under `env`. Total: every expression classifies, exactly as the
     /// appending walk classifies it.
     pub(crate) fn plan(&self, ty: &TypeExpr, env: ParamEnv<'_>) -> ShapePlan {
-        let mut ops = Vec::new();
-        self.walk(ty, env, &mut ops);
-        ShapePlan { ops }
+        let mut plan = ShapePlan {
+            ops: Vec::new(),
+            named: Vec::new(),
+        };
+        self.walk(ty, env, &mut plan);
+        plan
     }
 
-    fn walk(&self, ty: &TypeExpr, env: ParamEnv<'_>, ops: &mut Vec<PlanOp>) {
+    fn walk(&self, ty: &TypeExpr, env: ParamEnv<'_>, plan: &mut ShapePlan) {
         match ty {
-            TypeExpr::Name { text, .. } => ops.push(
-                match bare_class(self.spellings, self.admission, self.aliases, text, env) {
+            TypeExpr::Name { text, .. } => {
+                let op = match bare_class(self.spellings, self.admission, self.aliases, text, env) {
                     BareClass::Alias(shape) => PlanOp::Existing(shape),
                     BareClass::Param(index) => PlanOp::Param(index),
                     BareClass::Scalar(scalar) => PlanOp::Scalar(scalar),
-                    BareClass::Named(winner) => PlanOp::Named(winner),
+                    BareClass::Named(winner) => {
+                        plan.named.push(winner);
+                        PlanOp::Named(winner)
+                    }
                     BareClass::Unresolved => PlanOp::UnresolvedName,
-                },
-            ),
-            TypeExpr::Optional { inner, .. } => {
-                self.walk(inner, env, ops);
-                ops.push(PlanOp::Optional);
+                };
+                plan.ops.push(op);
             }
-            TypeExpr::Apply { head, args, .. } => self.application(head, args, env, ops),
-            TypeExpr::Identity(identity) => ops.push(PlanOp::Root {
+            TypeExpr::Optional { inner, .. } => {
+                self.walk(inner, env, plan);
+                plan.ops.push(PlanOp::Optional);
+            }
+            TypeExpr::Apply { head, args, .. } => self.application(head, args, env, plan),
+            TypeExpr::Identity(identity) => plan.ops.push(PlanOp::Root {
                 root_span: identity.root_span,
             }),
-            TypeExpr::Incomplete { .. } => ops.push(PlanOp::UnresolvedName),
+            TypeExpr::Incomplete { .. } => plan.ops.push(PlanOp::UnresolvedName),
         }
     }
 
     /// The collection heads keep their arity-before-children order, and a wrong
     /// arity plans the refusal shape without visiting an argument — the appending
     /// walk's own order, recorded.
-    fn application(&self, head: &str, args: &[TypeExpr], env: ParamEnv<'_>, ops: &mut Vec<PlanOp>) {
+    fn application(&self, head: &str, args: &[TypeExpr], env: ParamEnv<'_>, plan: &mut ShapePlan) {
         if head == LIST_HEAD {
             let [elem] = args else {
-                ops.push(PlanOp::Unsupported(UnsupportedShape::ListArity));
+                plan.ops
+                    .push(PlanOp::Unsupported(UnsupportedShape::ListArity));
                 return;
             };
-            self.walk(elem, env, ops);
-            ops.push(PlanOp::List);
+            self.walk(elem, env, plan);
+            plan.ops.push(PlanOp::List);
             return;
         }
         if head == MAP_HEAD {
             let [key, value] = args else {
-                ops.push(PlanOp::Unsupported(UnsupportedShape::MapArity));
+                plan.ops
+                    .push(PlanOp::Unsupported(UnsupportedShape::MapArity));
                 return;
             };
-            self.walk(key, env, ops);
-            self.walk(value, env, ops);
-            ops.push(PlanOp::Map);
+            self.walk(key, env, plan);
+            self.walk(value, env, plan);
+            plan.ops.push(PlanOp::Map);
             return;
         }
         let classified = head_class(self.spellings, self.admission, head, env);
+        // The head is recorded BEFORE its arguments, which is the order the resolver
+        // refuses in — head lookup and arity before children — and therefore the
+        // order a reader must fix in. The op for it still lands after them, because
+        // committing an applied node pops children that must already exist.
+        if let ShapeHead::Declared(winner) = classified {
+            plan.named.push(winner);
+        }
         for arg in args {
-            self.walk(arg, env, ops);
+            self.walk(arg, env, plan);
         }
         // The arity is the argument count the source wrote; committing pops
         // exactly what the walk above pushed. Domain: the parser's own nesting
         // and length bounds keep any written list far inside `u32`.
-        ops.push(PlanOp::Applied {
+        plan.ops.push(PlanOp::Applied {
             head: classified,
             arity: args.len() as u32,
         });
