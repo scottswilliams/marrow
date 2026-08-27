@@ -432,8 +432,8 @@ pub(crate) use self::builtins::{
 };
 pub(crate) use self::durable::{is_durable_place_op, is_mutation_instr};
 pub(crate) use self::registry::{
-    DeclaredFn, FunctionRegistry, GenericRegistry, ModuleBinding, ModuleLedger, SignatureOutcome,
-    SignatureOwnerOutcome,
+    DeclaredFn, FunctionRegistry, GenericRegistry, ModuleBinding, ModuleLedger, OwnerOutcome,
+    SignatureOutcome,
 };
 pub(crate) use self::signature::SignatureRows;
 pub(crate) use self::types::parse_int;

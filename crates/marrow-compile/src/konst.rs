@@ -19,9 +19,10 @@ use crate::decl::{
     ModuleScopedName, declaration_refused, refuse, refuse_covered, refuse_row,
 };
 use crate::diag::{DiagnosticCollector, SourceDiagnostic};
+use crate::lower::OwnerOutcome;
 use crate::lower::parse_int;
 use crate::scalar::ScalarType;
-use crate::types::{ScalarClassification, TypeRegistry};
+use crate::types::{GenerationKind, LimitCause, ScalarClassification, TypeRegistry};
 
 /// A folded module-constant value: one scalar literal.
 #[derive(Debug, Clone)]
@@ -102,9 +103,10 @@ impl ConstRegistry {
         types: &TypeRegistry,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<Self, DeclareError> {
+    ) -> Result<(Self, OwnerOutcome), DeclareError> {
         let mut entries: DeclarationLedger<ConstKey, ConstScalar> =
             DeclarationLedger::new(DeclarationNamespace::Constant, budget);
+        let mut outcome = OwnerOutcome::Complete;
         for (module, at, file, decl) in consts {
             let key = ModuleScopedName::new(module, &decl.name);
             let declared = DeclarationSite {
@@ -138,34 +140,57 @@ impl ConstRegistry {
                 ));
                 continue;
             }
-            let occurrence = match evaluate(declared, decl, types, diagnostics) {
+            let evaluated = evaluate(declared, decl, types, diagnostics);
+            let crossed = matches!(&evaluated, Err(ConstRefusal::CrossedMintedUnits(_)));
+            let occurrence = match evaluated {
                 Ok(value) => DeclarationOccurrence::Accepted(value),
-                Err(refusal) => DeclarationOccurrence::Refused(refusal),
+                Err(ConstRefusal::Refused(refusal) | ConstRefusal::CrossedMintedUnits(refusal)) => {
+                    DeclarationOccurrence::Refused(refusal)
+                }
             };
             entries.declare(key, occurrence)?;
+            if crossed {
+                // The minted-units bound is terminal for the whole compilation. Its
+                // located row belongs to the budget and the seam after this owner
+                // merges it; evaluating the constants behind it would append rows to
+                // a registry no later phase may read.
+                outcome = OwnerOutcome::CrossedMintedUnits;
+                break;
+            }
         }
-        Ok(Self { entries })
+        Ok((Self { entries }, outcome))
     }
 }
 
 /// Evaluate one constant declaration to its folded value, checking a type
 /// annotation when present. Every failure arm reports its cause and hands back the
 /// summary built from that same report.
+/// Why a constant could not be evaluated: an ordinary refusal, or one whose cause is
+/// a crossed minted-units bound.
+///
+/// The two arms differ only in what the OWNER does with them — both retain the same
+/// summary — because a minted-units crossing ends the compilation and the constants
+/// behind it must not be evaluated onto a registry no later phase may read.
+enum ConstRefusal {
+    Refused(DeclarationRefusalSummary),
+    CrossedMintedUnits(DeclarationRefusalSummary),
+}
+
 fn evaluate(
     declared: DeclarationSite<'_>,
     decl: &ConstDecl,
     types: &TypeRegistry,
     diagnostics: &mut DiagnosticCollector,
-) -> Result<ConstScalar, DeclarationRefusalSummary> {
+) -> Result<ConstScalar, ConstRefusal> {
     let Some(expression) = &decl.value else {
-        return Err(unsupported(
+        return Err(ConstRefusal::Refused(unsupported(
             diagnostics,
             declared,
             declared.span,
             "a constant without a value",
-        ));
+        )));
     };
-    let value = literal_value(declared, expression, diagnostics)?;
+    let value = literal_value(declared, expression, diagnostics).map_err(ConstRefusal::Refused)?;
     if let Some(annotation) = &decl.ty {
         // A constant's declared type is a scalar spelling or it is not a constant
         // type — but WHY it is not one is several different statements, and telling
@@ -175,7 +200,7 @@ fn evaluate(
         match types.classify_scalar(annotation, declared.at) {
             ScalarClassification::Scalar(scalar) if scalar == value.scalar() => {}
             ScalarClassification::Scalar(scalar) => {
-                return Err(refuse(
+                return Err(ConstRefusal::Refused(refuse(
                     diagnostics,
                     declared,
                     Code::CheckType.as_str(),
@@ -185,33 +210,46 @@ fn evaluate(
                         scalar.spelling(),
                         value.scalar().spelling()
                     ),
-                ));
+                )));
             }
             ScalarClassification::RefusedDeclaration(id) => {
                 let summary = types.refusal(id).map_err(|_| {
-                    unsupported(diagnostics, declared, declared.span, "this constant type")
+                    ConstRefusal::Refused(unsupported(
+                        diagnostics,
+                        declared,
+                        declared.span,
+                        "this constant type",
+                    ))
                 })?;
-                return Err(refuse_row_at(
+                return Err(ConstRefusal::Refused(refuse_row_at(
                     diagnostics,
                     declared,
                     declaration_refused(declared.file, declared.span, summary),
-                ));
+                )));
             }
             ScalarClassification::Crossed(cause) => {
                 // The crossed bound's one located row belongs to the pass that owns
                 // it; this constant retains that bound as its cause rather than
-                // claiming the position is unsupported.
-                return Err(refuse_covered(declared, cause.code()));
+                // claiming the position is unsupported. A minted-units crossing is
+                // additionally terminal for the compilation, which the owner above
+                // routes to the seam.
+                let refusal = refuse_covered(declared, cause.code());
+                return Err(match cause {
+                    LimitCause::Generation(GenerationKind::MintedUnits) => {
+                        ConstRefusal::CrossedMintedUnits(refusal)
+                    }
+                    _ => ConstRefusal::Refused(refusal),
+                });
             }
             // A normalization the compiler could not complete is the same true
             // statement this arm already made: nothing here names a scalar.
             ScalarClassification::NotAScalar | ScalarClassification::Invariant(_) => {
-                return Err(unsupported(
+                return Err(ConstRefusal::Refused(unsupported(
                     diagnostics,
                     declared,
                     declared.span,
                     "this constant type",
-                ));
+                )));
             }
         }
     }

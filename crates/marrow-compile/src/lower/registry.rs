@@ -24,8 +24,13 @@ use crate::types::{
 /// differently — a minted-units crossing stops the compile at the owner while every
 /// other limit keeps its refusal-and-continue path to the later stage that reports
 /// it.
+/// Returned by every owner that can meet the minted-units bound: the signature
+/// owners, the durable builder, and the constant builder. The durable and constant
+/// owners were the two that erased it — each turned a crossed spelling charge into
+/// an ordinary refusal row and returned, and the compile walked straight into the
+/// owner after them over a registry that had stopped early.
 #[must_use]
-pub(crate) enum SignatureOwnerOutcome {
+pub(crate) enum OwnerOutcome {
     Complete,
     CrossedMintedUnits,
 }
@@ -185,10 +190,10 @@ impl FunctionRegistry {
         rows: &mut SignatureRows,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<(FunctionRegistry, SignatureOwnerOutcome), BuildError> {
+    ) -> Result<(FunctionRegistry, OwnerOutcome), BuildError> {
         let mut sigs = DeclarationLedger::new(DeclarationNamespace::Function, budget);
         let mut declarations = Vec::new();
-        let mut outcome = SignatureOwnerOutcome::Complete;
+        let mut outcome = OwnerOutcome::Complete;
         // Only monomorphic functions take an image index and enter the signature
         // table; a generic function is a template with no single image entry (its
         // per-application instances are minted lazily), so it is skipped here and
@@ -243,7 +248,7 @@ impl FunctionRegistry {
                     Err(ResolveError::Refusal(ResolveRefusal::Limit(LimitCause::Generation(
                         GenerationKind::MintedUnits,
                     )))) => {
-                        outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                        outcome = OwnerOutcome::CrossedMintedUnits;
                         break 'declarations;
                     }
                     Err(ResolveError::Refusal(refused)) => {
@@ -275,7 +280,7 @@ impl FunctionRegistry {
                         Err(ResolveError::Refusal(ResolveRefusal::Limit(
                             LimitCause::Generation(GenerationKind::MintedUnits),
                         ))) => {
-                            outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                            outcome = OwnerOutcome::CrossedMintedUnits;
                             break 'declarations;
                         }
                         Err(ResolveError::Refusal(refused)) => {
@@ -316,7 +321,7 @@ impl FunctionRegistry {
                     ) {
                         Ok(()) => {}
                         Err(EmitStop::CrossedMintedUnits) => {
-                            outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                            outcome = OwnerOutcome::CrossedMintedUnits;
                             break 'declarations;
                         }
                         Err(EmitStop::Invariant) => {
@@ -351,7 +356,7 @@ impl FunctionRegistry {
                     ) {
                         Ok(_row) => {}
                         Err(EmitStop::CrossedMintedUnits) => {
-                            outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                            outcome = OwnerOutcome::CrossedMintedUnits;
                             break 'declarations;
                         }
                         Err(EmitStop::Invariant) => {
@@ -716,7 +721,7 @@ impl<'p> GenericRegistry<'p> {
         mut rows: SignatureRows,
         diagnostics: &mut DiagnosticCollector,
         budget: DeclarationBudget,
-    ) -> Result<(Self, SignatureOwnerOutcome), BuildError> {
+    ) -> Result<(Self, OwnerOutcome), BuildError> {
         // One compilation has one generation budget, and this owner reads it from
         // the registry every charge already spends against: a second budget
         // parameter would let a caller hand this loop's bound check a different
@@ -725,7 +730,7 @@ impl<'p> GenericRegistry<'p> {
         let mut templates = Vec::new();
         let mut declarations =
             DeclarationLedger::new(DeclarationNamespace::GenericFunction, budget);
-        let mut outcome = SignatureOwnerOutcome::Complete;
+        let mut outcome = OwnerOutcome::Complete;
         for declared in functions
             .iter()
             .filter(|declared| !declared.decl.type_params.is_empty())
@@ -769,7 +774,7 @@ impl<'p> GenericRegistry<'p> {
                 ) {
                     Ok(()) => {}
                     Err(EmitStop::CrossedMintedUnits) => {
-                        outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                        outcome = OwnerOutcome::CrossedMintedUnits;
                         break;
                     }
                     Err(EmitStop::Invariant) => {
@@ -783,7 +788,7 @@ impl<'p> GenericRegistry<'p> {
                     // the seam after this build reports it. Stopping here rather
                     // than registering a template whose signature was not
                     // normalized is what keeps a consumer from reading one.
-                    outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                    outcome = OwnerOutcome::CrossedMintedUnits;
                     break;
                 };
                 let slot = templates.len();
@@ -812,7 +817,7 @@ impl<'p> GenericRegistry<'p> {
                 ) {
                     Ok(signature) => signature,
                     Err(EmitStop::CrossedMintedUnits) => {
-                        outcome = SignatureOwnerOutcome::CrossedMintedUnits;
+                        outcome = OwnerOutcome::CrossedMintedUnits;
                         break;
                     }
                     Err(EmitStop::Invariant) => {

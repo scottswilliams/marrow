@@ -36,7 +36,7 @@ use crate::durable::DurableRegistry;
 use crate::konst::ConstRegistry;
 use crate::lower::{
     BodyOutcome, DeclaredFn, FnLowerer, FunctionRegistry, GenericRegistry, ModuleBinding,
-    ModuleLedger, SignatureOutcome, SignatureOwnerOutcome, SignatureRows, is_durable_place_op,
+    ModuleLedger, OwnerOutcome, SignatureOutcome, SignatureRows, is_durable_place_op,
     is_mutation_instr, is_reserved_builtin_name, reserved_builtin_name,
 };
 use crate::types::BuildError;
@@ -1301,7 +1301,7 @@ fn drive(project: &ProjectInput, mode: TestMode) -> Result<Driven, CompileResour
 /// for a class that record cannot answer for. The type phase stops on the sticky
 /// TERMINAL state, because everything it owns has already run when it is
 /// consulted; a signature owner stops only on its own immediate minted-units
-/// outcome ([`SignatureOwnerOutcome`]), because the terminal slot keeps the FIRST
+/// outcome ([`OwnerOutcome`]), because the terminal slot keeps the FIRST
 /// crossing and a later owner's crossing is its own. Neither reads the continued
 /// slot: a compilation that refused-and-continued past a `GenericParams` or
 /// count/depth refusal owes its constants, proofs, and bodies their diagnostics
@@ -1340,14 +1340,14 @@ fn generation_stop(
 /// `None` when the owner ran to completion. The decision reads the owner's returned
 /// outcome and nothing else — see [`crossing_stage`] for why the sticky record
 /// cannot serve here.
-fn signature_owner_stop(
-    outcome: SignatureOwnerOutcome,
+fn owner_stop(
+    outcome: OwnerOutcome,
     records: &mut TypeRegistry<'_>,
     diagnostics: &mut DiagnosticCollector,
 ) -> Option<CompileStage> {
     match outcome {
-        SignatureOwnerOutcome::Complete => None,
-        SignatureOwnerOutcome::CrossedMintedUnits => Some(crossing_stage(records, diagnostics)),
+        OwnerOutcome::Complete => None,
+        OwnerOutcome::CrossedMintedUnits => Some(crossing_stage(records, diagnostics)),
     }
 }
 
@@ -1703,7 +1703,7 @@ fn run_semantic(
     // The monomorphic owner's own minted-units terminal: the crossing's located row
     // belongs to the budget and is merged here, and no later owner runs over a
     // signature table that stopped early. Every other refusal continued above.
-    if let Some(stage) = signature_owner_stop(signature_owner, &mut records, &mut diagnostics) {
+    if let Some(stage) = owner_stop(signature_owner, &mut records, &mut diagnostics) {
         return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
     }
     let signatures = CompleteFunctionRegistry(signatures);
@@ -1749,7 +1749,7 @@ fn run_semantic(
     // outcome rather than the budget's sticky record: a `GenericParams` refusal
     // above was refused-and-continued and must not stop the constants, proofs, and
     // bodies that still owe their own diagnostics.
-    if let Some(stage) = signature_owner_stop(generic_owner, &mut records, &mut diagnostics) {
+    if let Some(stage) = owner_stop(generic_owner, &mut records, &mut diagnostics) {
         return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
     }
 
@@ -1767,10 +1767,17 @@ fn run_semantic(
             })
         })
         .collect();
-    let constants = match ConstRegistry::build(&const_decls, &records, &mut diagnostics, budget) {
-        Ok(constants) => constants,
-        Err(full) => return full.into(),
-    };
+    let (constants, const_owner) =
+        match ConstRegistry::build(&const_decls, &records, &mut diagnostics, budget) {
+            Ok(built) => built,
+            Err(full) => return full.into(),
+        };
+    // The constant owner's own minted-units terminal, taken before the proof runs:
+    // the proof resolves through a registry this owner stopped filling, and the
+    // crossing's located row is merged by the seam rather than fabricated here.
+    if let Some(stage) = owner_stop(const_owner, &mut records, &mut diagnostics) {
+        return SemanticOutcome::Diagnostics(diagnostics.finish(), stage);
+    }
 
     // Everything from the template proof to the instance drain resolves call sites
     // through the signature table, which is always available.

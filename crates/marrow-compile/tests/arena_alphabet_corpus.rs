@@ -595,6 +595,16 @@ const fence: int = run()
                 ),
             )],
         ),
+        // The constant owner's own minted-units terminal. The annotation interns a
+        // fresh root spelling — the one charge a constant's type can make — so the
+        // crossing happens INSIDE the constant owner, which had been turning it into
+        // an ordinary refusal row and walking on into the template proof. The later
+        // constant and the body error behind it are the fence.
+        brim_case(
+            "J9-constant-owner-minted-units-terminal",
+            1,
+            "module main\n\npub fn run(): int {\n    return \"x\"\n}\n\nconst limit: Id(^zzz) = 1\n\nconst fence: int = run()\n",
+        ),
         // The continued crossing does not fence body lowering either: the same
         // over-bound template beside a body whose own error must still report.
         (
@@ -866,6 +876,9 @@ src/main.mw:7:4..7 check.generation_limit compiling this program generates more 
 src/main.mw:19:20..24 check.unsupported a constant must be a scalar literal on the beta line\n\
 src/main.mw:11:16..19 check.unsupported this return type is not yet supported on the beta line\n\
 src/main.mw:15:16..19 check.unsupported this return type is not yet supported on the beta line\n\
+\n\
+## J9-constant-owner-minted-units-terminal\n\
+src/main.mw:7:18..20 check.generation_limit compiling this program generates more than 1048576 generated units, the fixed limit\n\
 \n\
 ## J6-generic-params-crossing-continues-to-body-diagnostics\n\
 src/main.mw:7:4..7 check.generation_limit compiling this program generates more than 64 type parameters, the fixed limit\n\

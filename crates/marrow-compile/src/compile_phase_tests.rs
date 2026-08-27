@@ -381,7 +381,7 @@ fn signature_registry(
     )
     .expect("the signature ledger stays within its budget");
     assert!(
-        matches!(outcome, crate::lower::SignatureOwnerOutcome::Complete),
+        matches!(outcome, crate::lower::OwnerOutcome::Complete),
         "these fixtures spend no minted units, so the owner runs to completion",
     );
     signatures

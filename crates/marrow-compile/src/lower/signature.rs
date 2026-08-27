@@ -701,7 +701,7 @@ mod signature_row_order {
     use crate::compile::admitted;
     use crate::decl::{DeclarationBudget, DeclarationNamespace};
     use crate::diag::DiagnosticCollector;
-    use crate::lower::{ModuleLedger, SignatureOwnerOutcome};
+    use crate::lower::{ModuleLedger, OwnerOutcome};
 
     /// The mixed fixture: an accepted monomorphic declaration, a refused one, a
     /// retained template, a template whose parameter and return name a refused
@@ -831,11 +831,11 @@ mod signature_row_order {
                 budget.clone(),
             )
             .expect("the monomorphic owner builds");
-            assert!(matches!(outcome, SignatureOwnerOutcome::Complete));
+            assert!(matches!(outcome, OwnerOutcome::Complete));
             let (generics, outcome) =
                 GenericRegistry::build(&records, &functions, rows, &mut diagnostics, budget)
                     .expect("the template owner builds");
-            assert!(matches!(outcome, SignatureOwnerOutcome::Complete));
+            assert!(matches!(outcome, OwnerOutcome::Complete));
             generics
         });
 
