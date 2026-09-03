@@ -86,7 +86,6 @@ fn private_generic_cause_label(cause: GenericInvariant) -> &'static str {
         GenericInvariant::ReservedPrefixDrift => "reserved prefix drift",
         GenericInvariant::ProofClone(cause) => match cause {
             ProofCloneError::UnstableFillState => "unstable proof clone",
-            ProofCloneError::LimitOwnerNotOpen => "closed limit owner",
         },
         GenericInvariant::CacheState(cause) => match cause {
             GenericCacheInvariant::ActiveBatchMissing => "active batch missing",
@@ -286,9 +285,9 @@ fn diagnostic_failure_preserves_order_allocation_and_iteration_views() {
 }
 
 /// A completeness artifact is minted for a declaration set only when every
-/// declaration in it took the index reserved for it. A stop on the shared
-/// refused body mints nothing for its reserved index — the artifact's documented
-/// claim would otherwise be false for that declaration.
+/// declaration in it took the index reserved for it. A refused body mints nothing for
+/// its reserved index — the artifact's documented claim would otherwise be false for
+/// that declaration.
 ///
 /// The set has exactly two exits since the count/depth bound stopped truncating it:
 /// that bound refuses the operation which needed an instantiation and the loop

@@ -1937,25 +1937,34 @@ fn proof_clone_refuses_every_unstable_fill_or_diagnostic_owner_state() {
         .dependents
         .clear();
 
-    registry.record_limit(site(9), "the real owner is no longer open");
+    // A limit slot that is not open does NOT reject the boundary. This block pinned
+    // the opposite, which made an earlier proof's SOURCE refusal reject the next
+    // proof's boundary as a coherence failure: the slot is isolated for the proof's
+    // duration, exactly as the payload owner beside it is, and restored on exit.
+    registry.record_limit(site(9), "an earlier owner recorded its own crossing");
     let pending = stable_snapshot(&registry);
-    assert!(matches!(
-        registry.enter_template_proof(0, 0),
-        Err(GenericInvariant::ProofClone(
-            ProofCloneError::LimitOwnerNotOpen
-        ))
-    ));
-    assert_eq!(stable_snapshot(&registry), pending);
+    assert!(matches!(pending.limit, StableLimit::PendingRow(_)));
+    let inverse = registry
+        .enter_template_proof(0, 0)
+        .expect("a recorded limit is state to isolate, not a reason to refuse");
+    assert!(
+        matches!(registry.generics.borrow().limit, LimitState::Open),
+        "the proof runs on its own slot, so its own crossing is its own"
+    );
+    registry.restore_generic_owners(inverse);
+    assert_eq!(
+        stable_snapshot(&registry),
+        pending,
+        "and the slot the proof was handed comes back exactly as it was taken"
+    );
+
     let _ = registry.take_generic_diagnostics();
     let reported = stable_snapshot(&registry);
-    assert!(matches!(
-        registry.enter_template_proof(0, 0),
-        Err(GenericInvariant::ProofClone(
-            ProofCloneError::LimitOwnerNotOpen
-        ))
-    ));
-    assert!(matches!(pending.limit, StableLimit::PendingRow(_)));
     assert!(matches!(reported.limit, StableLimit::Reported));
+    let inverse = registry
+        .enter_template_proof(0, 0)
+        .expect("a reported limit is likewise state, not a refusal");
+    registry.restore_generic_owners(inverse);
     assert_eq!(stable_snapshot(&registry), reported);
     registry.generics.borrow_mut().limit = LimitState::Open;
 

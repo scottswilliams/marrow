@@ -411,6 +411,91 @@ pub fn driver(): int {
     );
 }
 
+/// One template proof's count/depth crossing does not end the proofs after it, and
+/// does not turn a source refusal into a compiler invariant.
+///
+/// The proof boundary is an isolated owner, but its limit slot was NOT isolated: the
+/// first proof's crossing was adopted into the shared slot, and the next proof's
+/// clone then found that slot non-open and rejected the whole boundary as a
+/// coherence failure. So a program with two divergent-or-refused templates reported
+/// an INVARIANT rather than its own diagnostics — the third guise of reading a sticky
+/// count/depth record as a global stop, after the type-phase seam and the ten
+/// downstream predicates.
+#[test]
+fn one_proofs_crossing_does_not_end_the_proofs_after_it() {
+    let diagnostics = compile_err(
+        r#"module main
+
+struct Grow<T> {
+    next: Grow<List<T>>
+}
+
+fn deepen<T>(x: T): Grow<T> {
+    return deepen(x)
+}
+
+fn q<T>(x: T): Nope {
+    return x
+}
+
+pub fn driver(): int {
+    return 0
+}
+"#,
+    );
+    assert!(
+        has_code(&diagnostics, "check.instantiation_limit"),
+        "the first proof's crossing reports: {diagnostics:#?}"
+    );
+    assert!(
+        has_code(&diagnostics, "check.unsupported"),
+        "and the second proof still reports its own return: {diagnostics:#?}"
+    );
+}
+
+/// The generic-return sibling of the checked-annotation cases: a call whose RETURN
+/// resolution crosses the bound rejects the body too, so the sole located limit is
+/// the whole outcome.
+///
+/// The three arms that meet a limit refusal directly — the checked-result annotation
+/// coercion, this one, and the shared resolution funnel — all record the crossing
+/// against the body now. Two of them set only the generic `failed` flag before, which
+/// let lowering carry on past a value that was never produced and append a second row
+/// about it, against the terminal contract the body's own predicate states.
+#[test]
+fn a_generic_return_crossing_rejects_the_body_and_reports_one_limit() {
+    let diagnostics = compile_err(
+        r#"module main
+
+struct Grow<T> {
+    next: Grow<List<T>>
+}
+
+fn deepen<T>(x: T): Grow<T> {
+    return deepen(x)
+}
+
+pub fn driver(): int {
+    const held = deepen(1)
+    return 0
+}
+"#,
+    );
+    assert!(
+        has_code(&diagnostics, "check.instantiation_limit"),
+        "the crossing reports: {diagnostics:#?}"
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|row| row.code() == "check.type")
+            .count(),
+        0,
+        "and the body is rejected rather than carrying on into a second row about a \
+         value the crossing means was never produced: {diagnostics:#?}"
+    );
+}
+
 /// A generic that recurses over an ever-growing type diverges monomorphization;
 /// the instantiation bound (law 9) fails it with a typed `check.instantiation_limit`
 /// rather than looping unboundedly.
@@ -728,12 +813,7 @@ pub fn driver(): int {
 }
 "#,
     );
-    // The body's own mismatch reports too: the fence used to end lowering for
-    // every body once any body had crossed.
-    assert_diagnostic_sites(
-        &diagnostics,
-        &[("check.type", 10, 5), ("check.instantiation_limit", 8, 18)],
-    );
+    assert_one_located_limit(&diagnostics, 8, 18);
 }
 
 /// The mutable checked-result binding takes the same `coerce_int_result` path. Its
@@ -754,10 +834,7 @@ pub fn driver(): int {
 }
 "#,
     );
-    assert_diagnostic_sites(
-        &diagnostics,
-        &[("check.type", 10, 5), ("check.instantiation_limit", 8, 16)],
-    );
+    assert_one_located_limit(&diagnostics, 8, 16);
 }
 
 /// The `if const` annotation path currently ignores a failed `resolve_type`. A

@@ -1939,8 +1939,10 @@ struct Resolution<'a, 'p> {
 /// A registry-dependent phase ended the whole semantic pass. The caller owns the
 /// diagnostic collector, so a stop names the outcome instead of sealing the terminal.
 enum PhaseStop {
-    /// The shared instantiation limit stopped this stage. Its diagnostics are already
-    /// merged into the caller's collector.
+    /// A crossed TERMINAL generation bound stopped this stage — the one class that
+    /// ends a compilation. Its diagnostics are already merged into the caller's
+    /// collector. The shared count/depth bound does not appear here: it refuses the
+    /// operation that needed an instantiation and the stage carries on.
     StageDiagnostics(CompileStage),
     Invariant(InvariantCause),
 }
@@ -1958,12 +1960,15 @@ struct RegistryPhases {
 
 /// How a declaration-lowering loop ended.
 ///
-/// Only [`DeclarationExit::Exhausted`] mints the set's completeness artifact. A refusal
-/// leaves the refused declaration's reserved index unminted; a stop on the shared
-/// instantiation limit leaves the whole unvisited suffix unminted, which is the same
-/// hole once per declaration after the stop. The exit is named so neither can mint a
-/// completeness artifact over a truncated set: a flag cleared at the refusal site alone
-/// would leave the limit stop claiming a complete set.
+/// Only [`DeclarationExit::Exhausted`] mints the set's completeness artifact: a refusal
+/// leaves the refused declaration's reserved index unminted, so the exit is named
+/// rather than carried as a flag cleared at the refusal site, which would let a
+/// truncated set claim completeness.
+///
+/// There are two exits and no third. The loop no longer stops on the shared count/depth
+/// bound — that bound refuses the operation which needed an instantiation and the loop
+/// visits every declaration after it — so no exit stands for an unvisited suffix, and
+/// the suffix-shaped hole that variant described is unrepresentable.
 #[derive(Clone, Copy)]
 enum DeclarationExit {
     /// Every declaration in the set took the index reserved for it.

@@ -493,7 +493,6 @@ pub(crate) enum CollectionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProofCloneError {
     UnstableFillState,
-    LimitOwnerNotOpen,
 }
 
 /// A closed classification of malformed generic-cache bookkeeping. These cases are
@@ -3509,11 +3508,6 @@ impl<'src> TypeRegistry<'src> {
                 ProofCloneError::UnstableFillState,
             ));
         }
-        if !matches!(generics.limit, LimitState::Open) {
-            return Err(GenericInvariant::ProofClone(
-                ProofCloneError::LimitOwnerNotOpen,
-            ));
-        }
         // Contention on the collection owner is a coherence failure, not a RefCell unwind;
         // read its length before any mutation so a conflict leaves the registry untouched.
         let collections = self
@@ -3535,12 +3529,17 @@ impl<'src> TypeRegistry<'src> {
             entry_enums,
             row_directory_present: self.row_directory.borrow().is_some(),
             isolation: Some(ProofIsolation {
-                // Whole-owner swap: the proof pass gets a fresh live collector and
-                // the prior owner is saved intact for exit to re-seat.
+                // Whole-owner swap: the proof pass gets a fresh live collector and a
+                // fresh limit slot, and the prior owners are saved intact for exit to
+                // re-seat. The limit is isolated for the same reason the payload owner
+                // is — one proof's crossing is not the next proof's state — and
+                // leaving it shared is what made an earlier proof's source refusal
+                // reject the next boundary as a coherence failure.
                 prior_payloads: std::mem::replace(
                     &mut generics.collection_payloads,
                     DiagnosticCollector::new(),
                 ),
+                prior_limit: std::mem::replace(&mut generics.limit, LimitState::Open),
             }),
         };
         generics.argument_domain = ArgumentDomain::TemplateProof;
@@ -3661,11 +3660,17 @@ impl<'src> TypeRegistry<'src> {
             generics.fill_failures.clear();
             generics.build_invariant = build_invariant;
             generics.argument_domain = prior_argument_domain;
-            if let Some(ProofIsolation { prior_payloads }) = isolation {
+            if let Some(ProofIsolation {
+                prior_payloads,
+                prior_limit,
+            }) = isolation
+            {
                 // Only an isolated proof re-seats these: its swapped-in owners are
-                // throwaway, so the limit returns to the open state admission proved
-                // and the live payload owner is put back whole.
-                generics.limit = LimitState::Open;
+                // throwaway, so both go back exactly as they were taken. The proof's
+                // own limit does not vanish with them — it leaves through the
+                // transfer the caller adopts, which merges it into this slot when
+                // this slot is still open.
+                generics.limit = prior_limit;
                 generics.collection_payloads = prior_payloads;
             }
         }

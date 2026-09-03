@@ -1637,8 +1637,8 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         // real draft for an instance, the throwaway draft for the template pass).
         let ret = match self.resolve_generic_return(template, &concrete) {
             Ok(ret) => ret,
-            Err(ResolveError::Refusal(ResolveRefusal::Limit(_))) => {
-                self.failed = true;
+            Err(ResolveError::Refusal(ResolveRefusal::Limit(cause))) => {
+                self.refuse_limit(cause);
                 return None;
             }
             Err(

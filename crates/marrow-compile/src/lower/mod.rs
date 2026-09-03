@@ -1121,6 +1121,22 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
         self.failed = true;
     }
 
+    /// Record a crossed bound against THIS body.
+    ///
+    /// The one place a limit refusal becomes body state, so every arm that meets one
+    /// records the same thing. A crossed count/depth bound is terminal for this body
+    /// — the operation that needed an instantiation could not have one, so nothing
+    /// after it can be built on the value it would have produced — and the arms that
+    /// set only `failed` let lowering carry on past exactly that, against
+    /// `terminal_rejection`'s own contract. Recorded per body rather than read back
+    /// from the registry, whose record answers for the whole compilation.
+    fn refuse_limit(&mut self, cause: LimitCause) {
+        if matches!(cause, LimitCause::Instantiations) {
+            self.instantiation_limit_reached = true;
+        }
+        self.failed = true;
+    }
+
     fn reject_resolution(&mut self, error: ResolveError, span: SourceSpan, subject: &str) {
         self.reject_at(error, self.file, span, subject);
     }
@@ -1141,12 +1157,8 @@ impl<'a, 'd, 's> FnLowerer<'a, 'd, 's> {
                 return;
             }
         };
-        // A crossed count/depth bound is terminal for THIS body: the operation that
-        // needed a new instantiation could not have one, so nothing after it here
-        // can be built. Recorded per body rather than read back from the registry,
-        // whose record answers for the whole compilation.
-        if matches!(refusal, ResolveRefusal::Limit(LimitCause::Instantiations)) {
-            self.instantiation_limit_reached = true;
+        if let ResolveRefusal::Limit(cause) = refusal {
+            self.refuse_limit(cause);
         }
         // A use of a declaration this project refused is steered to that
         // declaration's own cause, once, rather than described as a form the

@@ -3,7 +3,7 @@
 
 use marrow_image::{DraftTxn, ImageDraft, SettlementAuthority};
 
-use super::{ArgumentDomain, DiagnosticCollector, GenericInvariant, TypeRegistry};
+use super::{ArgumentDomain, DiagnosticCollector, GenericInvariant, LimitState, TypeRegistry};
 
 /// The state one admitted generic-owner batch must restore, captured before the batch's
 /// first mutation and consumed by [`TypeRegistry::restore_generic_owners`].
@@ -68,6 +68,11 @@ pub(super) const UNRESTORED_DIAGNOSTIC_OWNERS: [&str; 2] = ["limit", "collection
 /// The live owners an isolated template proof runs without.
 pub(super) struct ProofIsolation {
     pub(super) prior_payloads: DiagnosticCollector,
+    /// The shared instantiation-limit slot as the proof found it. Isolated for the
+    /// same reason the payload owner is: one proof's crossing is a statement about
+    /// that proof, and leaving the slot shared made an earlier proof's SOURCE
+    /// refusal reject the next proof's boundary as a coherence failure.
+    pub(super) prior_limit: LimitState,
 }
 
 /// The generic-owner composite guard: one admitted batch over the real registry (held
