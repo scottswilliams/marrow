@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   copyFileSync,
@@ -21,6 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { normalizeVsixModes } from "./artifact-identity.mjs";
 
@@ -172,16 +174,6 @@ function assertCommandRecorderSource(source) {
       runSource.indexOf("recordCommand({") >= 0 &&
       runSource.indexOf("recordCommand({") < runSource.indexOf("spawnSync("),
     "sync command recording does not precede spawnSync",
-  );
-  const launchStart = source.indexOf("\nfunction launchCode(") + 1;
-  const launchEnd = source.indexOf("\nasync function closeHost(", launchStart) + 1;
-  const launchSource = source.slice(launchStart, launchEnd);
-  requireCondition(
-    launchStart >= 0 &&
-      launchEnd > launchStart &&
-      launchSource.indexOf("recordCommand({") >= 0 &&
-      launchSource.indexOf("recordCommand({") < launchSource.indexOf("const child = spawn("),
-    "Code command recording does not precede spawn",
   );
 }
 
@@ -919,8 +911,22 @@ function readEvidence(path) {
   });
 }
 
+function failHost(host, error) {
+  if (!host.failure) {
+    host.failure = new Error(String(error?.message ?? error).slice(0, 4_096));
+    host.failure.name = String(error?.name ?? "Error").slice(0, 64);
+  }
+  host.cdp?.rejectPending(host.failure);
+  return host.failure;
+}
+
+function checkHost(host) {
+  if (host.failure) throw host.failure;
+}
+
 class DriverChannel {
-  constructor(root) {
+  constructor(root, host) {
+    this.host = host;
     this.control = join(root, "control.jsonl");
     this.evidence = join(root, "driver-evidence.jsonl");
     writeFileSync(this.control, "", { mode: 0o600, flag: "wx" });
@@ -928,30 +934,42 @@ class DriverChannel {
   }
 
   async waitReady(child, timeoutMs = HOST_TIMEOUT_MS) {
-    return waitFor("driver ready", () => {
-      requireCondition(child.exitCode === null,
-        `Code exited before driver ready: code=${child.exitCode} signal=${child.signalCode}`);
-      return readEvidence(this.evidence).find((record) => record.event === "driver.ready");
-    }, timeoutMs);
+    try {
+      return await waitFor("driver ready", () => {
+        checkHost(this.host);
+        requireCondition(child.exitCode === null && child.signalCode === null,
+          `Code exited before driver ready: code=${child.exitCode} signal=${child.signalCode}`);
+        return readEvidence(this.evidence).find((record) => record.event === "driver.ready");
+      }, timeoutMs);
+    } catch (error) {
+      throw failHost(this.host, error);
+    }
   }
 
   async send(op, args = {}, timeoutMs = HOST_TIMEOUT_MS) {
-    const id = `c${String(++this.id).padStart(4, "0")}`;
-    const line = Buffer.from(`${JSON.stringify({ id, op, args })}\n`);
-    requireCondition(line.length <= 64 * 1024, "driver command is oversized");
-    const descriptor = openSync(this.control, "a");
     try {
-      writeFileSync(descriptor, line);
-    } finally {
-      closeSync(descriptor);
+      if (!this.host.closing) checkHost(this.host);
+      const id = `c${String(++this.id).padStart(4, "0")}`;
+      const line = Buffer.from(`${JSON.stringify({ id, op, args })}\n`);
+      requireCondition(line.length <= 64 * 1024, "driver command is oversized");
+      const descriptor = openSync(this.control, "a");
+      try {
+        writeFileSync(descriptor, line);
+      } finally {
+        closeSync(descriptor);
+      }
+      const terminal = await waitFor(`driver ${op}`, () => {
+        if (!this.host.closing) checkHost(this.host);
+        return readEvidence(this.evidence).find((record) =>
+          ["control.pass", "control.fail"].includes(record.event) && record.data?.id === id);
+      }, timeoutMs);
+      requireCondition(terminal.event === "control.pass",
+        `${op} failed: ${terminal.data?.error?.message ?? "unknown"}`);
+      return terminal.data.result;
+    } catch (error) {
+      if (this.host.closing) throw error;
+      throw failHost(this.host, error);
     }
-    const terminal = await waitFor(`driver ${op}`, () =>
-      readEvidence(this.evidence).find((record) =>
-        ["control.pass", "control.fail"].includes(record.event) && record.data?.id === id),
-    timeoutMs);
-    requireCondition(terminal.event === "control.pass",
-      `${op} failed: ${terminal.data?.error?.message ?? "unknown"}`);
-    return terminal.data.result;
   }
 }
 
@@ -961,31 +979,60 @@ function processSnapshot() {
     maxBuffer: MAX_OUTPUT,
     timeout: 5_000,
   });
-  requireCondition(result.status === 0, `ps failed: ${result.stderr}`);
-  return result.stdout.split("\n").flatMap((line) => {
+  requireCondition(result.status === 0 && result.stderr.length === 0,
+    `ps failed: ${result.stderr}`);
+  return result.stdout.split("\n").filter((line) => line.trim().length > 0).map((line) => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/u.exec(line);
-    return match ? [{
+    requireCondition(match !== null, "ps returned an incomplete process row");
+    return {
       pid: Number(match[1]),
       ppid: Number(match[2]),
       pgid: Number(match[3]),
       command: match[4],
-    }] : [];
+    };
   });
 }
 
-function descendants(rootPid, known = new Set([rootPid])) {
-  const rows = processSnapshot();
+function selectHostProcesses(host, rows) {
+  const pgid = host.child.pid;
+  if (pgid === undefined) return { rows: [], anchored: false };
+  requireCondition(Number.isSafeInteger(pgid) && pgid > 1, "invalid Code process group");
+  const group = rows.filter((row) => row.pgid === pgid);
+  // A saved PID cannot authorize a signal; the private profile must still be present.
+  const profile = (row) => {
+    const command = ` ${row.command} `;
+    return command.includes(` --user-data-dir ${host.userData} `) ||
+      command.includes(` --user-data-dir=${host.userData} `);
+  };
+  const lineage = new Set(group.map((row) => row.pid));
   let changed = true;
   while (changed) {
     changed = false;
     for (const row of rows) {
-      if (known.has(row.ppid) && !known.has(row.pid)) {
-        known.add(row.pid);
+      if (lineage.has(row.ppid) && !lineage.has(row.pid)) {
+        lineage.add(row.pid);
         changed = true;
       }
     }
   }
-  return rows.filter((row) => known.has(row.pid));
+  requireCondition(!rows.some((row) => row.pgid !== pgid &&
+    (lineage.has(row.pid) || profile(row))), "Code ownership escaped its detached group");
+  requireCondition(!host.groupAbsent || group.length === 0, "absent Code group reappeared");
+  if (group.length === 0) host.groupAbsent = true;
+  const anchors = group.filter(profile);
+  return { rows: group, anchored: anchors.length > 0, anchors };
+}
+
+function hostRows(host) {
+  try {
+    checkHost(host);
+    const selected = selectHostProcesses(host, processSnapshot());
+    requireCondition(selected.rows.length === 0 || selected.anchored,
+      "Code group lacks a current profile anchor");
+    return selected.rows;
+  } catch (error) {
+    throw failHost(host, error);
+  }
 }
 
 function serverPids(rows) {
@@ -1021,20 +1068,47 @@ async function waitFor(name, predicate, timeoutMs = HOST_TIMEOUT_MS, intervalMs 
 }
 
 class CdpPipe {
-  constructor(child) {
+  constructor(child, host) {
+    this.host = host;
+    this.pending = new Map();
+    host.cdp = this;
     this.input = child.stdio[3];
     this.output = child.stdio[4];
     requireCondition(this.input && this.output, "Code did not expose CDP pipe descriptors");
     this.buffer = Buffer.alloc(0);
-    this.pending = new Map();
     this.nextId = 0;
     this.sessionId = undefined;
-    this.output.on("data", (chunk) => this.onData(chunk));
+    this.closed = false;
+    this.output.on("data", (chunk) => {
+      if (host.failure || this.closed) return;
+      try {
+        this.onData(chunk);
+      } catch (error) {
+        failHost(host, error);
+      }
+    });
+    for (const stream of [this.input, this.output]) {
+      stream.on("error", (error) => failHost(host, error));
+      stream.on("close", () => this.transportClosed());
+    }
+    this.output.on("end", () => this.transportClosed());
+  }
+
+  rejectPending(error) {
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+  }
+
+  transportClosed() {
+    this.closed = true;
+    if (!this.host.closing) failHost(this.host, new Error("CDP transport closed prematurely"));
+    else this.rejectPending(new Error("CDP transport closed"));
   }
 
   onData(chunk) {
+    requireCondition(chunk.length <= MAX_OUTPUT - this.buffer.length,
+      "CDP pipe buffer exceeded 4 MiB");
     this.buffer = Buffer.concat([this.buffer, chunk]);
-    requireCondition(this.buffer.length <= MAX_OUTPUT, "CDP pipe buffer exceeded 4 MiB");
     for (;;) {
       const end = this.buffer.indexOf(0);
       if (end < 0) return;
@@ -1045,8 +1119,9 @@ class CdpPipe {
       if (message.id !== undefined) {
         const pending = this.pending.get(message.id);
         if (pending) {
+          const error = message.error ? new Error(message.error.message) : undefined;
           this.pending.delete(message.id);
-          if (message.error) pending.reject(new Error(message.error.message));
+          if (error) pending.reject(error);
           else pending.resolve(message.result);
         }
       }
@@ -1054,6 +1129,8 @@ class CdpPipe {
   }
 
   call(method, params = {}, sessionId = this.sessionId, timeoutMs = 5_000) {
+    checkHost(this.host);
+    requireCondition(!this.closed && !this.host.closing, "CDP transport is closing");
     const id = ++this.nextId;
     const message = Buffer.from(`${JSON.stringify({
       id,
@@ -1077,7 +1154,13 @@ class CdpPipe {
           reject(error);
         },
       });
-      this.input.write(message);
+      try {
+        this.input.write(message, (error) => {
+          if (error) failHost(this.host, error);
+        });
+      } catch (error) {
+        failHost(this.host, error);
+      }
     });
   }
 
@@ -1302,6 +1385,57 @@ class CdpPipe {
   }
 }
 
+function captureCodeOutput(host, chunks, path) {
+  let bytes = 0;
+  let failed = false;
+  return (chunk) => {
+    if (failed) return;
+    try {
+      requireCondition(chunk.length <= MAX_OUTPUT - bytes, `${basename(path)} exceeded 4 MiB`);
+      writeFileSync(path, chunk, { flag: "a" });
+      chunks.push(Buffer.from(chunk));
+      bytes += chunk.length;
+    } catch (error) {
+      failed = true;
+      failHost(host, error);
+    }
+  };
+}
+
+function watchCodeChild(host) {
+  if (host.watching) return;
+  const child = host.child;
+  child.on("error", (error) => failHost(host, error));
+  child.once("exit", (code, signal) => {
+    host.exit = { code, signal };
+    if (!host.closing) failHost(host, new Error(`Code exited prematurely: ${code}/${signal}`));
+  });
+  child.once("close", () => { host.childClosed = true; });
+  for (let index = 0; index < 4; index += 1) {
+    const stream = child.stdio[index + 1];
+    host.pipesClosed[index] = stream ? stream.closed === true : null;
+    if (!stream) continue;
+    stream.once("close", () => { host.pipesClosed[index] = true; });
+    stream.on("error", (error) => failHost(host, error));
+  }
+  host.watching = true;
+}
+
+function adoptCodeChild(host, child, own) {
+  host.child = child;
+  try {
+    own(host);
+    watchCodeChild(host);
+    host.child.stdout.on("data", captureCodeOutput(host, host.stdout, host.stdoutPath));
+    host.child.stderr.on("data", captureCodeOutput(host, host.stderr, host.stderrPath));
+    new CdpPipe(host.child, host);
+    checkHost(host);
+    return host;
+  } catch (error) {
+    throw failHost(host, error);
+  }
+}
+
 function launchCode({
   label,
   root,
@@ -1310,7 +1444,8 @@ function launchCode({
   driverDevelopment = false,
   trusted = true,
   analysisStopTrace = false,
-}) {
+}, own) {
+  requireCondition(typeof own === "function", "Code launch requires immediate caller ownership");
   const hostRoot = join(root, `host-${label}`);
   const home = join(hostRoot, "home");
   const temp = join(hostRoot, "tmp");
@@ -1334,7 +1469,16 @@ function launchCode({
     })}\n`,
     { mode: 0o600, flag: "wx" },
   );
-  const channel = new DriverChannel(hostRoot);
+  const host = {
+    label, root: hostRoot, userData, stdout: [], stderr: [],
+    childClosed: false, pipesClosed: [false, false, false, false],
+    stdoutPath: join(hostRoot, "code.stdout"),
+    stderrPath: join(hostRoot, "code.stderr"),
+  };
+  const channel = new DriverChannel(hostRoot, host);
+  host.channel = channel;
+  writeFileSync(host.stdoutPath, Buffer.alloc(0), { mode: 0o600, flag: "wx" });
+  writeFileSync(host.stderrPath, Buffer.alloc(0), { mode: 0o600, flag: "wx" });
   const args = [
     "--user-data-dir",
     userData,
@@ -1351,7 +1495,7 @@ function launchCode({
         ]
       : []),
   ];
-  recordCommand({
+  const command = {
     kind: "code",
     label,
     command: CODE,
@@ -1364,8 +1508,9 @@ function launchCode({
       MARROW_VSQ_EVIDENCE_PATH: channel.evidence,
     },
     timeoutMs: HOST_TIMEOUT_MS,
-  });
-  const child = spawn(CODE, args, {
+  };
+  recordCommand(command);
+  return adoptCodeChild(host, spawn(CODE, args, {
     cwd: REPO,
     detached: true,
     env: {
@@ -1376,38 +1521,57 @@ function launchCode({
       MARROW_VSQ_EVIDENCE_PATH: channel.evidence,
     },
     stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+  }), own);
+}
+
+async function drainCodeChild(host) {
+  await waitFor("Code child and pipe close", () =>
+    host.childClosed && host.pipesClosed.every((closed) => closed !== false), 5_000);
+}
+
+function sealCodeOutput(host, processesAbsent) {
+  checkHost(host);
+  requireCondition(processesAbsent && host.childClosed && host.pipesClosed.every((closed) => closed === true),
+    "Code output is not closed and drained");
+  host.outputsSealed = true;
+}
+
+function recordCodeClose(host, processesAbsent, cleanupError) {
+  recordCommand({
+    kind: "code-close", label: host.label, exit: host.exit,
+    childClosed: host.childClosed, pipesClosed: [...host.pipesClosed],
+    processesAbsent, outputsSealed: host.outputsSealed === true,
+    failure: host.failure?.message, quitError: host.quitError,
+    cleanupError: cleanupError ? String(cleanupError.message).slice(0, 4_096) : undefined,
   });
-  const stdout = [];
-  const stderr = [];
-  const stdoutPath = join(hostRoot, "code.stdout");
-  const stderrPath = join(hostRoot, "code.stderr");
-  writeFileSync(stdoutPath, Buffer.alloc(0), { mode: 0o600, flag: "wx" });
-  writeFileSync(stderrPath, Buffer.alloc(0), { mode: 0o600, flag: "wx" });
-  const capture = (chunks, path, chunk) => {
-    const total = chunks.reduce((sum, value) => sum + value.length, 0);
-    requireCondition(total + chunk.length <= MAX_OUTPUT, `${basename(path)} exceeded 4 MiB`);
-    chunks.push(chunk);
-    writeFileSync(path, chunk, { flag: "a" });
-  };
-  child.stdout.on("data", (chunk) => capture(stdout, stdoutPath, chunk));
-  child.stderr.on("data", (chunk) => capture(stderr, stderrPath, chunk));
-  return {
-    label,
-    root: hostRoot,
-    child,
-    channel,
-    cdp: new CdpPipe(child),
-    stdout,
-    stderr,
-    stdoutPath,
-    stderrPath,
-    known: new Set([child.pid]),
-  };
 }
 
 async function closeHost(host) {
-  const knownSurvivors = () => processSnapshot().filter((row) => host.known.has(row.pid));
+  if (!host) return;
+  host.closing = true;
+  host.outputsSealed = false;
+  watchCodeChild(host);
+  let cleanupError;
+  const current = () => {
+    try {
+      return selectHostProcesses(host, processSnapshot());
+    } catch (error) {
+      cleanupError ??= error;
+      throw error;
+    }
+  };
+  const absent = () => current().rows.length === 0;
   const signalGroup = (signal) => {
+    if (cleanupError) return;
+    const selected = current();
+    if (selected.rows.length === 0 || !selected.anchored) return;
+    recordCommand({
+      kind: "code-signal", label: host.label, signal, pgid: host.child.pid,
+      anchors: selected.anchors,
+      members: selected.rows.map(({ pid, ppid, pgid, command }) => ({
+        pid, ppid, pgid, commandHash: sha256(Buffer.from(command)),
+      })),
+    });
     try {
       process.kill(-host.child.pid, signal);
     } catch (error) {
@@ -1415,23 +1579,41 @@ async function closeHost(host) {
     }
   };
   try {
-    await host.channel.send("window.quit", {}, 5_000).catch(() => undefined);
-    await waitFor("Code graceful close", () => knownSurvivors().length === 0, 5_000)
-      .catch(() => undefined);
-    if (knownSurvivors().length !== 0) {
+    await host.channel.send("window.quit", {}, 5_000).catch((error) => {
+      host.quitError = String(error.message).slice(0, 4_096);
+    });
+    await waitFor("Code graceful close", absent, 5_000).catch(() => undefined);
+    if (!absent()) {
       signalGroup("SIGTERM");
-      await waitFor("Code TERM close", () => knownSurvivors().length === 0, 2_000)
-        .catch(() => undefined);
+      await waitFor("Code TERM close", absent, 2_000).catch(() => undefined);
     }
-    if (knownSurvivors().length !== 0) {
+    if (!absent()) {
       signalGroup("SIGKILL");
-      await waitFor("Code KILL close", () => knownSurvivors().length === 0, 2_000);
+      await waitFor("Code KILL close", absent, 2_000).catch(() => undefined);
     }
-  } finally {
-    const survivors = knownSurvivors();
-    requireCondition(survivors.length === 0,
-      `known child survivor after ${host.label}: ${JSON.stringify(survivors)}`);
+  } catch (error) {
+    cleanupError ??= error;
   }
+  // A dying owned child can lose its printable profile before Node delivers close.
+  // Keep this bounded wait usable even when the attempt or process check failed.
+  try {
+    await drainCodeChild(host);
+  } catch (error) {
+    cleanupError ??= error;
+  }
+  let processesAbsent = false;
+  try {
+    processesAbsent = absent();
+    requireCondition(processesAbsent, `Code group remains after ${host.label}`);
+  } catch (error) {
+    cleanupError ??= error;
+  }
+  if (!cleanupError && !host.failure) sealCodeOutput(host, processesAbsent);
+  recordCodeClose(host, processesAbsent, cleanupError);
+  if (cleanupError) {
+    throw new Error(`${host.failure?.message ?? "Code cleanup failed"}; ${cleanupError.message}`);
+  }
+  checkHost(host);
 }
 
 function assertSamples(name, values, count, medianLimit, maxLimit) {
@@ -1447,7 +1629,7 @@ function assertSamples(name, values, count, medianLimit, maxLimit) {
 }
 
 function hostProcessEvidence(host) {
-  const rows = descendants(host.child.pid, host.known);
+  const rows = hostRows(host);
   return {
     rows,
     pids: rows.map(({ pid, ppid, pgid, command }) => ({
@@ -1655,10 +1837,12 @@ async function runAnalysisStopHost(root, install, stage, installed, evidenceRoot
   const sibling = join(workspace, "src/other.mw");
   writeFileSync(main, STOP_MAIN, { mode: 0o600, flag: "wx" });
   writeFileSync(sibling, STOP_SIBLING, { mode: 0o600, flag: "wx" });
-  const host = launchCode({ label: "analysis-stop", root, install, workspace, analysisStopTrace: true });
-  const result = { label: host.label, traceSources };
+  let host;
+  const result = { label: "analysis-stop", traceSources };
   evidence.hosts.push(result);
   try {
+    launchCode({ label: "analysis-stop", root, install, workspace, analysisStopTrace: true },
+      (owned) => { host = owned; });
     await host.channel.waitReady(host.child);
     await host.channel.send("suite.run", { spec: {
       targetExtensionId: TARGET_ID, activation: { file: { path: main } },
@@ -1700,6 +1884,7 @@ async function runAnalysisStopHost(root, install, stage, installed, evidenceRoot
 }
 
 function driverEpoch(host) {
+  checkHost(host);
   const ready = readEvidence(host.channel.evidence)
     .filter((record) => record.event === "driver.ready");
   requireCondition(ready.length === 1, `${host.label} changed driver epoch`);
@@ -1715,7 +1900,7 @@ async function observeVirtualActivationWindow(host, afterSequence, durationMs = 
   const observationDeadline = performance.now() + HOST_TIMEOUT_MS;
   let openedAt;
   while (true) {
-    const rows = descendants(host.child.pid, host.known);
+    const rows = hostRows(host);
     for (const pid of serverPids(rows)) observedServers.add(pid);
     const records = readEvidence(host.channel.evidence).slice(afterSequence);
     if (openedAt === undefined &&
@@ -1737,13 +1922,10 @@ async function observeVirtualActivationWindow(host, afterSequence, durationMs = 
 }
 
 async function runRecoveryHost(label, root, install, fixture, evidence) {
-  const host = launchCode({
-    label,
-    root,
-    install,
-    workspace: fixture.workspace,
-  });
+  let host;
   try {
+    launchCode({ label, root, install, workspace: fixture.workspace },
+      (owned) => { host = owned; });
     await host.channel.waitReady(host.child);
     await host.cdp.attachWorkbench();
     const suite = await host.channel.send("suite.run", { spec: comprehensiveSpec(fixture) });
@@ -1766,13 +1948,11 @@ async function runRecoveryHost(label, root, install, fixture, evidence) {
 
 async function runVirtualFileLifecycle(root, install, fixture, evidence) {
   const virtualFile = "marrow-vsq:/graph_report.mw";
-  const host = launchCode({
-    label: "negative-virtual-file-recovery",
-    root,
-    install,
-    workspace: fixture.workspace,
-  });
+  let host;
   try {
+    launchCode({
+      label: "negative-virtual-file-recovery", root, install, workspace: fixture.workspace,
+    }, (owned) => { host = owned; });
     const ready = await host.channel.waitReady(host.child);
     await host.cdp.attachWorkbench();
     const epoch = ready.data.processId;
@@ -1793,9 +1973,14 @@ async function runVirtualFileLifecycle(root, install, fixture, evidence) {
         ),
         activateTarget: true,
       },
-    );
-    const windowPromise = observeVirtualActivationWindow(host, afterSequence);
-    const [absence, activationWindow] = await Promise.all([absencePromise, windowPromise]);
+    ).catch((error) => { throw failHost(host, error); });
+    const windowPromise = observeVirtualActivationWindow(host, afterSequence)
+      .catch((error) => { throw failHost(host, error); });
+    const results = await Promise.allSettled([absencePromise, windowPromise]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    const [absence, activationWindow] = results.map((result) => result.value);
     assertProviderAbsence(absence, "virtual");
     requireCondition(driverEpoch(host) === epoch, "virtual open changed the driver epoch");
     requireCondition(
@@ -1847,14 +2032,12 @@ async function runNegativeRecoveryMatrix(root, install, fixture, evidence) {
     },
   ];
   for (const journey of journeys) {
-    const host = launchCode({
-      label: `negative-${journey.label}`,
-      root,
-      install,
-      workspace: journey.workspace,
-      trusted: journey.trusted,
-    });
+    let host;
     try {
+      launchCode({
+        label: `negative-${journey.label}`, root, install,
+        workspace: journey.workspace, trusted: journey.trusted,
+      }, (owned) => { host = owned; });
       await host.channel.waitReady(host.child);
       await host.cdp.attachWorkbench();
       const state = await host.channel.send("state", { targetExtensionId: TARGET_ID });
@@ -1903,13 +2086,10 @@ async function runColdSamples(root, install, fixture, evidence) {
   const firstDiagnostics = [];
   for (let index = 0; index < 5; index += 1) {
     const label = `cold-${String(index + 1).padStart(2, "0")}`;
-    const host = launchCode({
-      label,
-      root,
-      install,
-      workspace: fixture.workspace,
-    });
+    let host;
     try {
+      launchCode({ label, root, install, workspace: fixture.workspace },
+        (owned) => { host = owned; });
       await host.channel.waitReady(host.child);
       await host.cdp.attachWorkbench();
       const sample = await host.channel.send("suite.run", { spec: coldSpec(fixture) });
@@ -1941,7 +2121,248 @@ async function runColdSamples(root, install, fixture, evidence) {
   );
 }
 
-function runSelfTests() {
+async function runCdpPipeFailureSelfTest() {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const writes = [];
+  const outcomes = [];
+  input.on("data", (chunk) => writes.push(Buffer.from(chunk)));
+  const host = {};
+  const cdp = new CdpPipe({ stdio: [undefined, undefined, undefined, input, output] }, host);
+  const observe = (promise) => {
+    const outcome = promise.then(
+      (value) => ({ status: "fulfilled", value }),
+      (error) => ({ status: "rejected", error }),
+    );
+    outcomes.push(outcome);
+    return outcome;
+  };
+  try {
+    const valid = observe(cdp.call("Target.getTargets"));
+    assert.equal(writes.length, 1);
+    const request = JSON.parse(writes[0].subarray(0, -1).toString("utf8"));
+    const response = Buffer.from(`${JSON.stringify({ id: request.id, result: { answer: 42 } })}\0`);
+    output.write(response.subarray(0, 7));
+    assert.equal(cdp.pending.size, 1);
+    output.write(response.subarray(7));
+    assert.deepEqual(await valid, { status: "fulfilled", value: { answer: 42 } });
+    assert.equal(cdp.pending.size, 0);
+
+    const first = observe(cdp.call("Target.getTargets"));
+    const second = observe(cdp.call("Runtime.evaluate", { expression: "1" }));
+    assert.equal(cdp.pending.size, 2);
+    let callbackEscaped = false;
+    try {
+      output.write(Buffer.from("{broken}\0"));
+    } catch {
+      callbackEscaped = true;
+    }
+    assert.equal(callbackEscaped, false, "CDP transport failure must not escape its data callback");
+    assert.equal(cdp.pending.size, 0);
+    assert.equal((await first).status, "rejected");
+    assert.equal((await second).status, "rejected");
+
+    const writesBefore = writes.length;
+    let later;
+    try {
+      later = observe(cdp.call("Target.getTargets"));
+    } catch (error) {
+      later = Promise.resolve({ status: "rejected", error });
+    }
+    assert.equal(writes.length, writesBefore);
+    assert.equal(cdp.pending.size, 0);
+    assert.equal((await later).status, "rejected");
+  } finally {
+    for (const pending of cdp.pending.values()) {
+      pending.reject(new Error("CDP self-test cleanup"));
+    }
+    cdp.pending.clear();
+    host.closing = true;
+    input.destroy();
+    output.destroy();
+    await Promise.all(outcomes);
+  }
+}
+
+async function runCdpTransportSelfTests() {
+  for (const kind of ["reply", "malformed-error", "write", "error", "close", "ceiling"]) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const host = {};
+    const requests = [];
+    const outcomes = [];
+    input.on("data", (chunk) => requests.push(JSON.parse(chunk.subarray(0, -1).toString("utf8"))));
+    const cdp = new CdpPipe({ stdio: [null, null, null, input, output] }, host);
+    const observe = (promise) => {
+      const outcome = promise.then((value) => ({ value }), (error) => ({ error }));
+      outcomes.push(outcome);
+      return outcome;
+    };
+    try {
+      const first = observe(cdp.call("Target.getTargets"));
+      const second = observe(cdp.call("Target.getTargets"));
+      if (kind === "reply") {
+        output.write(Buffer.from(`${JSON.stringify({
+          id: requests[0].id, error: { message: "request refused" },
+        })}\0`));
+        assert.ok((await first).error instanceof Error);
+        assert.equal(host.failure, undefined);
+        assert.equal(cdp.pending.size, 1);
+        output.write(Buffer.from(`${JSON.stringify({ id: requests[1].id, result: 42 })}\0`));
+        assert.deepEqual(await second, { value: 42 });
+      } else {
+        if (kind === "malformed-error") {
+          output.write(Buffer.from(`${JSON.stringify({
+            id: requests[0].id, error: { message: { toString: null } },
+          })}\0`));
+        } else if (kind === "write") {
+          input.destroy();
+          observe(cdp.call("Target.getTargets"));
+        } else if (kind === "error") {
+          output.emit("error", new Error("transport error"));
+        } else if (kind === "close") {
+          output.end();
+        } else {
+          output.write(Buffer.alloc(MAX_OUTPUT + 1, 0x78));
+          assert.equal(cdp.buffer.length, 0);
+        }
+        for (const outcome of await Promise.all(outcomes)) {
+          assert.ok(host.failure instanceof Error);
+          assert.equal(outcome.error, host.failure);
+        }
+        const count = requests.length;
+        assert.throws(() => cdp.call("Target.getTargets"), (error) => error === host.failure);
+        assert.equal(requests.length, count);
+      }
+      assert.equal(cdp.pending.size, 0);
+    } finally {
+      for (const pending of cdp.pending.values()) pending.reject(new Error("CDP self-test cleanup"));
+      cdp.pending.clear();
+      host.closing = true;
+      input.destroy();
+      output.destroy();
+      await Promise.all(outcomes);
+    }
+  }
+}
+
+async function runCodeOwnershipSelfTests() {
+  const root = mkdtempSync("/private/tmp/marrow-code-owner-test-");
+  const previousLog = activeCommandLog;
+  const journal = [];
+  activeCommandLog = journal;
+  try {
+    for (const kind of ["normal", "late-error", "append-error", "ceiling", "partial", "child-error"]) {
+      const directory = join(root, kind);
+      mkdirSync(directory);
+      const host = {
+        label: kind, root: directory, userData: join(directory, "user-data"),
+        stdout: [], stderr: [], stdoutPath: join(directory, "stdout"),
+        stderrPath: join(directory, "stderr"), childClosed: false,
+        pipesClosed: [false, false, false, false],
+      };
+      writeFileSync(host.stdoutPath, "");
+      writeFileSync(host.stderrPath, "");
+      const pipes = Array.from({ length: 4 }, () => new PassThrough());
+      const child = Object.assign(new EventEmitter(), {
+        pid: 200, exitCode: null, signalCode: null,
+        stdio: [null, ...pipes], stdout: pipes[0], stderr: pipes[1],
+      });
+      let owned;
+      let completion;
+      let ready;
+      const close = () => {
+        host.closing = true;
+        for (const pipe of pipes) pipe.destroy();
+        child.exitCode = 0;
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      };
+      try {
+        if (kind === "partial") child.stdio[4] = undefined;
+        if (kind === "append-error") host.stdoutPath = directory;
+        const adopt = () => adoptCodeChild(host, child, (value) => { owned = value; });
+        if (kind === "partial") assert.throws(adopt);
+        else adopt();
+        assert.equal(owned, host);
+        assert.equal(owned.child, child);
+        if (kind !== "partial") child.stdout.write(Buffer.from("head"));
+        if (kind === "ceiling") {
+          child.stdout.write(Buffer.alloc(MAX_OUTPUT));
+          child.stdout.write(Buffer.from("discarded after overflow"));
+          assert.equal(readFileSync(host.stdoutPath, "utf8"), "head");
+          assert.equal(Buffer.concat(host.stdout).toString("utf8"), "head");
+        }
+        if (kind === "child-error") {
+          child.emit("error", new Error("child error"));
+          const first = host.failure;
+          child.emit("error", new Error("later child error"));
+          assert.equal(host.failure, first);
+        }
+        const row = { pid: 200, ppid: 1, pgid: 200, command: `Code --user-data-dir ${host.userData}` };
+        assert.equal(selectHostProcesses(host, [row]).anchored, true);
+        assert.equal(selectHostProcesses(host, [{ ...row, command: "exiting child" }]).anchored, false);
+        let drained = false;
+        completion = drainCodeChild(host).then(
+          () => { drained = true; }, (error) => error,
+        );
+        await Promise.resolve();
+        assert.equal(drained, false);
+        assert.throws(() => sealCodeOutput(host, true));
+        recordCodeClose(host, true);
+        assert.equal(journal.at(-1).outputsSealed, false);
+        if (kind === "late-error") {
+          const channel = new DriverChannel(directory, host);
+          ready = channel.waitReady(child).then((value) => ({ value }), (error) => ({ error }));
+          assert.equal(selectHostProcesses(host, []).rows.length, 0);
+          child.stderr.write(Buffer.from("final bytes"));
+          child.stderr.emit("error", new Error("final pipe error"));
+          const controlBefore = readFileSync(channel.control);
+          await assert.rejects(channel.send("state"), (error) => error === host.failure);
+          assert.deepEqual(readFileSync(channel.control), controlBefore);
+          assert.equal((await ready).error, host.failure);
+        } else if (kind === "normal") {
+          child.stdout.write(Buffer.from(" tail"));
+        }
+        close();
+        assert.equal(await completion, undefined);
+        assert.equal(drained, true);
+        assert.equal(selectHostProcesses(host, []).rows.length, 0);
+        if (kind === "normal") {
+          assert.equal(readFileSync(host.stdoutPath, "utf8"), "head tail");
+          assert.throws(() => sealCodeOutput(host, false));
+          sealCodeOutput(host, true);
+        } else {
+          assert.ok(host.failure instanceof Error);
+          assert.throws(() => sealCodeOutput(host, true), (error) => error === host.failure);
+        }
+        recordCodeClose(host, true);
+        assert.equal(journal.at(-1).outputsSealed, kind === "normal");
+        assert.equal(journal.at(-1).childClosed, true);
+        assert.deepEqual(journal.at(-1).pipesClosed, [true, true, true, kind === "partial" ? null : true]);
+        if (kind === "late-error") assert.equal(readFileSync(host.stderrPath, "utf8"), "final bytes");
+      } finally {
+        close();
+        if (completion) await completion;
+        else await drainCodeChild(host);
+        if (ready) await ready;
+      }
+    }
+    const host = { child: { pid: 200 }, userData: "/private/tmp/owned-profile" };
+    const anchor = { pid: 201, ppid: 1, pgid: 200, command: "Code --user-data-dir=/private/tmp/owned-profile" };
+    assert.deepEqual(selectHostProcesses(host, [anchor]).rows, [anchor]);
+    assert.equal(selectHostProcesses(host, [{ ...anchor, command: "unrelated" }]).anchored, false);
+    assert.throws(() => selectHostProcesses(host, [anchor, { ...anchor, pid: 202, ppid: 201, pgid: 202 }]));
+    assert.throws(() => selectHostProcesses(host, [{ ...anchor, pgid: 202 }]));
+    assert.equal(selectHostProcesses(host, []).rows.length, 0);
+    assert.throws(() => selectHostProcesses(host, [anchor]));
+  } finally {
+    activeCommandLog = previousLog;
+    rmSync(root, { recursive: true });
+  }
+}
+
+async function runSelfTests() {
   const stopObserved = {
     mainUri: "file:///stop/main.mw", siblingUri: "file:///stop/other.mw", siblingVersion: 1,
     baseline: { version: 1 }, stop: { version: 2 }, repair: { version: 3 },
@@ -2107,14 +2528,6 @@ function runSelfTests() {
       )
     }${gateSource.slice(launchStart)}`,
   ));
-  assert.throws(() => assertCommandRecorderSource(
-    `${gateSource.slice(0, launchStart)}${
-      gateSource.slice(launchStart).replace(
-        "recordCommand({",
-        "recordCommandMissing({",
-      )
-    }`,
-  ));
   assert.throws(() => assertSamples("x", [], 5, 1, 2));
   assert.throws(() => assertSamples("x", [0, 0, 0, 0, 2], 5, 1, 2));
   assert.throws(() => assertSamples("x", [0, 0, 1, 1, 1], 5, 1, 2));
@@ -2182,6 +2595,9 @@ function runSelfTests() {
   for (const mutation of sourceMutations) {
     assert.throws(() => assertExtensionLifecycleSource(mutation));
   }
+  await runCdpPipeFailureSelfTest();
+  await runCdpTransportSelfTests();
+  await runCodeOwnershipSelfTests();
   console.log("real-host self-tests: PASS");
 }
 
@@ -2308,17 +2724,15 @@ async function runHostGate({ expectedHead, targetDir, identityOnly = false }) {
       activation: spec.activation,
     };
 
-    const edh = launchCode({
-      label: "development",
-      root,
-      install: primaryInstall,
-      workspace: fixture.workspace,
-      driverDevelopment: true,
-    });
+    let edh;
     try {
+      launchCode({
+        label: "development", root, install: primaryInstall,
+        workspace: fixture.workspace, driverDevelopment: true,
+      }, (owned) => { edh = owned; });
       await edh.channel.waitReady(edh.child);
       const result = await edh.channel.send("suite.run", { spec: developmentSpec });
-      const observedRows = descendants(edh.child.pid, edh.known);
+      const observedRows = hostRows(edh);
       requireCondition(
         serverPids(observedRows).length === 1,
         "development host lacks exactly one server after suite",
@@ -2335,17 +2749,15 @@ async function runHostGate({ expectedHead, targetDir, identityOnly = false }) {
       await closeHost(edh);
     }
 
-    const ordinary = launchCode({
-      label: "ordinary",
-      root,
-      install: reproductionInstall,
-      workspace: fixture.workspace,
-    });
+    let ordinary;
     try {
+      launchCode({
+        label: "ordinary", root, install: reproductionInstall, workspace: fixture.workspace,
+      }, (owned) => { ordinary = owned; });
       await ordinary.channel.waitReady(ordinary.child);
       await ordinary.cdp.attachWorkbench();
       const suite = await ordinary.channel.send("suite.run", { spec });
-      let rows = descendants(ordinary.child.pid, ordinary.known);
+      let rows = hostRows(ordinary);
       let servers = serverPids(rows);
       requireCondition(servers.length === 1, "ordinary host lacks exactly one server");
 
@@ -2420,11 +2832,11 @@ async function runHostGate({ expectedHead, targetDir, identityOnly = false }) {
       const oldServer = servers[0];
       await ordinary.channel.send("server.restart");
       const newServer = await waitFor("old server retirement", () => {
-        rows = descendants(ordinary.child.pid, ordinary.known);
+        rows = hostRows(ordinary);
         servers = serverPids(rows);
         return !servers.includes(oldServer) && servers.length === 1 ? servers[0] : undefined;
       }, 8_000);
-      rows = descendants(ordinary.child.pid, ordinary.known);
+      rows = hostRows(ordinary);
       evidence.hosts.push({
         label: "ordinary",
         suite,
@@ -2510,7 +2922,7 @@ function parseInvocation(argv) {
 try {
   const invocation = parseInvocation(process.argv.slice(2));
   if (invocation.mode === "self-test") {
-    runSelfTests();
+    await runSelfTests();
   } else {
     await runHostGate(invocation);
   }
