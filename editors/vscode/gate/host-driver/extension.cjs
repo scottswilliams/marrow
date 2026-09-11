@@ -710,6 +710,92 @@ async function requestHover(vscode, document, expectation, suiteSpec) {
   return { elapsedMs, resultHash: sha256(text) };
 }
 
+async function replaceAndObserveEmptyDiagnostics(vscode, document, text) {
+  let publication;
+  const listener = vscode.languages.onDidChangeDiagnostics((event) => {
+    if (event.uris.some((uri) => uri.toString() === document.uri.toString()) &&
+        document.getText() === text && vscode.languages.getDiagnostics(document.uri).length === 0) {
+      publication = { version: document.version, count: 0 };
+    }
+  });
+  try {
+    await replaceDocument(vscode, document, text);
+    await waitFor("empty diagnostic change event", () => publication);
+    assert.equal(publication.version, document.version, "document changed after publication");
+    return { ...publication, textHash: sha256(document.getText()) };
+  } finally {
+    listener.dispose();
+  }
+}
+
+async function runAnalysisStop(vscode, args) {
+  const { document: main } = await openShownDocument(vscode, args.main, "marrow");
+  const { document: sibling } = await openShownDocument(vscode, args.sibling, "marrow");
+  assert.notEqual(main.uri.toString(), sibling.uri.toString(), "stop fixtures must be distinct");
+  assert.equal(main.uri.scheme, "file");
+  assert.equal(sibling.uri.scheme, "file");
+  const original = fs.readFileSync(main.uri.fsPath, "utf8");
+  const siblingText = sibling.getText();
+  const siblingVersion = sibling.version;
+  assert.equal(main.getText(), original, "stop fixture already has an overlay");
+  assert.equal(main.isDirty, false);
+  assert.equal(sibling.isDirty, false);
+  const hover = { position: { line: 3, character: 11 }, includes: "int" };
+  try {
+    const diagnostics = await waitForDiagnostics(
+      vscode, main, { minCount: 1, includeCodes: ["check.type"] }, "baseline", {},
+    );
+    const baseline = {
+      version: main.version,
+      textHash: sha256(original),
+      diagnostics,
+      hover: await requestHover(vscode, sibling, hover, {}),
+    };
+    const stop = await replaceAndObserveEmptyDiagnostics(vscode, main, "@\n".repeat(4097));
+    let timer;
+    let lateHover;
+    try {
+      lateHover = await Promise.race([
+        vscode.commands.executeCommand(
+          "vscode.executeHoverProvider", sibling.uri, toPosition(vscode, hover.position, "hover"),
+        ).then((value) => {
+          assert.equal(hoverText(value).length, 0, "stop returned stale hover content");
+          return { empty: true };
+        }, (error) => ({ error: safeError(error) })),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("late stop hover timed out")), DEFAULT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    const repair = await replaceAndObserveEmptyDiagnostics(
+      vscode, main, "module main\npub fn f(): int { return 1 }\n",
+    );
+    const recoveredHover = await requestHover(vscode, sibling, hover, {});
+    assert.equal(sibling.getText(), siblingText, "stop sequence changed sibling text");
+    assert.equal(sibling.version, siblingVersion, "stop sequence changed sibling version");
+    return {
+      mainUri: main.uri.toString(),
+      siblingUri: sibling.uri.toString(),
+      siblingVersion,
+      siblingHash: sha256(siblingText),
+      position: hover.position,
+      baseline,
+      stop,
+      lateHover,
+      repair,
+      recoveredHover,
+    };
+  } finally {
+    if (main.getText() !== original || main.isDirty) {
+      await replaceDocument(vscode, main, original);
+      assert.equal(await main.save(), true, "stop fixture restore save failed");
+    }
+    assert.equal(main.isDirty, false, "stop fixture remained dirty after restore");
+  }
+}
+
 async function requestDefinition(vscode, document, expectation, suiteSpec) {
   const started = performance.now();
   await optionalTimedDelay(suiteSpec, "definition");
@@ -1939,6 +2025,8 @@ async function finishTombstone(runtime, args) {
 
 async function executeControl(runtime, record) {
   switch (record.op) {
+    case "analysis.stop":
+      return runAnalysisStop(runtime.vscode, record.args);
     case "state":
       return stateSnapshot(
         runtime.vscode,
@@ -2052,6 +2140,7 @@ async function executeControl(runtime, record) {
 
 function controlResultSummary(op, result) {
   switch (op) {
+    case "analysis.stop":
     case "state":
     case "workspace.replace":
       return result;
@@ -2344,6 +2433,7 @@ module.exports = {
     flattenSymbolNames,
     formatControlledEditor,
     runColdStartSuite,
+    replaceAndObserveEmptyDiagnostics,
     safeError,
     sha256,
     clockSampleSpec,

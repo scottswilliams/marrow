@@ -465,6 +465,20 @@ const writer = driver.createEvidenceWriter(${JSON.stringify(concurrentBoundEvide
     const factOriginal = "fn source() {}\n";
     const factOverlay = "fn source() {\n    getOr(values, key, fallback)\n}\n";
     fs.writeFileSync(factPath, factOriginal, { mode: 0o600, flag: "wx" });
+    // A refused edit must not leave the diagnostic listener subscribed.
+    const stopMock = factVscode(factPath, root, {});
+    const stopListeners = new Set();
+    stopMock.vscode.languages.onDidChangeDiagnostics = (listener) => {
+      stopListeners.add(listener);
+      return { dispose: () => stopListeners.delete(listener) };
+    };
+    stopMock.vscode.workspace.applyEdit = async () => { throw new Error("edit refused"); };
+    await assert.rejects(driver._test.replaceAndObserveEmptyDiagnostics(
+      stopMock.vscode, stopMock.document, "@\n",
+    ), /edit refused/u);
+    assert.equal(stopListeners.size, 0);
+    assert.equal(stopMock.document.getText(), factOriginal);
+    assert.equal(stopMock.document.isDirty, false);
     const expectedDefinitionUri = "file:///workspace/lib.mw";
     const expectedDefinitionRange = {
       start: { line: 7, character: 3 },

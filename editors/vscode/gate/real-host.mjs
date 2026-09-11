@@ -80,22 +80,22 @@ const STAGE_INPUTS = Object.freeze([
 ]);
 
 const CODE_FILES = Object.freeze({
-  [CODE]: "9a8597fb750505964ceffee9f42dc6731421ae6f76fdcc2511ef39efa6f1504b",
-  [PRODUCT]: "5cb287f8602ba954953be9efe16186f92ba19620b9b3ac2f4ac68d0bd8203b32",
-  [CLI]: "68cb59b753fce7f8e16602eafae1e444dbfe28d6a3f9b25d9ca1cc22faf3a332",
+  [CODE]: "7a2ee31bfc92d0156b54ce4ac7dc4c8a021277a7df588ad0474e3dbd5f2a7d20",
+  [PRODUCT]: "684c2361d7d1339ebcbb9d1f838f2d5461e5cd92489a686447d0cd69784434b4",
+  [CLI]: "a8a293377f22f47ec5d299361c3750fa1c632eeafd7e4fb5a5c56af14a389713",
 });
 
 const THEME_FILES = Object.freeze({
   "package.json": "1188ab40303da2345797c509f81c87c3e168249e50009bdec24a1ea28b515bb4",
   "package.nls.json": "8eba17a4db2c6db687367cec5553292732a1afcac56b472c00b4018a4af69486",
-  "themes/2026-dark.json": "de4cf250446fee7ca2e327ae35d5e24f95d438abbc23fc6b91f0bc42332d81fc",
-  "themes/dark_modern.json": "7e87bcc01b7b4ca057fc1b4463cddcc9b3f494bd6566d22d9aaddadab2d45db4",
+  "themes/2026-dark.json": "4ce0d8b83703cd7527557de4ac4645ca7a56834cd46a7d4f34d98b37aa8e6f26",
+  "themes/dark_modern.json": "3697f059dbc900eda2f660123442f3a9c69fd4fba51a44edd659d63c11e26169",
   "themes/dark_plus.json": "88f5b662378cbe39473a4a8d916a1b4ec580f85858876eaec440288aee2852df",
-  "themes/dark_vs.json": "3c9d8a8056638204ab6419fa43ada5ae3ea1ae5ecf262ba550b7f554b57f230c",
-  "themes/2026-light.json": "61a81030ca7f3121c1ca522e727e9ab521585e95743ee94efa1d932a6c7baa88",
-  "themes/light_modern.json": "cad5a1a2da4d66a2a0354f2e41bd45dfbd206ca58b2ba8c920a02dcd8c16c989",
+  "themes/dark_vs.json": "cda80727fbd1ef629c54f6b5a92010ec0e34d28f2892d077917ad032c2c77122",
+  "themes/2026-light.json": "c2bfb460c441f016ed473397a77054291100ea36f0b704f0921c567c1832ae73",
+  "themes/light_modern.json": "77447f3c01c16203413e46102c5db398650262bd95bb4f85c7fee5348ec1c8ff",
   "themes/light_plus.json": "bf64f3ec2a80788fad115086bd10fd4136dd1d760ec478f4107756f098d101ea",
-  "themes/light_vs.json": "c3273b4a9d00bfe126f138285a6e460bd9f62622ea4861f4590bdee26a889240",
+  "themes/light_vs.json": "2d28dc57c8efb7d59fba456008f1081190187139b2e642666c439aebc7ffb0fd",
   "themes/hc_black.json": "2d2a8b6d47db029ee826bc0f235f7a7d76142a82bffec485b12e38855d9feaf9",
 });
 
@@ -284,9 +284,9 @@ function preflight(expectedHead, targetDir) {
   }
   const product = JSON.parse(readFileSync(PRODUCT, "utf8"));
   requireCondition(
-    product.version === "1.131.0" &&
-      product.commit === "e4c7e7b1d6d060162f4aa7f8225271b67ce1df75" &&
-      product.date === "2026-07-28T10:51:25Z",
+    product.version === "1.135.0" &&
+      product.commit === "08d4889f9ec4a1685d257b9b95de036c8e1ce1e5" &&
+      product.date === "2026-08-25T14:26:52Z",
     "Code product identity drifted",
   );
   for (const [path, expected] of Object.entries(THEME_FILES)) {
@@ -1309,6 +1309,7 @@ function launchCode({
   workspace,
   driverDevelopment = false,
   trusted = true,
+  analysisStopTrace = false,
 }) {
   const hostRoot = join(root, `host-${label}`);
   const home = join(hostRoot, "home");
@@ -1327,6 +1328,9 @@ function launchCode({
       "extensions.autoUpdate": false,
       "workbench.enableExperiments": false,
       "editor.editContext": false,
+      ...(analysisStopTrace
+        ? { "marrow.trace.server": { verbosity: "verbose", format: "json" } }
+        : {}),
     })}\n`,
     { mode: 0o600, flag: "wx" },
   );
@@ -1456,7 +1460,7 @@ function hostProcessEvidence(host) {
   };
 }
 
-function serverLogEvidence(host) {
+function serverLogFiles(host) {
   const logsRoot = join(host.root, "user-data", "logs");
   if (!existsSync(logsRoot)) return { entries: 0, nonempty: [] };
   const pending = [logsRoot];
@@ -1479,15 +1483,220 @@ function serverLogEvidence(host) {
         requireCondition(retainedBytes <= MAX_EVIDENCE, "Marrow server logs exceed 4 MiB");
         if (size > 0) {
           nonempty.push({
+            relativePath: relative(host.root, path),
             pathHash: sha256(Buffer.from(path.slice(host.root.length))),
             bytes: size,
-            sha256: shaFile(path),
           });
         }
       }
     }
   }
   return { entries, nonempty };
+}
+
+function serverLogEvidence(host) {
+  const { entries, nonempty } = serverLogFiles(host);
+  return {
+    entries,
+    nonempty: nonempty.map(({ relativePath, ...file }) => ({
+      ...file,
+      sha256: shaFile(join(host.root, relativePath)),
+    })),
+  };
+}
+
+const STOP_MAIN = "module main\n\npub fn f(): int {\n    return true\n}\n";
+const STOP_SIBLING = "module other\n\npub fn g(value: int): int {\n    return value\n}\n";
+const STOP_OVERLAY = "@\n".repeat(4097);
+const STOP_REPAIR = "module main\npub fn f(): int { return 1 }\n";
+
+function assertAnalysisStopTrace(bytes, observed) {
+  requireCondition(bytes.length <= MAX_EVIDENCE, "stop trace exceeds 4 MiB");
+  const lines = new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n");
+  const suffix = lines.pop();
+  const records = [];
+  for (const line of lines) {
+    if (!line.startsWith("[LSP")) continue;
+    const match = /^\[LSP\s+- [^\]]+\] (.+)\r?$/u.exec(line);
+    requireCondition(match, "malformed complete LSP trace line");
+    const record = JSON.parse(match[1]);
+    requireCondition(record?.isLSPMessage === true &&
+      ["send-request", "send-response", "send-notification",
+        "receive-request", "receive-response", "receive-notification"].includes(record.type) &&
+      record.message?.jsonrpc === "2.0", "invalid LSP trace record");
+    records.push(record);
+  }
+  const one = (predicate, label) => {
+    const matches = records.flatMap((record, index) => predicate(record, index) ? [index] : []);
+    requireCondition(matches.length === 1, `${label} is missing or ambiguous`);
+    return matches[0];
+  };
+  const notification = (type, method) => (record) =>
+    record.type === type && record.message.method === method;
+  const response = (request) => {
+    const id = records[request].message.id;
+    requireCondition(typeof id === "string" || Number.isSafeInteger(id), "invalid request id");
+    requireCondition(records.filter((r) => r.type === "send-request" &&
+      typeof r.message.id === typeof id && r.message.id === id).length === 1,
+    "duplicate request id");
+    const index = one((r) => r.type === "receive-response" &&
+      typeof r.message.id === typeof id && r.message.id === id, "typed request response");
+    requireCondition(index > request, "response precedes request");
+    return index;
+  };
+  const successfulHover = (index) => {
+    const message = records[index].message;
+    const contents = message.result?.contents;
+    const text = (Array.isArray(contents) ? contents : [contents])
+      .map((part) => typeof part === "string" ? part : part?.value ?? "").join("\n");
+    requireCondition(!Object.hasOwn(message, "error") && text.includes("int"),
+      "hover lacks its successful type fact");
+  };
+  const { mainUri, siblingUri, siblingVersion, baseline, stop, repair, position } = observed;
+  requireCondition([baseline.version, stop.version, repair.version, siblingVersion]
+    .every(Number.isSafeInteger) && baseline.version < stop.version && stop.version < repair.version,
+  "invalid observed document versions");
+  const opened = (uri, version, text) => {
+    const index = one((r) => notification("send-notification", "textDocument/didOpen")(r) &&
+      r.message.params?.textDocument?.uri === uri, "document open");
+    const document = records[index].message.params.textDocument;
+    requireCondition(document.version === version && document.text === text,
+      "document open differs from the fixture");
+    return index;
+  };
+  const mainOpen = opened(mainUri, baseline.version, STOP_MAIN);
+  const siblingOpen = opened(siblingUri, siblingVersion, STOP_SIBLING);
+  const publication = (version) => {
+    const index = one((r) => notification("receive-notification", "textDocument/publishDiagnostics")(r) &&
+      r.message.params?.uri === mainUri && r.message.params.version === version,
+    "versioned diagnostic publication");
+    const diagnostics = records[index].message.params.diagnostics;
+    requireCondition(Array.isArray(diagnostics) && diagnostics.length === 0,
+      "diagnostic publication differs from its required content");
+    return index;
+  };
+  const changed = (version, text) => {
+    const index = one((r) => notification("send-notification", "textDocument/didChange")(r) &&
+      r.message.params?.textDocument?.uri === mainUri && r.message.params.textDocument.version === version,
+    "versioned document change");
+    const changes = records[index].message.params.contentChanges;
+    requireCondition(changes?.length === 1 && changes[0].text === text && changes[0].range === undefined,
+      "document change differs from the exact full replacement");
+    return index;
+  };
+  const stopChange = changed(stop.version, STOP_OVERLAY);
+  // Opening the sibling may republish unchanged main diagnostics.
+  const baselinePublications = records.flatMap((r, index) =>
+    notification("receive-notification", "textDocument/publishDiagnostics")(r) &&
+    r.message.params?.uri === mainUri && r.message.params.version === baseline.version ? [index] : []);
+  requireCondition(baselinePublications.length > 0, "baseline diagnostic publication is missing");
+  const baselineDiagnostics = records[baselinePublications[0]].message.params.diagnostics;
+  requireCondition(Array.isArray(baselineDiagnostics) &&
+    baselineDiagnostics.some((d) => (d.code?.value ?? d.code) === "check.type"),
+  "baseline diagnostic publication lacks its type error");
+  for (const index of baselinePublications) {
+    requireCondition(index > mainOpen && index < stopChange,
+      "baseline diagnostic publication is outside its interval");
+    assert.deepEqual(records[index].message.params.diagnostics, baselineDiagnostics,
+      "baseline diagnostic publications conflict");
+  }
+  const withdrawal = publication(stop.version);
+  const repairChange = changed(repair.version, STOP_REPAIR);
+  const repaired = publication(repair.version);
+  const hovers = records.flatMap((r, index) => r.type === "send-request" &&
+    r.message.method === "textDocument/hover" && r.message.params?.textDocument?.uri === siblingUri &&
+    r.message.params.position?.line === position.line &&
+    r.message.params.position?.character === position.character ? [index] : []);
+  requireCondition(hovers.length === 3, "sibling hover requests are missing or ambiguous");
+  const replies = hovers.map(response);
+  successfulHover(replies[0]);
+  successfulHover(replies[2]);
+  const refused = records[replies[1]].message;
+  requireCondition(refused.error?.code === -32803 && !Object.hasOwn(refused, "result"),
+    "late hover lacks the exact stop refusal");
+  const notice = one((r, index) => index > stopChange && index < withdrawal &&
+    notification("receive-notification", "window/showMessage")(r) && r.message.params?.type === 1,
+  "error-level stop notice");
+  const initialization = one((r, index) => index < replies[2] &&
+    r.type === "send-request" && r.message.method === "initialize", "single initialization");
+  const initialized = response(initialization);
+  requireCondition(!Object.hasOwn(records[initialized].message, "error") &&
+    records[initialized].message.result?.capabilities, "initialization did not succeed");
+  const order = [initialization, initialized, mainOpen, baselinePublications[0],
+    hovers[0], replies[0], stopChange, notice, withdrawal, hovers[1], replies[1],
+    repairChange, repaired, hovers[2], replies[2]];
+  requireCondition(order.every((index, n) => n === 0 || order[n - 1] < index) &&
+    siblingOpen > initialized && siblingOpen < hovers[0], "stop/recovery trace is out of order");
+  requireCondition(!records.some((r, index) => index < replies[2] &&
+    notification("send-notification", "textDocument/didChange")(r) &&
+    r.message.params?.textDocument?.uri === siblingUri), "sibling changed during stop proof");
+  return { records: records.length, requiredIndices: order, baselinePublicationIndices: baselinePublications,
+    requestIds: hovers.map((index) => records[index].message.id),
+    truncatedSuffixBytes: Buffer.byteLength(suffix), recovered: true };
+}
+
+async function runAnalysisStopHost(root, install, stage, installed, evidenceRoot, evidence) {
+  const traceSources = [];
+  for (const [path, expected] of [
+    ["vscode-languageclient/lib/common/client.js", "9d49ea9912f652bbdf749ddcd7e15526981c81355b3ff3c7bfb4277c405308d2"],
+    ["vscode-jsonrpc/lib/common/connection.js", "b21227f1c33f30114dd20c38116db829db0799d39f06bba062a3fa68d0e25a61"],
+    ["vscode-languageclient/lib/common/hover.js", "a0c2c31c75f26212ac541a155becfc383bbb4660bcc840e0ab5a9a1a365f877f"],
+  ]) {
+    for (const directory of [stage, installed]) {
+      const source = join(directory, "node_modules", path);
+      requireCondition(shaFile(source) === expected, `stop trace source drifted: ${source}`);
+      traceSources.push({ path: source, sha256: expected });
+    }
+  }
+  const workspace = join(root, "analysis-stop-workspace");
+  mkdirSync(join(workspace, "src"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(workspace, "marrow.toml"), 'edition = "2026"\n', { mode: 0o600, flag: "wx" });
+  const main = join(workspace, "src/main.mw");
+  const sibling = join(workspace, "src/other.mw");
+  writeFileSync(main, STOP_MAIN, { mode: 0o600, flag: "wx" });
+  writeFileSync(sibling, STOP_SIBLING, { mode: 0o600, flag: "wx" });
+  const host = launchCode({ label: "analysis-stop", root, install, workspace, analysisStopTrace: true });
+  const result = { label: host.label, traceSources };
+  evidence.hosts.push(result);
+  try {
+    await host.channel.waitReady(host.child);
+    await host.channel.send("suite.run", { spec: {
+      targetExtensionId: TARGET_ID, activation: { file: { path: main } },
+    } });
+    result.driverEpoch = driverEpoch(host);
+    result.before = hostProcessEvidence(host);
+    const servers = serverPids(result.before.rows);
+    requireCondition(servers.length === 1, "stop host lacks exactly one server");
+    result.sequence = await host.channel.send("analysis.stop", {
+      main: { path: main }, sibling: { path: sibling },
+    });
+    result.after = hostProcessEvidence(host);
+    assert.equal(driverEpoch(host), result.driverEpoch);
+    assert.deepEqual(serverPids(result.after.rows), servers);
+    assert.equal(result.after.rows.find((r) => r.pid === servers[0]).command,
+      result.before.rows.find((r) => r.pid === servers[0]).command);
+    assert.equal(result.sequence.mainUri, pathToFileURL(main).href);
+    assert.equal(result.sequence.siblingUri, pathToFileURL(sibling).href);
+    assert.equal(result.sequence.siblingHash, sha256(Buffer.from(STOP_SIBLING)));
+    assert.equal(result.sequence.baseline.textHash, sha256(Buffer.from(STOP_MAIN)));
+    assert.equal(result.sequence.stop.textHash, sha256(Buffer.from(STOP_OVERLAY)));
+    assert.equal(result.sequence.repair.textHash, sha256(Buffer.from(STOP_REPAIR)));
+    assert.deepEqual(result.sequence.position, { line: 3, character: 11 });
+    assert.equal(shaFile(main), sha256(Buffer.from(STOP_MAIN)));
+    assert.equal(shaFile(sibling), sha256(Buffer.from(STOP_SIBLING)));
+  } finally {
+    await closeHost(host);
+  }
+  const inventory = serverLogFiles(host);
+  requireCondition(inventory.nonempty.length === 1, "stop host lacks one unique server trace");
+  const file = inventory.nonempty[0];
+  const bytes = readFileSync(join(host.root, file.relativePath));
+  requireCondition(bytes.length === file.bytes && bytes.length <= MAX_EVIDENCE,
+    "closed stop trace changed size");
+  const retained = join(evidenceRoot, "analysis-stop-lsp.log");
+  writeFileSync(retained, bytes, { mode: 0o600, flag: "wx" });
+  result.trace = { ...file, retained, sha256: sha256(bytes), entries: inventory.entries };
+  result.proof = assertAnalysisStopTrace(bytes, result.sequence);
 }
 
 function driverEpoch(host) {
@@ -1733,6 +1942,107 @@ async function runColdSamples(root, install, fixture, evidence) {
 }
 
 function runSelfTests() {
+  const stopObserved = {
+    mainUri: "file:///stop/main.mw", siblingUri: "file:///stop/other.mw", siblingVersion: 1,
+    baseline: { version: 1 }, stop: { version: 2 }, repair: { version: 3 },
+    position: { line: 3, character: 11 },
+  };
+  const traceRecord = (type, message) => ({
+    isLSPMessage: true, type, message: { jsonrpc: "2.0", ...message }, timestamp: 1,
+  });
+  const hoverRequest = (id) => traceRecord("send-request", {
+    id, method: "textDocument/hover",
+    params: { textDocument: { uri: stopObserved.siblingUri }, position: stopObserved.position },
+  });
+  const hoverReply = (id) => traceRecord("receive-response", {
+    id, result: { contents: { kind: "markdown", value: "value: int" } },
+  });
+  const publication = (version, diagnostics) => traceRecord("receive-notification", {
+    method: "textDocument/publishDiagnostics",
+    params: { uri: stopObserved.mainUri, version, diagnostics },
+  });
+  const change = (version, text) => traceRecord("send-notification", {
+    method: "textDocument/didChange",
+    params: { textDocument: { uri: stopObserved.mainUri, version }, contentChanges: [{ text }] },
+  });
+  const stopRecords = [
+    traceRecord("send-request", { id: 0, method: "initialize", params: {} }),
+    traceRecord("receive-response", { id: 0, result: { capabilities: {} } }),
+    traceRecord("send-notification", { method: "textDocument/didOpen", params: {
+      textDocument: { uri: stopObserved.mainUri, version: 1, text: STOP_MAIN },
+    } }),
+    traceRecord("send-notification", { method: "textDocument/didOpen", params: {
+      textDocument: { uri: stopObserved.siblingUri, version: 1, text: STOP_SIBLING },
+    } }),
+    publication(1, [{ code: "check.type" }]), hoverRequest(1), hoverReply(1),
+    change(2, STOP_OVERLAY),
+    traceRecord("receive-notification", {
+      method: "window/showMessage", params: { type: 1, message: "analysis unavailable" },
+    }),
+    publication(2, []), hoverRequest(2),
+    traceRecord("receive-response", { id: 2, error: { code: -32803, message: "stopped" } }),
+    change(3, STOP_REPAIR), publication(3, []), hoverRequest(3), hoverReply(3),
+  ];
+  const traceBytes = (records) => Buffer.from(records
+    .map((record) => `[LSP   - 1:00:00 PM] ${JSON.stringify(record)}\n`).join(""));
+  assert.equal(assertAnalysisStopTrace(traceBytes(stopRecords), stopObserved).recovered, true);
+  const repeatedBaseline = structuredClone(stopRecords);
+  repeatedBaseline.splice(3, 0, structuredClone(stopRecords[4]));
+  repeatedBaseline.splice(8, 0, structuredClone(stopRecords[4]));
+  const repeatedProof = assertAnalysisStopTrace(traceBytes(repeatedBaseline), stopObserved);
+  assert.equal(repeatedProof.recovered, true);
+  assert.deepEqual(repeatedProof.baselinePublicationIndices, [3, 5, 8]);
+  const stringIds = structuredClone(stopRecords);
+  for (const record of stringIds) {
+    if (Object.hasOwn(record.message, "id")) record.message.id = String(record.message.id);
+  }
+  assert.equal(assertAnalysisStopTrace(traceBytes(stringIds), stopObserved).recovered, true);
+  for (const mutate of [
+    (r) => { r.splice(5, 0, publication(1, [{ code: "check.type", message: "different" }])); },
+    (r) => { r.splice(2, 0, structuredClone(r[4])); },
+    (r) => { r.splice(8, 0, structuredClone(r[4])); },
+    (r) => { r.splice(6, 0, r.splice(4, 1)[0]); },
+    (r) => { r[11].message.id = "2"; },
+    (r) => { r[10].message.id = 1; },
+    (r) => { r[11].message.id = 99; },
+    (r) => { delete r[11].message.error; r[11].message.result = null; },
+    (r) => { r[11].message.error.code = -32800; },
+    (r) => { r[11].message.error.code = -32801; },
+    (r) => { r[11].message.result = null; },
+    (r) => { r[9].message.params.version = 1; },
+    (r) => { r[13].message.params.version = 2; },
+    (r) => { [r[9], r[10]] = [r[10], r[9]]; },
+    (r) => { r.splice(12, 0, structuredClone(r[11])); },
+    (r) => { r.splice(10, 0, publication(2, [{ code: "check.type" }])); },
+    (r) => { r.splice(8, 0, change(2, "different")); },
+    (r) => { r.splice(13, 1); },
+    (r) => { r.splice(15, 1); },
+    (r) => { r.splice(12, 0, structuredClone(r[0])); },
+    (r) => { r[7].message.params.contentChanges[0].text = "different"; },
+    (r) => { r[8].message.params.type = 3; },
+    (r) => { r[5].message.params.position.line = 0; },
+    (r) => { r.splice(12, 0, hoverRequest(99)); },
+    (r) => { r[3].message.params.textDocument.text = "different"; },
+    (r) => { r[10].message.params.textDocument.uri = "file:///unrelated.mw"; },
+    (r) => {
+      const edit = change(2, STOP_SIBLING);
+      edit.message.params.textDocument.uri = stopObserved.siblingUri;
+      r.splice(12, 0, edit);
+    },
+  ]) {
+    const mutated = structuredClone(stopRecords);
+    mutate(mutated);
+    assert.throws(() => assertAnalysisStopTrace(traceBytes(mutated), stopObserved));
+  }
+  assert.throws(() => assertAnalysisStopTrace(
+    Buffer.concat([traceBytes(stopRecords), Buffer.from("[LSP   - now] {broken}\n")]), stopObserved,
+  ));
+  assert.throws(() => assertAnalysisStopTrace(
+    traceBytes(stopRecords).subarray(0, -1), stopObserved,
+  ));
+  assert.equal(assertAnalysisStopTrace(
+    Buffer.concat([traceBytes(stopRecords), Buffer.from("[LSP partial")]), stopObserved,
+  ).truncatedSuffixBytes, 12);
   const commandLog = [];
   appendCommand(commandLog, {
     kind: "sync",
@@ -2129,6 +2439,9 @@ async function runHostGate({ expectedHead, targetDir, identityOnly = false }) {
     }
     await runNegativeRecoveryMatrix(root, reproductionInstall, fixture, evidence);
     await runColdSamples(root, reproductionInstall, fixture, evidence);
+    const identity = JSON.parse(readFileSync(identityEvidence, "utf8"));
+    await runAnalysisStopHost(root, reproductionInstall, reproduction.stage,
+      identity.disjointPaths.reproduction.installed.path, evidenceRoot, evidence);
 
     const { finalPath, body } = publishResult(evidenceRoot, evidence);
     console.log(JSON.stringify({
