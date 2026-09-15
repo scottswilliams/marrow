@@ -194,7 +194,7 @@ pub struct RebindReceipt {
 }
 
 /// Which binding fact differs — the category a contract-changed refusal names. The exact
-/// changed source places are `marrow apply`'s typed change review (F03a); F02a names the
+/// changed source places are `marrow apply`'s typed change review; the rebind path names the
 /// category so the developer knows which kind of change to review. Authority is not a binding
 /// fact: a demand change that exceeds the accepted ceiling is the distinct, more actionable
 /// [`DemandExceedsCeiling`] refusal, and a demand change within it is admitted.
@@ -261,7 +261,7 @@ pub enum LifecycleError {
     /// The image is not a binding-only code update — a typed refusal pointing at `marrow
     /// apply`, never corruption.
     ContractChanged(ContractChanged),
-    /// The store's persisted head-map pin (the ledger-id ↔ cell-number bijection, FR01 §3)
+    /// The store's persisted head-map pin (the ledger-id ↔ cell-number bijection)
     /// disagrees with the (ledger id → cell number) binding this toolchain would serve the
     /// store under. Fail-closed and recovery-shaped: serving the store would readdress
     /// durable cells, so the attach refuses with zero engine calls; Head, envelope,
@@ -438,7 +438,7 @@ fn classify_delta(stored: &ActiveBinding, incoming: &ActiveBinding) -> ChangedFa
 }
 
 /// The exact released toolchain version performing this write, recorded in the envelope's
-/// writer tuple (FR01 R2).
+/// writer tuple.
 fn current_toolchain() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }

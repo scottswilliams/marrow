@@ -54,7 +54,7 @@ pub fn accepted_ceiling(image: &VerifiedImage) -> Vec<u8> {
     CeilingDescriptor::from_demand_union(image.demand_union()).atom_set_payload()
 }
 
-/// Build the head identity map for `image`: the ledger-id ↔ cell-number bijection (FR01 §3),
+/// Build the head identity map for `image`: the ledger-id ↔ cell-number bijection,
 /// where node `i` in the store-local cell-key numbering is the `i`-th durable node in the
 /// kernel's canonical split pre-order (see [`split_order`]). A projection of that one walk:
 /// number `i` binds to the ledger id of the `i`-th walked node.
