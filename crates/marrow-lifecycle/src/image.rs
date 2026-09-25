@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use marrow_image::{IMAGE_FORMAT_VERSION, LedgerIdBytes, interface_fingerprint};
+use marrow_image::{
+    EffectClass, ExportClassesDigest, ExportId, IMAGE_FORMAT_VERSION, LedgerIdBytes,
+};
 use marrow_kernel::codec::value::{ScalarKind, ValueShape, ValueShapeBuilder};
 use marrow_kernel::durable::{
     BranchSchema, FieldSchema, IndexComponent, NumberingError, SiteTarget, StoreProjection,
@@ -21,25 +23,25 @@ use crate::headmap::HeadMap;
 use marrow_codes::Code;
 
 /// Derive the active binding a store records for `image`: the active image's byte identity
-/// plus the binding facts a binding-only rebind compares (the durable contract and the
-/// export-set interface fingerprint). The interface fingerprint is a runner-free digest over
-/// the image's export declaration identities (see [`interface_fingerprint`]) — blind to
-/// signatures, so a resignatured export is not a binding-fact delta today; the durable
-/// contract independently catches every durable-graph change. Authority is *not* a binding
-/// fact; the accepted deployment ceiling is separately owned (see [`accepted_ceiling`] and
-/// [`ActiveBinding`]).
+/// plus the binding facts a binding-only rebind compares, the durable contract and the
+/// export-class digest. Authority is *not* a binding fact; the accepted deployment ceiling
+/// is separately owned (see [`accepted_ceiling`] and [`ActiveBinding`]).
 pub fn active_binding(image: &VerifiedImage) -> ActiveBinding {
-    let export_ids: Vec<[u8; 32]> = image
-        .exports()
-        .iter()
-        .map(|export| *export.id().bytes())
-        .collect();
     ActiveBinding {
         image_format_version: IMAGE_FORMAT_VERSION,
         image_id: image.image_id().0,
         durable_contract: *image.durable_contract().bytes(),
-        interface: interface_fingerprint(&export_ids),
+        export_classes: ExportClassesDigest::of(&export_classes(image)),
     }
+}
+
+/// Each export of `image` with its verified effect class, in image order.
+pub(crate) fn export_classes(image: &VerifiedImage) -> Vec<(ExportId, EffectClass)> {
+    image
+        .exports()
+        .iter()
+        .map(|export| (export.id(), export.effect_class()))
+        .collect()
 }
 
 /// The accepted deployment ceiling a store records for `image` at provision: the canonical

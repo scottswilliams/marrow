@@ -14,9 +14,9 @@ pub(crate) use demand::FunctionDemands;
 pub(crate) use marrow_image::SealedInstr;
 use marrow_image::{
     CollTypeId, DemandSetId, DemandView, DurableContractGraph, DurableContractId,
-    DurableContractView, DurableIndexComponent, ExportDemand, ExportId, ImageId, ImageType,
-    LedgerIdBytes, OperationClass, RootId, Scalar, SemanticNode, SemanticPath, SemanticTarget,
-    SiteId, TypeId,
+    DurableContractView, DurableIndexComponent, EffectClass, ExportDemand, ExportId, ImageId,
+    ImageType, LedgerIdBytes, OperationClass, RootId, Scalar, SemanticNode, SemanticPath,
+    SemanticTarget, SiteId, TypeId,
 };
 
 /// A relative position in a [`VerifiedImage`]'s function table, distinct from local,
@@ -484,6 +484,17 @@ impl SealedExport {
     }
     pub fn is_mutating(&self) -> bool {
         self.mutating
+    }
+
+    /// The export's effect class, the fact a store binds: a writer when its verified demand
+    /// contains a write or an erase. The VM chooses a read or a transaction session from the
+    /// same demand, so the bound class and runtime enforcement agree.
+    pub fn effect_class(&self) -> EffectClass {
+        if self.mutating {
+            EffectClass::Writer
+        } else {
+            EffectClass::Reader
+        }
     }
 
     /// The stable identity of this export's demand set. Separate from

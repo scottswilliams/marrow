@@ -10,6 +10,8 @@ mod attachment;
 mod authority_intersection;
 #[path = "admission/ceiling.rs"]
 mod ceiling;
+#[path = "admission/effect_class.rs"]
+mod effect_class;
 #[path = "admission/provision_approval.rs"]
 mod provision_approval;
 #[path = "admission/shared_product.rs"]

@@ -20,6 +20,20 @@ The current logical-head generation is 2. Its entry-family layout requires
 fresh provisioning. Generation-1 stores remain usable with their matching
 older toolchain; current tools refuse them, and generation-1 tools refuse
 generation-2 stores. Neither a code-only rebind nor `import` converts a store.
+
+A store head records which exported functions exist and whether each may write
+durable data. Heads written by an earlier toolchain in this generation record
+only the export set in the same slot. The current toolchain recognizes that
+record for the program the store already runs and replaces it on the store's
+first rebind or apply: one read-only audit of every entry, three metadata writes
+(Pending, Head, Active), and no cell rewrite, once per store. Stored values and
+the head layout are unchanged. The effect classes of the program already bound
+are taken as accepted; an earlier toolchain did not ask for acceptance when an
+export began writing, so the check applies from the adoption onward. Until then
+any code edit is `store.contract_changed` and adopts through `marrow apply`.
+After adoption an earlier toolchain reports `store.corruption` for the
+identical program and `store.contract_changed` otherwise; keep a pre-upgrade
+backup to return to it.
 A version refusal preserves the engine file, head, and envelope and occurs before engine
 open ([changing the program](operations/README.md#changing-the-program)).
 

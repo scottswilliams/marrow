@@ -7,16 +7,19 @@ use std::path::Path;
 
 use marrow_codes::Code;
 use marrow_image::{
-    CeilingDescriptor, CeilingId, DurableContractView, DurableMemberView, DurableMemberViewKind,
-    DurableMemberViews, ExportDemand, ImageId, LedgerIdBytes, ValueShapeComparison, ValueShapeView,
+    CeilingDescriptor, CeilingId, ClassDeltaId, DurableContractView, DurableMemberView,
+    DurableMemberViewKind, DurableMemberViews, EffectClass, ExportClassesDigest, ExportDemand,
+    ImageId, LedgerIdBytes, ValueShapeComparison, ValueShapeView,
 };
 use marrow_kernel::durable::NativeOpenAccess;
 use marrow_verify::VerifiedImage;
 
 use crate::actor::{AdmissionRefusal, BindingStrictness, ImageAdmission, rewrite_atomically};
+use crate::authority::export_name;
 use crate::codec::FormatError;
 use crate::envelope::{EnvelopeRecord, EnvelopeState};
 use crate::head::{ActiveBinding, MAX_ACCEPTED_CEILING_BYTES};
+use crate::image::export_classes;
 use crate::provision::{AdmitError, open_admitted};
 use crate::seam::Seam;
 use crate::{AuditError, LifecycleError, LogicalHead, PreparedImage, StoreInstanceId, audit};
@@ -29,6 +32,78 @@ pub struct ApplyReceipt {
     pub new_image: ImageId,
     pub old_ceiling: CeilingId,
     pub ceiling: CeilingId,
+    /// The export-class transition this apply published, whether or not it widened.
+    pub writers_delta: ClassDeltaId,
+    /// The exports that gained the ability to write, by name; empty when none did.
+    pub widened: Vec<WidenedExport>,
+}
+
+/// An export NEW lets write that OLD did not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidenedExport {
+    /// The export's source name.
+    pub export: String,
+    /// What the export was in OLD.
+    pub from: WidenedFrom,
+}
+
+/// An export's class in OLD when NEW makes it a writer. A writer in OLD cannot widen, so
+/// this has no writer case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidenedFrom {
+    /// OLD has no export with this identity.
+    New,
+    /// OLD's export with this identity is a reader.
+    Reader,
+}
+
+impl WidenedFrom {
+    /// The OLD class in operator vocabulary.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Reader => EffectClass::Reader.word(),
+        }
+    }
+}
+
+/// Writer widenings that still need acceptance: the transition's identity and every export
+/// it lets write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWriters {
+    pub proposed: ClassDeltaId,
+    pub widened: Vec<WidenedExport>,
+}
+
+impl std::fmt::Display for PendingWriters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.widened.is_empty() {
+            return write!(
+                f,
+                "the supplied --accept-writers id does not name this change's export-class \
+                 transition {}",
+                self.proposed.to_hex()
+            );
+        }
+        write!(
+            f,
+            "accept the new writing exports with --accept-writers {}: ",
+            self.proposed.to_hex()
+        )?;
+        for (i, widened) in self.widened.iter().enumerate() {
+            if i > 0 {
+                f.write_str("; ")?;
+            }
+            write!(
+                f,
+                "{}: {} → {}",
+                widened.export,
+                widened.from.word(),
+                EffectClass::Writer.word()
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Why apply refuses a change: the first difference between OLD's and NEW's durable
@@ -115,12 +190,17 @@ pub enum ApplyError {
     /// This is a resource stop, not a judgement about the change: apply must not report an
     /// examination it never finished as an unsupported change.
     ComparisonExhausted,
-    /// The exact proposed standing ceiling requires explicit acceptance.
+    /// The exact proposed standing ceiling requires explicit acceptance. `writers` is
+    /// present when writer widenings also still need acceptance.
     CeilingUnaccepted {
         old: CeilingId,
         proposed: CeilingId,
         added: Vec<crate::ExceedingDemand>,
+        writers: Option<Box<PendingWriters>>,
     },
+    /// NEW lets an export write that OLD did not, and the exact class transition was not
+    /// accepted.
+    WritersUnaccepted(PendingWriters),
     /// The proposed standing ceiling exceeds the head's persisted payload bound.
     CeilingTooLarge,
     /// The proposed head identity map is not a publishable artifact: an exhausted entry or
@@ -135,6 +215,7 @@ impl ApplyError {
             Self::Unsupported(_) => Code::StoreApplyUnsupported,
             Self::ComparisonExhausted | Self::CeilingTooLarge => Code::StoreLimit,
             Self::CeilingUnaccepted { .. } => Code::StoreCeilingUnaccepted,
+            Self::WritersUnaccepted(_) => Code::StoreWritersUnaccepted,
             Self::HeadMap(error) => error.code(),
             Self::Lifecycle(error) => error.code(),
         }
@@ -149,11 +230,20 @@ impl std::fmt::Display for ApplyError {
                 f,
                 "comparing the old and new durable value representations exhausted its bounded work allowance"
             ),
-            Self::CeilingUnaccepted { proposed, .. } => write!(
-                f,
-                "accept the proposed standing ceiling with --accept-ceiling {}",
-                proposed.to_hex()
-            ),
+            Self::CeilingUnaccepted {
+                proposed, writers, ..
+            } => {
+                write!(
+                    f,
+                    "accept the proposed standing ceiling with --accept-ceiling {}",
+                    proposed.to_hex()
+                )?;
+                match writers {
+                    Some(writers) => write!(f, "; also {writers}"),
+                    None => Ok(()),
+                }
+            }
+            Self::WritersUnaccepted(writers) => writers.fmt(f),
             Self::CeilingTooLarge => write!(
                 f,
                 "the proposed standing ceiling exceeds the store head's persisted bound"
@@ -174,14 +264,23 @@ fn audit_failure(error: AuditError) -> ApplyError {
 
 /// Activate NEW using explicit verified artifacts. OLD must be the exact active
 /// image. Existing addresses and values remain in place; added sparse fields are
-/// absent. Any standing-ceiling expansion requires its exact union identity.
+/// absent. Any standing-ceiling expansion requires its exact union identity, and any
+/// export NEW lets write that OLD did not requires the exact class-transition identity.
 pub fn apply(
     dir: &Path,
     old: PreparedImage,
     new: PreparedImage,
-    accepted: Option<CeilingId>,
+    accepted_ceiling: Option<CeilingId>,
+    accepted_writers: Option<ClassDeltaId>,
 ) -> Result<ApplyReceipt, ApplyError> {
-    apply_observed(dir, old, new, accepted, Seam::NONE)
+    apply_observed(
+        dir,
+        old,
+        new,
+        accepted_ceiling,
+        accepted_writers,
+        Seam::NONE,
+    )
 }
 
 /// [`apply`] over `seam`: the production seam observes nothing; a test's cuts or mutates
@@ -190,7 +289,8 @@ pub(crate) fn apply_observed(
     dir: &Path,
     old: PreparedImage,
     new: PreparedImage,
-    accepted: Option<CeilingId>,
+    accepted_ceiling: Option<CeilingId>,
+    accepted_writers: Option<ClassDeltaId>,
     seam: Seam,
 ) -> Result<ApplyReceipt, ApplyError> {
     let (old, old_projection) = old.into_parts();
@@ -210,12 +310,23 @@ pub(crate) fn apply_observed(
     })
     .map_err(|error| audit_failure(audit::open_error(error)))?;
 
+    let writers = settle_writers(&old, &new, accepted_writers);
     let demand = new.demand_union();
     let AcceptedCeiling {
         old: old_ceiling,
         proposed,
         payload,
-    } = accept_ceiling(&opened.head, &new, &demand, accepted)?;
+    } = accept_ceiling(
+        &opened.head,
+        &new,
+        &demand,
+        accepted_ceiling,
+        writers.as_ref().err(),
+    )?;
+    let AcceptedWriters {
+        delta: writers_delta,
+        widened,
+    } = writers.map_err(ApplyError::WritersUnaccepted)?;
     let new_admission = ImageAdmission::derive(&new, new_projection);
     let next_head = extend_head(&opened.head, *new_admission.incoming(), &new, payload)?;
     // Consume NEW's one projection through the same exact Head/layout validator
@@ -235,6 +346,8 @@ pub(crate) fn apply_observed(
         new_image: new.image_id(),
         old_ceiling,
         ceiling: proposed,
+        writers_delta,
+        widened,
     };
     let old_record = EnvelopeRecord {
         metadata: opened.envelope.clone(),
@@ -257,6 +370,59 @@ pub(crate) fn apply_observed(
     Ok(receipt)
 }
 
+/// A class transition apply may publish: its identity and the exports it lets write.
+struct AcceptedWriters {
+    delta: ClassDeltaId,
+    widened: Vec<WidenedExport>,
+}
+
+/// Settle the export-class transition from OLD to NEW. A transition that lets no export
+/// write that could not before needs no acceptance; otherwise the owner must pass its exact
+/// identity. A supplied identity that is not this transition's refuses even when nothing
+/// widened, like a mismatched ceiling identity. OLD is the exactly admitted active image, so
+/// its classes are known even when the head still holds an earlier toolchain's slot.
+fn settle_writers(
+    old: &VerifiedImage,
+    new: &VerifiedImage,
+    accepted: Option<ClassDeltaId>,
+) -> Result<AcceptedWriters, PendingWriters> {
+    let old_classes = export_classes(old);
+    let new_classes = export_classes(new);
+    let delta = ClassDeltaId::between(
+        ExportClassesDigest::of(&old_classes),
+        ExportClassesDigest::of(&new_classes),
+    );
+    let old_classes: BTreeMap<_, _> = old_classes.into_iter().collect();
+    let mut widened: Vec<WidenedExport> = new_classes
+        .iter()
+        .filter(|(_, class)| *class == EffectClass::Writer)
+        .filter_map(|(id, _)| {
+            let from = match old_classes.get(id) {
+                None => WidenedFrom::New,
+                Some(EffectClass::Reader) => WidenedFrom::Reader,
+                Some(EffectClass::Writer) => return None,
+            };
+            Some(WidenedExport {
+                export: export_name(new, *id),
+                from,
+            })
+        })
+        .collect();
+    widened.sort_by(|a, b| a.export.cmp(&b.export));
+    let pending = match accepted {
+        Some(id) => id != delta,
+        None => !widened.is_empty(),
+    };
+    if pending {
+        Err(PendingWriters {
+            proposed: delta,
+            widened,
+        })
+    } else {
+        Ok(AcceptedWriters { delta, widened })
+    }
+}
+
 /// The standing ceiling apply would publish, and the ceiling it replaces.
 struct AcceptedCeiling {
     old: CeilingId,
@@ -267,12 +433,14 @@ struct AcceptedCeiling {
 /// Settle the store's standing authority for NEW. The store keeps its own ceiling when NEW
 /// demands no more; otherwise the proposal is exactly the union of the two, which the owner
 /// must accept by identity. NEW's own image ceiling is a different set and never stands in
-/// for that union.
+/// for that union. A ceiling refusal also carries `pending_writers`, so one refusal names
+/// every acceptance still missing.
 fn accept_ceiling(
     head: &LogicalHead,
     new: &VerifiedImage,
     demand: &ExportDemand,
     accepted: Option<CeilingId>,
+    pending_writers: Option<&PendingWriters>,
 ) -> Result<AcceptedCeiling, ApplyError> {
     let ceiling = CeilingDescriptor::from_payload(&head.accepted_ceiling)
         .map_err(|_| audit_failure(AuditError::Refused(AdmissionRefusal::CeilingCorrupt)))?;
@@ -289,6 +457,7 @@ fn accept_ceiling(
             old,
             proposed,
             added,
+            writers: pending_writers.cloned().map(Box::new),
         });
     }
     Ok(AcceptedCeiling {

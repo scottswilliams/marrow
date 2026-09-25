@@ -35,6 +35,13 @@ pub fn head_of(image: &VerifiedImage) -> LogicalHead {
     )
 }
 
+/// The binding facts a rebind compares for `image`: its durable contract and export-class
+/// digest. Two images with equal facts differ at most in code.
+pub fn binding_facts(image: &VerifiedImage) -> ([u8; 32], marrow_image::ExportClassesDigest) {
+    let binding = active_binding(image);
+    (binding.durable_contract, binding.export_classes)
+}
+
 /// Publish a store at `dir` under `image`, returning the instance it was minted with.
 pub fn provision_from(dir: &Path, image: &VerifiedImage) -> StoreInstanceId {
     let instance = StoreInstanceId::draw().expect("entropy");

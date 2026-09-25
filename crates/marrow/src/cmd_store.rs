@@ -26,13 +26,15 @@ inconsistency; findings, engine errors, and refusals exit 1.
 
 pub(crate) const APPLY_HELP: &str = "\
 Usage:
-  marrow apply --store <dir> --old-image <image> --new-image <image> [--accept-ceiling <id>] [--format text|jsonl]
+  marrow apply --store <dir> --old-image <image> --new-image <image> [--accept-ceiling <id>] [--accept-writers <id>] [--format text|jsonl]
 
 Verify the explicit old and new image artifacts without capturing a project, then
 move the store from the old image, which must be its exact active binding, to the
 new one. Every old durable representation is preserved; new sparse scalar fields
 start absent. An authority expansion requires --accept-ceiling to name the exact
-proposed ceiling, which the refusal prints.
+proposed ceiling, and an export that gains the ability to write requires
+--accept-writers to name the exact export-class transition. The refusal prints
+each id.
 ";
 
 pub(crate) const RECOVER_HELP: &str = "\
@@ -112,6 +114,7 @@ enum Action {
         old: PathBuf,
         new: PathBuf,
         ceiling: Option<String>,
+        writers: Option<String>,
     },
     RecoverImage(PathBuf),
 }
@@ -131,7 +134,12 @@ impl Action {
                 OsStr::new("--out"),
                 output.as_os_str(),
             ]),
-            Self::Apply { old, new, ceiling } => {
+            Self::Apply {
+                old,
+                new,
+                ceiling,
+                writers,
+            } => {
                 let mut flags = vec![
                     OsStr::new("--old-image"),
                     old.as_os_str(),
@@ -140,6 +148,9 @@ impl Action {
                 ];
                 if let Some(id) = ceiling {
                     flags.extend([OsStr::new("--accept-ceiling"), OsStr::new(id)]);
+                }
+                if let Some(id) = writers {
+                    flags.extend([OsStr::new("--accept-writers"), OsStr::new(id)]);
                 }
                 Some(flags)
             }
@@ -206,6 +217,7 @@ fn parse_args(operation: Operation, rest: &[String]) -> Result<Args, ExitCode> {
     let mut old: Option<PathBuf> = None;
     let mut new: Option<PathBuf> = None;
     let mut ceiling: Option<String> = None;
+    let mut writers: Option<String> = None;
     let mut selected_image: Option<PathBuf> = None;
     let mut flags = Flags::new(rest, command);
     while let Some(arg) = flags.next() {
@@ -218,6 +230,9 @@ fn parse_args(operation: Operation, rest: &[String]) -> Result<Args, ExitCode> {
             }
             "--accept-ceiling" if operation == Operation::Apply => {
                 flags.read(&mut ceiling, "--accept-ceiling", str::to_string)?
+            }
+            "--accept-writers" if operation == Operation::Apply => {
+                flags.read(&mut writers, "--accept-writers", str::to_string)?
             }
             "--image" if matches!(operation, Operation::Recover | Operation::Backup) => {
                 flags.read(&mut selected_image, "--image", PathBuf::from)?
@@ -243,6 +258,7 @@ fn parse_args(operation: Operation, rest: &[String]) -> Result<Args, ExitCode> {
             new: new
                 .ok_or_else(|| usage(command, "`--new-image` must name the selected artifact"))?,
             ceiling,
+            writers,
         },
         Operation::Backup => {
             let output =

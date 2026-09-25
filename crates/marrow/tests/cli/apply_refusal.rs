@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{CliOutcome, stage_toolchain, staged_marrow_in, unaccepted_ceiling_id, write};
+use crate::common::{CliOutcome, deployment_image, stage_toolchain, staged_marrow_in, write};
 use marrow_test_support::{Scratch, store_files};
 
 const SOURCE: &str = r#"struct Pos {
@@ -64,21 +64,6 @@ fn ok(outcome: CliOutcome, what: &str) -> CliOutcome {
     outcome
 }
 
-/// The deployment image of `project`, accepting the ceiling `marrow image` proposes.
-fn image(toolchain: &Path, project: &Path) -> PathBuf {
-    let preview = staged_marrow_in(toolchain, project, &["image", "--out", "img"]);
-    let ceiling = unaccepted_ceiling_id(&preview.stderr_text());
-    ok(
-        staged_marrow_in(
-            toolchain,
-            project,
-            &["image", "--out", "img", "--accept-ceiling", &ceiling],
-        ),
-        "image",
-    );
-    project.join("img/program.image")
-}
-
 #[test]
 fn a_positional_leaf_swap_is_refused_and_the_old_binding_reads_back() {
     let toolchain = stage_toolchain();
@@ -92,8 +77,8 @@ fn a_positional_leaf_swap_is_refused_and_the_old_binding_reads_back() {
     let store = temp.path().join("store");
     let store_arg = store.to_str().expect("store path");
 
-    let old_image = image(toolchain, &old);
-    let new_image = image(toolchain, &new);
+    let old_image = deployment_image(toolchain, &old);
+    let new_image = deployment_image(toolchain, &new);
     let provision = std::process::Command::new(toolchain.join("marrow-runner"))
         .args(["provision", "--image"])
         .arg(&old_image)

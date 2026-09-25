@@ -309,26 +309,20 @@ pub fn oldValue(): int { return ^counters[0].value ?? -1 }
         .expect("verified new artifact")
         .image_id()
         .to_hex();
-    let applied = run_ok(
-        cx,
+    let apply_args = [
         "apply",
-        temp.path(),
-        &[
-            "apply",
-            "--store",
-            store_arg,
-            "--old-image",
-            old_image.to_str().expect("old image path"),
-            "--new-image",
-            new_image.to_str().expect("new image path"),
-            "--accept-ceiling",
-            &new_ceiling,
-            "--format",
-            "jsonl",
-        ],
-    );
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&applied.stdout).expect("apply receipt");
+        "--store",
+        store_arg,
+        "--old-image",
+        old_image.to_str().expect("old image path"),
+        "--new-image",
+        new_image.to_str().expect("new image path"),
+        "--accept-ceiling",
+        &new_ceiling,
+        "--format",
+        "jsonl",
+    ];
+    let receipt = apply_accepting_the_new_writer(cx, &store, &apply_args);
     assert_eq!(receipt["kind"], "apply");
     assert_eq!(receipt["outcome"], "applied");
     assert_eq!(receipt["instance"], before["instance"]);
@@ -345,6 +339,44 @@ pub fn oldValue(): int { return ^counters[0].value ?? -1 }
         &new_image_id,
         &receipt,
     );
+}
+
+/// `writeExtra` is a new writer export, so accepting the ceiling alone is not enough: the
+/// refusal names the export and the class transition, and changes no store file. Passing
+/// that transition back publishes; the applied receipt is returned.
+fn apply_accepting_the_new_writer(
+    cx: Journey<'_>,
+    store: &Path,
+    apply_args: &[&str],
+) -> serde_json::Value {
+    let widened = serde_json::json!([{"export": "writeExtra", "from": null}]);
+    let stored = store_files(store);
+    let refused = record(
+        cx.temp,
+        "apply-writers-unaccepted",
+        marrow(cx.toolchain, cx.temp, apply_args),
+    );
+    assert!(!refused.status.success(), "{}", text(&refused.stderr));
+    let refusal: serde_json::Value =
+        serde_json::from_slice(&refused.stdout).expect("apply refusal");
+    assert_eq!(refusal["code"], "store.writers_unaccepted");
+    assert_eq!(refusal["widened_exports"], widened);
+    let writers = refusal["writers_delta"]
+        .as_str()
+        .expect("the refusal names the class transition")
+        .to_string();
+    assert!(
+        store_files(store) == stored,
+        "a refused apply changes no store file"
+    );
+    let mut accepted = apply_args.to_vec();
+    accepted.extend(["--accept-writers", &writers]);
+    let applied = run_ok(cx, "apply", cx.temp, &accepted);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&applied.stdout).expect("apply receipt");
+    assert_eq!(receipt["writers_delta"], writers.as_str());
+    assert_eq!(receipt["widened_exports"], widened);
+    receipt
 }
 
 /// After the apply every old value still reads back, the inserted field reads absent

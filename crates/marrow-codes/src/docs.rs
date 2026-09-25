@@ -218,6 +218,7 @@ code is stable.
             Code::StoreContractChanged,
             Code::StoreApplyUnsupported,
             Code::StoreCeilingUnaccepted,
+            Code::StoreWritersUnaccepted,
             Code::StoreDemandExceedsCeiling,
             Code::StoreImageNotActive,
             Code::StoreAuditUndecodable,

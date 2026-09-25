@@ -157,7 +157,7 @@ fn exports_by_atom(image: &VerifiedImage) -> HashMap<(SemanticPath, OperationCla
 /// The source name of an export by its declaration identity, or a stable placeholder when the
 /// image cannot resolve it (which does not happen for a demand reconstructed from the image's
 /// own exports).
-fn export_name(image: &VerifiedImage, id: ExportId) -> String {
+pub(crate) fn export_name(image: &VerifiedImage, id: ExportId) -> String {
     match image.export_by_id(id) {
         Some(export) => image
             .function(export.function())

@@ -45,7 +45,7 @@ fn a_corrupt_accepted_ceiling_is_refused_as_corruption_before_the_engine_opens()
         LifecycleError::Refused(AdmissionRefusal::CeilingCorrupt)
     ));
     assert_eq!(refused.code(), marrow_codes::Code::StoreCorruption);
-    let refused = apply(scratch.store(), prepare(old), prepare(new), None)
+    let refused = apply(scratch.store(), prepare(old), prepare(new), None, None)
         .expect_err("a corrupt ceiling cannot apply");
     assert!(matches!(
         refused,
@@ -132,12 +132,14 @@ fn sparse_apply_refusals_preserve_populated_store_bytes() {
             prepare(old.clone()),
             prepare(new.clone()),
             accepted,
+            None,
         )
         .expect_err("explicit expansion required");
         let ApplyError::CeilingUnaccepted {
             old: prior,
             proposed: found,
             added,
+            writers: None,
         } = error
         else {
             panic!("wrong refusal: {error:?}")
@@ -156,12 +158,44 @@ fn sparse_apply_refusals_preserve_populated_store_bytes() {
         prepare(old.clone()),
         prepare(old.clone()),
         Some(CeilingId::from_bytes([0; 32])),
+        None,
     )
     .expect_err("wrong ID even without expansion");
     assert!(
-        matches!(error, ApplyError::CeilingUnaccepted { old: prior, proposed, added } if prior == ceiling.ceiling_id() && proposed == prior && added.is_empty())
+        matches!(error, ApplyError::CeilingUnaccepted { old: prior, proposed, added, writers: None } if prior == ceiling.ceiling_id() && proposed == prior && added.is_empty())
     );
     assert_eq!(store_bytes(scratch.store()), before);
+    // `readValue` now also writes `^counters`, a path `setValue` already writes, so the
+    // ceiling holds and only the writer widening needs acceptance.
+    let widened = marrow_verify::verify(&compile_bytes(&format!(
+        "{}\npub fn setValue(n: int, v: int) {{ transaction {{ ^counters[n] = Counter(value: v) }} }}\n",
+        SOURCE.replace(
+            "{ return ^counters[n].value ?? 0 }",
+            "{ transaction { ^counters[n] = Counter(value: 1)\nreturn ^counters[n].value ?? 0 } }",
+        )
+    )))
+    .expect("widened image");
+    for accepted_writers in [None, Some(marrow_image::ClassDeltaId::from_bytes([7; 32]))] {
+        let error = apply(
+            scratch.store(),
+            prepare(old.clone()),
+            prepare(widened.clone()),
+            None,
+            accepted_writers,
+        )
+        .expect_err("a reader that gains a write needs acceptance");
+        let ApplyError::WritersUnaccepted(pending) = error else {
+            panic!("wrong refusal: {error:?}")
+        };
+        assert_eq!(
+            pending.widened,
+            vec![super::WidenedExport {
+                export: "readValue".to_string(),
+                from: super::WidenedFrom::Reader,
+            }]
+        );
+        assert_eq!(store_bytes(scratch.store()), before);
+    }
     let changed = marrow_verify::verify(&compile_bytes(&SOURCE.replace("required ", "")))
         .expect("changed requiredness");
     assert!(matches!(
@@ -169,7 +203,8 @@ fn sparse_apply_refusals_preserve_populated_store_bytes() {
             scratch.store(),
             prepare(old.clone()),
             prepare(changed),
-            None
+            None,
+            None,
         ),
         Err(ApplyError::Unsupported(UnsupportedChange::MemberChanged))
     ));
@@ -179,6 +214,7 @@ fn sparse_apply_refusals_preserve_populated_store_bytes() {
         prepare(old.clone()),
         prepare(new.clone()),
         Some(proposed.ceiling_id()),
+        None,
     )
     .expect("exact union accepted");
     assert_eq!(receipt.old_ceiling, ceiling.ceiling_id());
@@ -194,7 +230,8 @@ fn sparse_apply_refusals_preserve_populated_store_bytes() {
             scratch.store(),
             prepare(old),
             prepare(new),
-            Some(proposed.ceiling_id())
+            Some(proposed.ceiling_id()),
+            None,
         ),
         Err(ApplyError::Lifecycle(LifecycleError::Audit(
             AuditError::Refused(AdmissionRefusal::ContractChanged(_))
@@ -267,7 +304,13 @@ fn sparse_apply_rejects_incompatible_graphs_without_store_changes() {
         let new =
             marrow_verify::verify(&marrow_test_programs::program::compile_bytes(&source, &ids))
                 .unwrap_or_else(|error| panic!("{label}: {error:?}"));
-        let refused = apply(scratch.store(), prepare(old.clone()), prepare(new), None);
+        let refused = apply(
+            scratch.store(),
+            prepare(old.clone()),
+            prepare(new),
+            None,
+            None,
+        );
         assert!(
             matches!(refused, Err(ApplyError::Unsupported(found)) if found == reason),
             "{label}: {refused:?}"
@@ -307,7 +350,13 @@ fn sparse_apply_rejects_incompatible_graphs_without_store_changes() {
         let new =
             marrow_verify::verify(&marrow_test_programs::program::compile_bytes(&source, ids))
                 .unwrap_or_else(|error| panic!("{label}: {error:?}"));
-        let refused = apply(scratch.store(), prepare(old.clone()), prepare(new), None);
+        let refused = apply(
+            scratch.store(),
+            prepare(old.clone()),
+            prepare(new),
+            None,
+            None,
+        );
         assert!(
             matches!(refused, Err(ApplyError::Unsupported(found)) if found == reason),
             "{label}: {refused:?}"
@@ -388,7 +437,13 @@ fn sparse_apply_rejects_changed_index_meaning_without_store_changes() {
         .expect("changed index");
         assert!(
             matches!(
-                apply(scratch.store(), prepare(old.clone()), prepare(new), None),
+                apply(
+                    scratch.store(),
+                    prepare(old.clone()),
+                    prepare(new),
+                    None,
+                    None
+                ),
                 Err(ApplyError::Unsupported(UnsupportedChange::Index))
             ),
             "{replacement}"
@@ -434,6 +489,7 @@ fn sparse_apply_preserves_populated_irregular_addresses_and_refuses_exhaustion()
             prepare(old.clone()),
             prepare(new.clone()),
             Some(ceiling),
+            None,
         );
         if high_water == u32::MAX {
             assert!(matches!(
@@ -538,6 +594,7 @@ fn an_interrupted_sparse_apply_recovers_its_actual_head(
         prepare(old.clone()),
         prepare(new.clone()),
         Some(ceiling),
+        None,
         cut(point),
     )
     .expect_err("publication barrier fails");
@@ -654,6 +711,7 @@ fn sparse_apply_final_verification_preserves_uncertainty_and_instance() {
             prepare(old.clone()),
             prepare(new.clone()),
             Some(ceiling),
+            None,
             seam,
         )
         .expect_err("changed final metadata cannot yield a receipt");
@@ -716,8 +774,14 @@ fn sparse_apply_refuses_logical_corruption_before_publication() {
         )
         .expect("union")
         .ceiling_id();
-    let error = apply(target.store(), prepare(old), prepare(new), Some(ceiling))
-        .expect_err("invalid OLD data");
+    let error = apply(
+        target.store(),
+        prepare(old),
+        prepare(new),
+        Some(ceiling),
+        None,
+    )
+    .expect_err("invalid OLD data");
     let ApplyError::Lifecycle(LifecycleError::Invalid(report)) = error else {
         panic!("logical audit must refuse: {error:?}")
     };
@@ -749,6 +813,7 @@ fn sparse_apply_refuses_a_store_awaiting_activation() {
         prepare(old.clone()),
         prepare(new.clone()),
         Some(ceiling),
+        None,
         cut(Step::RebindPending),
     )
     .expect_err("publication barrier fails");
@@ -758,8 +823,14 @@ fn sparse_apply_refuses_a_store_awaiting_activation() {
     .expect("envelope");
     assert!(matches!(record.state, EnvelopeState::Rebind { .. }));
     let before = store_bytes(scratch.store());
-    let error = apply(scratch.store(), prepare(old), prepare(new), Some(ceiling))
-        .expect_err("a store awaiting activation admits no apply");
+    let error = apply(
+        scratch.store(),
+        prepare(old),
+        prepare(new),
+        Some(ceiling),
+        None,
+    )
+    .expect_err("a store awaiting activation admits no apply");
     assert!(
         matches!(
             error,

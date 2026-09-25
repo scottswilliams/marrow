@@ -9,8 +9,8 @@ use marrow_kernel::codec::value::RuntimeScalar;
 use marrow_kernel::durable::{DemandCoverage, Durable, EntryValue, InvocationGrant};
 use marrow_kernel::equality::ValueDomain;
 use marrow_lifecycle::{
-    AdmissionRefusal, AttachOutcome, AuditError, AuditSite, ChangedFact, ENGINE_FILE,
-    active_binding, attach, audit, prepare,
+    AdmissionRefusal, AttachOutcome, AuditError, AuditSite, ChangedFact, ENGINE_FILE, attach,
+    audit, prepare,
 };
 use marrow_verify::{VerifiedImage, verify};
 
@@ -83,7 +83,7 @@ pub fn nameOf(id: int): string? {
 }
 "#;
 
-/// [`SOURCE`] with one more export: an interface change.
+/// [`SOURCE`] with one more export: an export-set change.
 const WIDENED_SOURCE: &str = r#"resource Person {
     required name: string
     email: string
@@ -172,7 +172,7 @@ fn populated_backup_restores_fresh_identity_head_index_and_executable_values() {
     drop(std::mem::ManuallyDrop::into_inner(scratch));
 }
 
-use crate::support::store::provision_from;
+use crate::support::store::{binding_facts, provision_from};
 use marrow_test_support::{Scratch, store_files};
 
 use marrow_codes::Code;
@@ -404,7 +404,7 @@ fn rebind_rejects_inconsistent_indexes_without_changing_store_artifacts() {
     let other = compile(SOURCE, OTHER_INDEX_IDS);
     let edited = compile(EDITED_SOURCE, OTHER_INDEX_IDS);
     assert_ne!(other.image_id(), edited.image_id());
-    assert!(active_binding(&other).facts_equal(&active_binding(&edited)));
+    assert_eq!(binding_facts(&other), binding_facts(&edited));
     provision_from(&populated, &image);
     add_person(&populated, &image, 1, "Ada", Some("ada@example.org"));
     provision_from(&destination, &other);
@@ -473,7 +473,7 @@ fn only_the_exact_active_binding_may_audit() {
     let widened = compile(WIDENED_SOURCE, IDS);
     match audit(&store, prepare(widened)) {
         Err(AuditError::Refused(AdmissionRefusal::ContractChanged(refusal))) => {
-            assert_eq!(refusal.changed, ChangedFact::Interface);
+            assert_eq!(refusal.changed, ChangedFact::ExportClasses);
         }
         other => panic!("expected a contract-changed refusal, got {other:?}"),
     }

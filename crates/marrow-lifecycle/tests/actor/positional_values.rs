@@ -232,7 +232,13 @@ fn sparse_apply_refuses_changed_positional_leaves_without_store_changes() {
         let scratch = Scratch::new("apply-positional");
         provision_and_put(scratch.store(), &old);
         let before = store_files(scratch.store());
-        let error = match apply(scratch.store(), prepare(old.clone()), prepare(new), None) {
+        let error = match apply(
+            scratch.store(),
+            prepare(old.clone()),
+            prepare(new),
+            None,
+            None,
+        ) {
             Ok(_) => {
                 applied.push(*label);
                 continue;
@@ -286,7 +292,7 @@ fn sparse_apply_refuses_changed_positional_leaves_without_store_changes() {
         let (old, new) = (compile(&old_source), compile(&new_source));
         let scratch = Scratch::new("apply-positional");
         provision_and_put(scratch.store(), &old);
-        apply(scratch.store(), prepare(old), prepare(new), None)
+        apply(scratch.store(), prepare(old), prepare(new), None, None)
             .unwrap_or_else(|error| panic!("{label} must apply: {error}"));
     }
 }

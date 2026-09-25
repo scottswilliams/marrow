@@ -518,7 +518,7 @@ fn test_request(instance: StoreInstanceId) -> ProvisionRequest {
                 image_format_version: marrow_image::IMAGE_FORMAT_VERSION,
                 image_id: [0x11; 32],
                 durable_contract: [0x22; 32],
-                interface: [0x33; 32],
+                export_classes: marrow_image::ExportClassesDigest::from_bytes([0x33; 32]),
             },
             vec![0x44, 0x45],
             head_map,

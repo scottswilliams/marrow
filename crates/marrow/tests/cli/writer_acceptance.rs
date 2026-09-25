@@ -1,0 +1,192 @@
+//! An export that gains a write, through the built binaries.
+//!
+//! A store binds each export's effect class. When an edit makes a reader write, `run
+//! --store` refuses the edited program as a contract change and leaves the store as it
+//! was. `marrow apply` names the widened export and the acceptance id, and publishes the
+//! edit only when that id is passed back. The edited program then runs against the store.
+
+use std::path::{Path, PathBuf};
+
+use crate::common::{CliOutcome, deployment_image, stage_toolchain, staged_marrow_in, write};
+use marrow_test_support::{Scratch, store_files};
+
+const DECLARATIONS: &str = r#"resource Book {
+    required title: string
+    loans: int
+}
+
+resource Note {
+    required text: string
+}
+
+store ^books[id: int]: Book
+store ^audit[id: int]: Note
+
+pub fn shelve(id: int, title: string) {
+    transaction {
+        ^books[id] = Book(title: title)
+    }
+}
+
+pub fn lend(id: int) {
+    transaction {
+        ref b = ^books[id] else {
+            return
+        }
+        b.loans = (b.loans ?? 0) + 1
+        ^audit[id] = Note(text: "lent")
+    }
+}
+"#;
+
+const TITLE_READS: &str = r#"
+pub fn title(id: int): string {
+    return ^books[id].title ?? ""
+}
+"#;
+
+const TITLE_WRITES: &str = r#"
+fn note(id: int) {
+    ^audit[id] = Note(text: "viewed")
+}
+
+pub fn title(id: int): string {
+    transaction {
+        note(id)
+        return ^books[id].title ?? ""
+    }
+}
+"#;
+
+const IDS: &str = "marrow ids v0\n\
+     machine-written by marrow; do not edit\n\
+     id application . 3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a\n\
+     id product Book 3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b\n\
+     id field Book.title 3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\n\
+     id field Book.loans 3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d\n\
+     id product Note 3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e\n\
+     id field Note.text 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\n\
+     id root books 4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a\n\
+     id key books.id 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b\n\
+     id root audit 4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c\n\
+     id key audit.id 4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\n\
+     high-water 0\n\
+     end\n";
+
+/// A project at `dir` holding the declarations plus `title` under the fixed ledger.
+fn project(dir: &Path, title: &str) -> PathBuf {
+    write(&dir.join("marrow.toml"), "edition = \"2026\"\n");
+    write(&dir.join("src/main.mw"), format!("{DECLARATIONS}{title}"));
+    write(&dir.join(".marrow/ids"), IDS);
+    dir.to_path_buf()
+}
+
+fn ok(outcome: CliOutcome, what: &str) -> CliOutcome {
+    assert!(
+        outcome.success(),
+        "{what}: {}{}",
+        outcome.stdout_text(),
+        outcome.stderr_text()
+    );
+    outcome
+}
+
+#[test]
+fn a_reader_that_gains_a_write_needs_an_accepted_apply() {
+    let toolchain = stage_toolchain();
+    let toolchain = toolchain.path();
+    let temp = Scratch::new("writer-acceptance");
+    let old = project(&temp.path().join("old"), TITLE_READS);
+    let new = project(&temp.path().join("new"), TITLE_WRITES);
+    let store = temp.path().join("store");
+    let store_arg = store.to_str().expect("store path");
+
+    let old_image = deployment_image(toolchain, &old);
+    let new_image = deployment_image(toolchain, &new);
+    let provision = std::process::Command::new(toolchain.join("marrow-runner"))
+        .args(["provision", "--image"])
+        .arg(&old_image)
+        .arg("--store")
+        .arg(&store)
+        .arg("--yes")
+        .output()
+        .expect("provision");
+    assert!(
+        provision.status.success(),
+        "{}",
+        String::from_utf8_lossy(&provision.stderr)
+    );
+    let run = |project: &Path, args: &[&str]| {
+        let mut argv = vec!["run", args[0], "--store", store_arg, "--"];
+        argv.extend_from_slice(&args[1..]);
+        staged_marrow_in(toolchain, project, &argv)
+    };
+    ok(run(&old, &["main.shelve", "1", "Dune"]), "shelve");
+    ok(run(&old, &["main.lend", "1"]), "lend");
+    let read = ok(run(&old, &["main.title", "1"]), "title");
+    assert_eq!(read.stdout_text(), "Dune\n");
+    let before = store_files(&store);
+
+    // The edited reader now writes: attach refuses it as a contract change.
+    let widened = run(&new, &["main.title", "1"]);
+    let refusal = widened.stderr_text();
+    assert_eq!(widened.code(), Some(1), "{refusal}");
+    assert_eq!(
+        refusal.split_once(':').map(|(code, _)| code),
+        Some("store.contract_changed"),
+        "{refusal}"
+    );
+    assert!(
+        store_files(&store) == before,
+        "a refused attach changes no store file"
+    );
+
+    // Apply without acceptance names the widened export and the id to accept.
+    let apply = |extra: &[&str]| {
+        let mut argv = vec![
+            "apply",
+            "--store",
+            store_arg,
+            "--old-image",
+            old_image.to_str().expect("old image"),
+            "--new-image",
+            new_image.to_str().expect("new image"),
+            "--format",
+            "jsonl",
+        ];
+        argv.extend_from_slice(extra);
+        staged_marrow_in(toolchain, temp.path(), &argv)
+    };
+    let refused = apply(&[]);
+    assert_eq!(refused.code(), Some(1), "{}", refused.stderr_text());
+    let receipt: serde_json::Value =
+        serde_json::from_str(&refused.stdout_text()).expect("apply receipt");
+    assert_eq!(receipt["outcome"], "refused");
+    assert_eq!(receipt["code"], "store.writers_unaccepted");
+    assert_eq!(
+        receipt["widened_exports"],
+        serde_json::json!([{"export": "title", "from": "reader"}]),
+    );
+    assert!(
+        refused.stderr_text().contains("title: reader → writer"),
+        "{}",
+        refused.stderr_text()
+    );
+    let accept = receipt["writers_delta"]
+        .as_str()
+        .expect("the refusal names the acceptance id")
+        .to_string();
+    assert!(
+        store_files(&store) == before,
+        "a refused apply changes no store file"
+    );
+
+    // Passing the printed id publishes the edit, and the edited program runs.
+    let applied = ok(apply(&["--accept-writers", &accept]), "accepted apply");
+    let receipt: serde_json::Value =
+        serde_json::from_str(&applied.stdout_text()).expect("apply receipt");
+    assert_eq!(receipt["outcome"], "applied");
+    assert_eq!(receipt["writers_delta"], accept.as_str());
+    let read = ok(run(&new, &["main.title", "1"]), "title");
+    assert_eq!(read.stdout_text(), "Dune\n");
+}

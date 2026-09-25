@@ -31,7 +31,7 @@ Usage:
   marrow run <export> [--stdin] [--store <dir>] [--format text|jsonl] [-- <args>...]
   marrow import --store <dir> --jsonl <path> --root <name> [--keys <col,...>]
   marrow doctor --store <dir> [--format text|jsonl]
-  marrow apply --store <dir> --old-image <image> --new-image <image> [--accept-ceiling <id>] [--format text|jsonl]
+  marrow apply --store <dir> --old-image <image> --new-image <image> [--accept-ceiling <id>] [--accept-writers <id>] [--format text|jsonl]
   marrow recover --store <dir> [--image <path>] [--format text|jsonl]
   marrow backup --store <dir> --out <backup> [--image <path>] [--format text|jsonl]
   marrow restore --from <backup> --store <dir> [--format text|jsonl]

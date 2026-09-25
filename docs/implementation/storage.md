@@ -84,6 +84,7 @@ therefore hold no raw key, engine handle, or transaction object.
 | Latch an indeterminate commit and reopen for classification | `marrow-store/src/native_owner.rs`: `NativeOwnerTxn::commit`, `NativeEngineOwner::reopen_existing_and_audit`; `marrow-kernel/src/durable/native_owner.rs`: `NativeStoreOwner::resolve_recovery` |
 | Admit and publish a code-only rebind | `marrow-lifecycle/src/actor.rs`: `attach`, `rewrite_atomically` |
 | Admit and publish sparse-field apply | `marrow-lifecycle/src/apply.rs`: `apply`, `extend_head` |
+| Bind export effect classes and accept writer widening | `marrow-image/src/store_digest.rs`: `ExportClassesDigest`, `ClassDeltaId`; `marrow-lifecycle/src/image.rs`: `export_classes`, `active_binding`; `marrow-lifecycle/src/actor.rs`: `ImageAdmission::binding_match`; `marrow-lifecycle/src/apply.rs`: `settle_writers` |
 | Publish a new store and complete activation | `marrow-lifecycle/src/durable_fs.rs`: `Publication`; `marrow-lifecycle/src/provision.rs`: `provision`, `complete_publication` |
 | Build the provision report and gate a first provision on its approval | `marrow-lifecycle/src/report.rs`: `ProvisionReport`, `ProvisionApproval`, `provision_image` |
 | Admit the logical-head generation before engine open | `marrow-lifecycle/src/head.rs`: `file_ceiling`, `LogicalHead::decode_with_digest`; `marrow-lifecycle/src/provision.rs`: `LockedStore::open` |

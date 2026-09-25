@@ -127,6 +127,25 @@ pub fn unaccepted_ceiling_id(stderr: &str) -> String {
     rest[..end].trim().to_string()
 }
 
+/// The deployment image of `project` built by the staged toolchain, accepting the ceiling
+/// `marrow image` proposes. Returns the path of the written `program.image`.
+pub fn deployment_image(toolchain: &Path, project: &Path) -> PathBuf {
+    let preview = staged_marrow_in(toolchain, project, &["image", "--out", "img"]);
+    let ceiling = unaccepted_ceiling_id(&preview.stderr_text());
+    let built = staged_marrow_in(
+        toolchain,
+        project,
+        &["image", "--out", "img", "--accept-ceiling", &ceiling],
+    );
+    assert!(
+        built.success(),
+        "image: {}{}",
+        built.stdout_text(),
+        built.stderr_text()
+    );
+    project.join("img/program.image")
+}
+
 // ---------------------------------------------------------------------------
 // Support
 // ---------------------------------------------------------------------------

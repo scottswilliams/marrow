@@ -53,7 +53,7 @@ fn projection_of(image: &VerifiedImage) -> marrow_kernel::durable::StoreProjecti
 
 use marrow_codes::Code;
 
-use crate::support::store::provision_from;
+use crate::support::store::{binding_facts, provision_from};
 use marrow_test_support::{Scratch, store_files};
 
 #[test]
@@ -547,7 +547,7 @@ fn active_binding_and_head_map_derive_from_the_image() {
     let binding = active_binding(&image);
     // The binding facts are the image's real identities, not placeholders.
     assert_ne!(binding.durable_contract, [0u8; 32]);
-    assert_ne!(binding.interface, [0u8; 32]);
+    assert_ne!(binding.export_classes.bytes(), &[0u8; 32]);
     assert_ne!(binding.image_id, [0u8; 32]);
     // The accepted ceiling is a non-empty atom-set payload derived from the image demand.
     assert!(!marrow_lifecycle::accepted_ceiling(&image).is_empty());
@@ -562,65 +562,107 @@ fn active_binding_and_head_map_derive_from_the_image() {
 /// another module, and resignatured without disturbing anything else.
 const PURE_EXPORT: &str = "pub fn two(): int {\n    return 2\n}\n";
 
-/// The interface fingerprint a store persists moves exactly with the export set, measured
-/// through the production projection — `active_binding` over really compiled images —
-/// rather than over hand-minted ids: an export added, removed, renamed, or relocated to
-/// another module moves it, while reordering the declarations and *resignaturing* an export
-/// leave it standing.
+/// A writer export beside the durable half, so a class change has a writer to narrow.
+const STAMP_WRITER: &str = "pub fn stamp(n: int) {\n    transaction {\n        ref slot = ^counters[n] else {\n            return\n        }\n        slot.label = \"seen\"\n    }\n}\n";
+
+/// The export-class slot a store persists moves with the export set and with each export's
+/// effect class, measured through the production projection — `active_binding` over really
+/// compiled images, which also pins `SealedExport::effect_class` end to end through the
+/// verifier. An export added, removed, renamed or relocated moves it, and so does a reader
+/// that gains a write, directly or through a helper it calls, and a writer that stops
+/// writing. Reordering the declarations, resignaturing an export and a class-preserving body
+/// edit leave it standing.
 ///
-/// The two stillnesses carry the claim that the slot is an export-SET identity, blind to
-/// signatures, so each is taken against an image that really differs — asserted here,
-/// because a stillness compared against a repeated derivation of one image would hold no
-/// matter what the fingerprint digested.
+/// Each stillness is taken against an image that really differs — asserted here, because a
+/// stillness compared against a repeated derivation of one image would hold no matter what
+/// the slot digested.
 #[test]
-fn the_persisted_interface_fingerprint_moves_exactly_with_the_export_set() {
+fn the_persisted_export_classes_move_with_exports_and_classes() {
     let facts = |image: &VerifiedImage| {
         let binding = active_binding(image);
-        (binding.image_id, binding.interface)
+        (binding.image_id, binding.export_classes)
     };
-    let base = format!("{BASE_SOURCE}\n{PURE_EXPORT}");
+    let base = format!("{BASE_SOURCE}\n{PURE_EXPORT}\n{STAMP_WRITER}");
     let baseline = facts(&compile(&base, BASE_IDS));
 
     let added = format!("{base}\npub fn three(): int {{\n    return 3\n}}\n");
     let renamed = base.replace("fn two()", "fn deux()");
     let relocated = format!("module extra\n\n{PURE_EXPORT}");
-    for (movement, image) in [
-        ("an export added", compile(&added, BASE_IDS)),
-        ("an export removed", compile(BASE_SOURCE, BASE_IDS)),
-        ("an export renamed", compile(&renamed, BASE_IDS)),
+    let read_value = "pub fn readValue(n: int): int {\n    return ^counters[n].value ?? 0\n}\n";
+    let writes = base.replace(
+        read_value,
+        "pub fn readValue(n: int): int {\n    transaction {\n        \
+         ^counters[n] = Counter(value: 1)\n        return ^counters[n].value ?? 0\n    }\n}\n",
+    );
+    let writes_through_a_helper = base.replace(
+        read_value,
+        "fn reset(n: int) {\n    ^counters[n] = Counter(value: 0)\n}\n\n\
+         pub fn readValue(n: int): int {\n    transaction {\n        reset(n)\n        \
+         return ^counters[n].value ?? 0\n    }\n}\n",
+    );
+    let narrowed = base.replace(
+        STAMP_WRITER,
+        "pub fn stamp(n: int) {\n    if exists(^counters[n]) {\n        return\n    }\n}\n",
+    );
+    for (movement, source) in [
+        ("an export added", added),
         (
-            "an export relocated",
-            verify(&compile_files(
-                &[("src/main.mw", BASE_SOURCE), ("src/extra.mw", &relocated)],
-                BASE_IDS,
-            ))
-            .expect("verify"),
+            "an export removed",
+            format!("{BASE_SOURCE}\n{STAMP_WRITER}"),
         ),
+        ("an export renamed", renamed),
+        ("a reader that gains a write", writes),
+        (
+            "a reader that writes through a helper",
+            writes_through_a_helper,
+        ),
+        ("a writer narrowed to a reader", narrowed),
     ] {
+        assert_ne!(source, base, "{movement} must really edit the source");
         assert_ne!(
             baseline.1,
-            facts(&image).1,
-            "{movement} must move the persisted fingerprint",
+            facts(&compile(&source, BASE_IDS)).1,
+            "{movement} must move the persisted export classes",
         );
     }
+    let relocated = verify(&compile_files(
+        &[
+            ("src/main.mw", &format!("{BASE_SOURCE}\n{STAMP_WRITER}")),
+            ("src/extra.mw", &relocated),
+        ],
+        BASE_IDS,
+    ))
+    .expect("verify");
+    assert_ne!(
+        baseline.1,
+        facts(&relocated).1,
+        "an export relocated must move the persisted export classes",
+    );
 
-    let (head, read) = BASE_SOURCE
+    let (head, read) = base
         .split_once("pub fn readValue")
         .expect("the base declares its export");
-    let reordered = format!("{head}{PURE_EXPORT}\npub fn readValue{read}");
+    let reordered = format!(
+        "{head}{PURE_EXPORT}\npub fn readValue{}",
+        read.replace(PURE_EXPORT, "")
+    );
     let resignatured = base.replace("fn two(): int", "fn two(k: int): int");
-    for (stillness, image) in [
-        ("the declarations reordered", compile(&reordered, BASE_IDS)),
-        ("an export resignatured", compile(&resignatured, BASE_IDS)),
+    let body_edit = base
+        .replace("?? 0", "?? 1")
+        .replace("slot.label = \"seen\"", "slot.label = \"stamped\"");
+    for (stillness, source) in [
+        ("the declarations reordered", reordered),
+        ("an export resignatured", resignatured),
+        ("a class-preserving body edit", body_edit),
     ] {
-        let changed = facts(&image);
+        let changed = facts(&compile(&source, BASE_IDS));
         assert_ne!(
             baseline.0, changed.0,
             "{stillness} must really change the image, or the stillness proves nothing",
         );
         assert_eq!(
             baseline.1, changed.1,
-            "{stillness} must not move the persisted fingerprint",
+            "{stillness} must not move the persisted export classes",
         );
     }
 }
@@ -822,8 +864,12 @@ fn a_body_only_edit_is_a_binding_only_rebind() {
         edited_binding.image_id, original.image_id,
         "the code changed"
     );
-    assert!(
-        original.facts_equal(&edited_binding),
+    assert_eq!(
+        (original.durable_contract, original.export_classes),
+        (
+            edited_binding.durable_contract,
+            edited_binding.export_classes
+        ),
         "the facts are preserved"
     );
 
@@ -984,10 +1030,11 @@ fn a_rebind_over_a_foreign_pin_is_refused_without_a_write() {
     let before_envelope = std::fs::read(scratch.store().join(marrow_lifecycle::ENVELOPE_FILE))
         .expect("read envelope");
 
-    // A body-only edit: same durable contract and interface, different image bytes.
+    // A body-only edit: same durable contract and export classes, different image bytes.
     let edited = compile(&GRAPH_SOURCE.replace("?? \"?\"", "?? \"!\""), GRAPH_IDS);
-    assert!(
-        active_binding(&image).facts_equal(&active_binding(&edited)),
+    assert_eq!(
+        binding_facts(&image),
+        binding_facts(&edited),
         "the edit is binding-only"
     );
     match attach(scratch.store(), prepare(edited.clone())) {
@@ -1110,26 +1157,26 @@ fn a_changed_contract_is_refused_before_engine_open() {
 }
 
 #[test]
-fn adding_an_export_is_a_typed_interface_refusal() {
+fn adding_an_export_is_a_typed_export_classes_refusal() {
     let scratch = Scratch::new("iface");
     let image = compile(BASE_SOURCE, BASE_IDS);
     provision_from(scratch.store(), &image);
 
-    // A new pure export changes the exported interface, not the durable contract or ceiling.
+    // A new pure export changes the export set, not the durable contract or ceiling.
     let extended = format!("{BASE_SOURCE}\npub fn two(): int {{\n    return 2\n}}\n");
     let changed = compile(&extended, BASE_IDS);
 
     match attach(scratch.store(), prepare(changed)) {
         Err(LifecycleError::Refused(AdmissionRefusal::ContractChanged(refusal))) => {
-            assert_eq!(refusal.changed, ChangedFact::Interface);
+            assert_eq!(refusal.changed, ChangedFact::ExportClasses);
             assert_eq!(refusal.code(), Code::StoreContractChanged);
             assert_ne!(refusal.code(), Code::StoreCorruption);
         }
         Err(other) => panic!(
-            "expected an interface refusal, got code {}",
+            "expected an export-classes refusal, got code {}",
             other.code().as_str()
         ),
-        Ok(_) => panic!("an interface change must be refused, but attach succeeded"),
+        Ok(_) => panic!("an export-set change must be refused, but attach succeeded"),
     }
 }
 
@@ -1140,9 +1187,8 @@ fn changing_the_durable_contract_is_a_typed_refusal() {
     provision_from(scratch.store(), &image);
 
     // Promote the sparse `label` field to required — the same durable node (same ledger id),
-    // but a changed required flag, which is part of the durable contract. The exported
-    // interface (readValue) and the ceiling are unchanged, so only the durable contract
-    // differs.
+    // but a changed required flag, which is part of the durable contract. The export classes
+    // (readValue) and the ceiling are unchanged, so only the durable contract differs.
     let evolved_source = BASE_SOURCE.replace("    label: string\n", "    required label: string\n");
     let changed = compile(&evolved_source, BASE_IDS);
 
@@ -1286,7 +1332,7 @@ fn generation_one_refuses_active_and_rebind_before_engine_open() {
     let image = compile(BASE_SOURCE, BASE_IDS);
     let edited = compile(&BASE_SOURCE.replace("?? 0", "?? 1"), BASE_IDS);
     assert_ne!(image.image_id(), edited.image_id());
-    assert!(active_binding(&image).facts_equal(&active_binding(&edited)));
+    assert_eq!(binding_facts(&image), binding_facts(&edited));
     for presented in [&image, &edited] {
         for broken_engine in [true, false] {
             let scratch = Scratch::new("old-generation");

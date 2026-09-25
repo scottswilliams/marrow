@@ -11,7 +11,9 @@ use marrow_codes::Code;
 use marrow_lifecycle::{AdmissionRefusal, AttachOutcome, LifecycleError};
 use marrow_verify::VerifiedImage;
 
-use crate::support::ceiling::{attach_image, image, provision, source_broadened, source_read_only};
+use crate::support::ceiling::{
+    attach_image, image, provision, source_broadened, source_narrowed_writer, source_read_only,
+};
 use marrow_test_support::Scratch;
 
 /// The MUST-WIN: a store provisioned under the read-only image refuses the broadened image —
@@ -23,9 +25,9 @@ fn a_broadened_demand_is_refused_naming_the_exceeding_path() {
     let read_only = image(&source_read_only());
     let broadened = image(&source_broadened());
 
-    // The broadening changes the code and the demand, but not the durable contract or the
-    // exported interface — so the refusal is specifically an authority refusal, not a
-    // contract-changed one.
+    // The broadening changes the code, the demand and readValue's effect class, but not the
+    // durable contract or the export set. Attach judges the ceiling before the binding facts,
+    // so the refusal is specifically an authority refusal, not a contract-changed one.
     provision(scratch.store(), &read_only);
     let head_before = std::fs::read(scratch.store().join("head")).expect("read head");
 
@@ -177,18 +179,18 @@ store ^tallies[name: string]: Tally
     );
 }
 
-/// The dual: a store provisioned under the broad image *admits* the narrower read-only image —
-/// its demand is a strict subset of the accepted ceiling — as a binding-only rebind (same
-/// durable contract and interface, different code). This proves the check is a real
+/// The dual: a store provisioned under the broad image *admits* a narrower writer — its
+/// demand is a strict subset of the accepted ceiling — as a binding-only rebind (same durable
+/// contract and export classes, different code). This proves the check is a real
 /// intersection, not equality: demand ⊊ ceiling is admitted, not refused.
 #[test]
 fn a_narrowed_demand_within_the_ceiling_is_admitted() {
     let scratch = Scratch::new("narrow");
-    let read_only = image(&source_read_only());
+    let narrowed = image(&source_narrowed_writer());
     let broadened = image(&source_broadened());
 
     provision(scratch.store(), &broadened);
-    match attach_image(scratch.store(), &read_only) {
+    match attach_image(scratch.store(), &narrowed) {
         Ok(AttachOutcome::Rebound { .. }) => {}
         Ok(AttachOutcome::AlreadyActive(_)) => {
             panic!("the narrower image differs in code, so it rebinds rather than already-active")
@@ -209,17 +211,17 @@ fn a_narrowed_demand_within_the_ceiling_is_admitted() {
 #[test]
 fn a_rebind_preserves_the_stores_standing_ceiling() {
     let scratch = Scratch::new("standing");
-    let read_only = image(&source_read_only());
+    let narrowed = image(&source_narrowed_writer());
     let broadened = image(&source_broadened());
     let broad_ceiling = marrow_lifecycle::accepted_ceiling(&broadened);
     assert_ne!(
         broad_ceiling,
-        marrow_lifecycle::accepted_ceiling(&read_only),
+        marrow_lifecycle::accepted_ceiling(&narrowed),
         "the two ceilings must really differ, or preservation proves nothing",
     );
 
     provision(scratch.store(), &broadened);
-    match attach_image(scratch.store(), &read_only) {
+    match attach_image(scratch.store(), &narrowed) {
         Ok(AttachOutcome::Rebound { .. }) => {}
         Ok(AttachOutcome::AlreadyActive(_)) => panic!("the narrower image differs in code"),
         Err(other) => panic!(
@@ -233,7 +235,7 @@ fn a_rebind_preserves_the_stores_standing_ceiling() {
     )
     .expect("decode head");
     assert_eq!(
-        marrow_lifecycle::active_binding(&read_only),
+        marrow_lifecycle::active_binding(&narrowed),
         head.binding,
         "the rebind must really have rewritten the head, or nothing was preserved through it",
     );

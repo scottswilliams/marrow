@@ -11,7 +11,7 @@
 //! Decode is strict: magic, version, every fixed field, the embedded head map's bounds and
 //! bijection, the sealing digest, and no trailing bytes.
 
-use marrow_image::StoreHeadDigest;
+use marrow_image::{ExportClassesDigest, StoreHeadDigest};
 
 use crate::codec::{
     ARTIFACT_PREFIX_BYTES, FormatError, FormatField, MalformedReason, Reader, artifact_version,
@@ -66,10 +66,10 @@ pub(crate) fn file_ceiling(prefix: &[u8; ARTIFACT_PREFIX_BYTES]) -> Result<u64, 
 }
 
 /// The active binding recorded in the head: the active image's byte identity plus the
-/// binding-fact identities a binding-only rebind compares. The image id changes on any body
-/// edit; the binding facts (`durable_contract`, `interface`) are what must be exactly equal
-/// for a rebind to be legal — an equal-facts attach rebinds the active image with no user
-/// action, any delta is a typed lifecycle refusal (not corruption). The
+/// binding facts a binding-only rebind compares. The image id changes on any body edit; the
+/// binding facts (`durable_contract`, `export_classes`) must be exactly equal for a rebind
+/// to be legal. An equal-facts attach rebinds the active image with no user action; any
+/// delta is a typed lifecycle refusal (not corruption) that `marrow apply` settles. The
 /// `image_format_version` is checked during head decoding, so a store bound to an
 /// unsupported image generation cannot enter execution or a code-only rebind.
 ///
@@ -93,23 +93,12 @@ pub struct ActiveBinding {
     /// The durable-contract identity — the durable graph over ledger ids. A binding fact:
     /// a rebind requires it unchanged.
     pub durable_contract: [u8; 32],
-    /// The interface binding fact. Today this slot carries the export-*set* fingerprint
-    /// ([`marrow_image::interface_fingerprint`]): a digest over export declaration
-    /// identities, blind to signatures, so a resignatured export (changed parameters or
-    /// return type) preserves it and is *not* caught as a binding-fact delta. The
-    /// signature-sensitive verified interface identity that closes that gap is future work
-    /// and will occupy this slot under its own rules.
-    pub interface: [u8; 32],
-}
-
-impl ActiveBinding {
-    /// Whether `self` and `other` agree on every binding fact — the exact-equality test the
-    /// binding-only rebind classification performs. The image id is deliberately excluded:
-    /// a body-only edit changes it while preserving the durable contract, and that is
-    /// exactly the rebind case.
-    pub fn facts_equal(&self, other: &ActiveBinding) -> bool {
-        self.durable_contract == other.durable_contract && self.interface == other.interface
-    }
+    /// Which exports exist and whether each may write. A binding fact: any change refuses
+    /// ordinary attach, and `marrow apply` settles it, requiring acceptance by identity when
+    /// an export gains the ability to write. Signatures are a client-pin fact
+    /// ([`marrow_image::InterfaceId`]), not a store fact. On a head written by an earlier
+    /// toolchain the slot holds the v0 export-set digest until its first adoption.
+    pub export_classes: ExportClassesDigest,
 }
 
 /// The store's logical active head.
@@ -160,7 +149,7 @@ impl LogicalHead {
         out.push(self.binding.image_format_version);
         out.extend_from_slice(&self.binding.image_id);
         out.extend_from_slice(&self.binding.durable_contract);
-        out.extend_from_slice(&self.binding.interface);
+        out.extend_from_slice(self.binding.export_classes.bytes());
         put_u64(&mut out, self.commit_position);
         out.extend_from_slice(&self.data_digest);
         put_u64(&mut out, self.data_digest_position);
@@ -208,7 +197,7 @@ impl LogicalHead {
             image_format_version: reader.u8()?,
             image_id: reader.array::<32>()?,
             durable_contract: reader.array::<32>()?,
-            interface: reader.array::<32>()?,
+            export_classes: ExportClassesDigest::from_bytes(reader.array::<32>()?),
         };
         let commit_position = reader.u64()?;
         let data_digest = reader.array::<32>()?;
@@ -266,7 +255,7 @@ mod tests {
             image_format_version: marrow_image::IMAGE_FORMAT_VERSION,
             image_id: [0x11; 32],
             durable_contract: [0x22; 32],
-            interface: [0x33; 32],
+            export_classes: ExportClassesDigest::from_bytes([0x33; 32]),
         }
     }
 
@@ -355,33 +344,12 @@ mod tests {
         );
 
         // And the exact reserved bytes are zero in the encoding: after the three 32-byte
-        // binding ids (image id, durable contract, interface), the commit position (8) + data
-        // digest (32) + data-digest position (8) are all zero.
+        // binding ids (image id, durable contract, export classes), the commit position (8) +
+        // data digest (32) + data-digest position (8) are all zero.
         let bytes = head.encode();
         let reserved_start = 6 + 32 * 3; // magic(4)+ver(1)+imgfmt(1)+3×id(32)
         let reserved = &bytes[reserved_start..reserved_start + 8 + 32 + 8];
         assert!(reserved.iter().all(|&b| b == 0), "reserved slots are zero");
-    }
-
-    /// The binding-fact equality excludes the image id: a body-only edit that changes the
-    /// image id but preserves the durable contract, interface, and ceiling still compares
-    /// equal — the binding-only rebind case — while any binding-fact delta compares unequal.
-    #[test]
-    fn binding_facts_equality_ignores_the_image_id_and_catches_a_fact_delta() {
-        let a = binding();
-        let mut body_edit = a;
-        body_edit.image_id = [0x99; 32]; // a body-only edit changes only the image id.
-        assert!(
-            a.facts_equal(&body_edit),
-            "a body-only edit preserves the facts"
-        );
-
-        let mut contract_change = a;
-        contract_change.durable_contract = [0x99; 32];
-        assert!(
-            !a.facts_equal(&contract_change),
-            "a durable-contract change is a binding-fact delta",
-        );
     }
 
     /// A head whose reserved slots are forged nonzero — and validly resealed so the digest

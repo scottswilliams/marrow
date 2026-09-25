@@ -24,7 +24,7 @@ const COUNTER_IDS: &str = "marrow ids v0\n\
      end\n";
 
 /// Image A. Image B differs only in `readValue`'s fallback (`?? 0` → `?? 1`): same durable
-/// contract, interface, and ceiling, different code.
+/// contract, export classes, and ceiling, different code.
 const COUNTER_SOURCE: &str = r#"resource Counter {
     required value: int
     label: string

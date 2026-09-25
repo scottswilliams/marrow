@@ -117,7 +117,7 @@ fn main() -> ExitCode {
                  --store <dir>\n       marrow-runner import --image <path> --store <dir> \
                  --jsonl <path> --root <name> --keys <col,...>\n       marrow-runner audit \
                  --image <path> --store <dir> [--format text|jsonl]\n       marrow-runner apply \
-                 --store <dir> --old-image <image> --new-image <image> [--accept-ceiling <id>] [--format text|jsonl]\n       marrow-runner recover \
+                 --store <dir> --old-image <image> --new-image <image> [--accept-ceiling <id>] [--accept-writers <id>] [--format text|jsonl]\n       marrow-runner recover \
                  --image <path> --store <dir> [--format text|jsonl]\n       marrow-runner backup \
                  --image <path> --store <dir> --out <backup> [--format text|jsonl]\n       marrow-runner restore \
                  --from <backup> --store <dir> [--format text|jsonl]"

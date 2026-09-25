@@ -27,3 +27,5 @@ mod run_command;
 mod shared_product_cli;
 #[path = "cli/test_command.rs"]
 mod test_command;
+#[path = "cli/writer_acceptance.rs"]
+mod writer_acceptance;

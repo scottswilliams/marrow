@@ -18,7 +18,7 @@ marrow run <export> [--stdin] [--store <dir>] [--format text | jsonl] [-- <args>
 marrow test [--format text | jsonl] [--filter <substring>]
 marrow import --store <dir> --jsonl <path> --root <name> [--keys <key,...>]
 marrow doctor --store <dir> [--format text | jsonl]
-marrow apply --store <dir> --old-image <old-image> --new-image <new-image> [--accept-ceiling <id>] [--format text | jsonl]
+marrow apply --store <dir> --old-image <old-image> --new-image <new-image> [--accept-ceiling <id>] [--accept-writers <id>] [--format text | jsonl]
 marrow recover --store <dir> [--image <image>] [--format text | jsonl]
 marrow backup --store <dir> --out <backup> [--image <image>] [--format text | jsonl]
 marrow restore --from <backup> --store <dir> [--format text | jsonl]
@@ -322,9 +322,10 @@ delivered. The same usage-error rule applies to `marrow run`.
 entry per line. Each member is a scalar. Its name is either a key component of the root, named
 in `--keys`, or a field of the stored resource. The project is compiled and verified first
 and the new store is bound to it. An existing store is filled only when the
-project is its active program: a code-only edit is `store.image_not_active`
-until `marrow run --store` rebinds the store, and a changed durable contract
-is `store.contract_changed`. Like `run --store`, `import` needs the
+project is its active program: a code edit that keeps the exports and their
+effect classes is `store.image_not_active` until `marrow run --store` rebinds
+the store, and a changed durable contract, export set or effect class is
+`store.contract_changed`. Like `run --store`, `import` needs the
 companion layout. The transcript is from the quickstart's books program:
 
 ```text
@@ -348,8 +349,9 @@ convert it ([changing the program](../operations/README.md#changing-the-program)
 
 `marrow doctor --store <dir>` performs a read-only logical audit against the
 project at the working directory, which must be the store's active program.
-A code-only edit the store has not been rebound to is `store.image_not_active`;
-a changed durable contract is `store.contract_changed`. The companion runner
+A code edit that keeps the exports and their effect classes, and that the store
+has not been rebound to, is `store.image_not_active`; a changed durable
+contract, export set or effect class is `store.contract_changed`. The companion runner
 holds the owner lock through admission and inspection, then releases it before
 printing. The engine file, head, envelope and ownership marker are unchanged;
 an absent marker is not created. Refusal preserves those artifacts too.
@@ -381,8 +383,9 @@ failures retain `cli.compiler_resource_limit` and `cli.compiler_invariant`.
 ## marrow backup and restore
 
 `marrow backup --store <dir> --out <backup>` compiles the current project and
-exports its exact active store through the release-verified runner. A code-only
-edit refuses with `store.image_not_active`; backup does not rebind it.
+exports its exact active store through the release-verified runner. A code edit
+that keeps the exports and their effect classes refuses with
+`store.image_not_active`; backup does not rebind it.
 With `--image <image>`, backup uses that verified artifact without capturing or
 compiling a project. It must match the store's exact active image. This permits
 backup after editing source, using the retained installed image.
@@ -437,7 +440,19 @@ authority, apply proposes exactly the union of that demand and the standing
 ceiling. `--accept-ceiling` must name this union, which can differ from NEW's
 image ceiling. Missing required acceptance or any incorrect supplied ID returns
 `store.ceiling_unaccepted` with the old and proposed IDs and named added effects.
-Without an expansion, apply can activate immediately.
+
+Each export is a writer when its verified demand writes or erases durable data,
+and a reader otherwise. When NEW makes an OLD reader a writer, or adds a writer
+export, `--accept-writers` must name the exact export-class transition, which
+the refusal prints. Missing required acceptance or any incorrect supplied ID
+returns `store.writers_unaccepted`, naming each widened export. A writer that
+becomes a reader, or a new reader, needs no acceptance. The writers ID depends
+only on OLD's and NEW's exports and their classes, so it is the same on a
+restored rehearsal copy; it does not bind which paths a writer reaches, which
+the ceiling ID binds. Apply checks the durable graph, then OLD's exact binding,
+then the acceptances. When both are missing, the ceiling refusal also names the
+pending writers, so one refusal prints both IDs. Without either widening, apply
+can activate immediately.
 
 Apply holds one read-only store owner through exact OLD admission, logical
 inspection and metadata publication. It writes no data cells and returns no
@@ -447,16 +462,21 @@ Recovery uses the explicit image matching the Head actually present; it does not
 replay apply.
 
 JSONL output has `kind: "apply"`. Success has `outcome: "applied"`, `instance`,
-`old_image`, `new_image`, `old_ceiling` and `ceiling`. Failure has `code` and an
+`old_image`, `new_image`, `old_ceiling`, `ceiling`, `writers_delta` (the
+published export-class transition) and `widened_exports` (empty when nothing
+widened). Failure has `code` and an
 `outcome` of `refused`, `metadata_failed` or `activation_uncertain`.
 `store.apply_unsupported` adds `reason`. Ceiling
 refusal adds `old_ceiling`, proposed `ceiling` and `added_effects` containing
-`export`, `effect` and nullable `path`. Activation uncertainty retains `instance`.
+`export`, `effect` and nullable `path`. `store.writers_unaccepted`, and a ceiling
+refusal while writers are also pending, add `writers_delta` (the ID to accept)
+and `widened_exports` containing `export` and `from`, which is `"reader"` or
+`null` for a new export. Activation uncertainty retains `instance`.
 Default text output displays these same fields.
 
 Success exits `0`; companion or output-delivery failure exits `1`. Arguments
 rejected by the CLI parser exit `2`; companion validation, including a malformed
-ceiling ID, exits `1` through the CLI. A metadata failure may have changed persistent metadata.
+ceiling or writers ID, exits `1` through the CLI. A metadata failure may have changed persistent metadata.
 Failed output writes or flushes attempt a diagnostic fallback with the known
 result. A missing receipt or nonzero exit does not establish rollback or permit
 automatic replay. Logical inspection does not verify physical checksums or

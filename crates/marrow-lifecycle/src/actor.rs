@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use marrow_codes::Code;
-use marrow_image::{CeilingDescriptor, ExportDemand};
+use marrow_image::{CeilingDescriptor, ExportDemand, legacy_export_set_digest};
 use marrow_kernel::durable::{NumberedProjection, StoreProjection};
 use marrow_verify::VerifiedImage;
 
@@ -106,20 +106,39 @@ pub(crate) enum BindingStrictness {
     Exact,
 }
 
+/// How a stored binding relates to the presented image's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingMatch {
+    /// The head binds this image: every fact is equal, or the image, format and contract are
+    /// equal and the export-class slot is this image's legacy digest.
+    Exact,
+    /// The contract and export classes are equal; only the code differs.
+    CodeOnly,
+    /// The head names this image's identity but records other facts.
+    SameImageOtherFacts(ChangedFact),
+    /// A binding fact differs.
+    Changed(ChangedFact),
+}
+
 /// One image's active binding, occurrence correspondence and owned projection.
 /// Successful admission consumes them into the exact accepted numbered layout.
 pub(crate) struct ImageAdmission<'a> {
     image: &'a VerifiedImage,
     incoming: ActiveBinding,
+    /// The v0 export-set digest of the same image, the only value an earlier toolchain's
+    /// head can hold in the export-class slot for it. Recognition only; never written.
+    legacy: [u8; 32],
     nodes: Result<ProjectedNodes, HeadMapPinMismatch>,
     projection: StoreProjection,
 }
 
 impl<'a> ImageAdmission<'a> {
     pub(crate) fn derive(image: &'a VerifiedImage, projection: StoreProjection) -> Self {
+        let export_ids: Vec<_> = image.exports().iter().map(|export| export.id()).collect();
         Self {
             image,
             incoming: active_binding(image),
+            legacy: legacy_export_set_digest(&export_ids),
             nodes: derive_projection_nodes(image, &projection),
             projection,
         }
@@ -167,31 +186,57 @@ impl<'a> ImageAdmission<'a> {
         self.numbered(head).map_err(AdmissionRefusal::Pin)
     }
 
-    /// The durable contract must be unchanged; a code-only difference is admitted.
-    fn require_compatible_binding(&self, head: &LogicalHead) -> Result<(), AdmissionRefusal> {
-        if self.incoming.facts_equal(&head.binding) {
-            return Ok(());
+    /// Classify the stored binding against the presented image. This is the one comparison
+    /// of a stored binding with a presented one; both strictnesses consume its result.
+    fn binding_match(&self, stored: &ActiveBinding) -> BindingMatch {
+        let incoming = &self.incoming;
+        let same_image = stored.image_id == incoming.image_id
+            && stored.image_format_version == incoming.image_format_version;
+        let same_contract = stored.durable_contract == incoming.durable_contract;
+        let legacy_slot = stored.export_classes.bytes() == &self.legacy;
+        let changed = if !same_contract {
+            ChangedFact::DurableContract
+        } else if legacy_slot {
+            ChangedFact::LegacyBinding
+        } else {
+            ChangedFact::ExportClasses
+        };
+        if stored == incoming || (same_image && same_contract && legacy_slot) {
+            BindingMatch::Exact
+        } else if stored.image_id == incoming.image_id {
+            BindingMatch::SameImageOtherFacts(changed)
+        } else if same_contract && stored.export_classes == incoming.export_classes {
+            BindingMatch::CodeOnly
+        } else {
+            BindingMatch::Changed(changed)
         }
-        Err(AdmissionRefusal::ContractChanged(ContractChanged {
-            changed: classify_delta(&head.binding, &self.incoming),
-        }))
+    }
+
+    /// The durable contract and export classes must be unchanged; a code-only difference is
+    /// admitted.
+    fn require_compatible_binding(&self, head: &LogicalHead) -> Result<(), AdmissionRefusal> {
+        match self.binding_match(&head.binding) {
+            BindingMatch::Exact | BindingMatch::CodeOnly => Ok(()),
+            BindingMatch::SameImageOtherFacts(changed) | BindingMatch::Changed(changed) => {
+                Err(AdmissionRefusal::ContractChanged(ContractChanged {
+                    changed,
+                }))
+            }
+        }
     }
 
     /// The head must already name exactly this image with exactly its facts.
     fn require_exact_binding(&self, head: &LogicalHead) -> Result<(), AdmissionRefusal> {
-        let stored = &head.binding;
-        if self.incoming == *stored {
-            return Ok(());
+        match self.binding_match(&head.binding) {
+            BindingMatch::Exact => Ok(()),
+            BindingMatch::CodeOnly => Err(AdmissionRefusal::NotActive),
+            BindingMatch::SameImageOtherFacts(_) => Err(AdmissionRefusal::InconsistentBinding),
+            BindingMatch::Changed(changed) => {
+                Err(AdmissionRefusal::ContractChanged(ContractChanged {
+                    changed,
+                }))
+            }
         }
-        Err(if self.incoming.image_id == stored.image_id {
-            AdmissionRefusal::InconsistentBinding
-        } else if stored.facts_equal(&self.incoming) {
-            AdmissionRefusal::NotActive
-        } else {
-            AdmissionRefusal::ContractChanged(ContractChanged {
-                changed: classify_delta(stored, &self.incoming),
-            })
-        })
     }
 
     /// Reconstruct the accepted ceiling from the persisted head and intersect it with the
@@ -255,20 +300,13 @@ pub struct RebindReceipt {
 pub enum ChangedFact {
     /// The durable contract — the durable graph over ledger ids — changed (an evolution).
     DurableContract,
-    /// The exported interface changed — today the export *set* (the declaration-path
-    /// fingerprint the head pins), so an added, removed, renamed, or relocated export is
-    /// caught here while a resignatured export is not; the signature-sensitive verified
-    /// interface binding that closes that gap is future work.
-    Interface,
-}
-
-impl ChangedFact {
-    fn describe(self) -> &'static str {
-        match self {
-            ChangedFact::DurableContract => "the durable contract",
-            ChangedFact::Interface => "the exported interface",
-        }
-    }
+    /// An export was added, removed, renamed or relocated, or an export changed effect
+    /// class.
+    ExportClasses,
+    /// The store's binding was recorded by an earlier toolchain, which bound the export set
+    /// without effect classes, and the presented image is not the bound one. Deleted with
+    /// the v0 binding bridge.
+    LegacyBinding,
 }
 
 /// A binding-fact delta refused by the attempted operation. This does not establish
@@ -288,11 +326,22 @@ impl ContractChanged {
 
 impl std::fmt::Display for ContractChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let differs = match self.changed {
+            ChangedFact::DurableContract => "the durable contract",
+            ChangedFact::ExportClasses => "its exports or their effect classes",
+            ChangedFact::LegacyBinding => {
+                return write!(
+                    f,
+                    "the store's binding was recorded by an earlier Marrow toolchain and does \
+                     not record effect classes; the current binding was not changed. Adopt the \
+                     new program with `marrow apply`, naming the store's active program as OLD"
+                );
+            }
+        };
         write!(
             f,
-            "the supplied image differs in {} from the binding required by this operation; \
-             the current binding was not changed",
-            self.changed.describe(),
+            "the supplied image differs in {differs} from the binding required by this \
+             operation; the current binding was not changed",
         )
     }
 }
@@ -427,8 +476,9 @@ pub(crate) fn attach_observed(
     audit::verify_published(&opened.directory, dir, &old_record, opened.head_digest)
         .map_err(LifecycleError::Audit)?;
 
-    // Binding-only rebind: the durable contract, interface, and ceiling are unchanged and
-    // only the image code differs. Persist Pending before the head change, preserving the
+    // Binding-only rebind: the durable contract, export classes and ceiling are unchanged
+    // and only the image code differs, or the head's legacy slot is adopted for this same
+    // image. Persist Pending before the head change, preserving the
     // head map and reserved slots, and return service only after durable Active completion.
     let new_envelope = crate::envelope::StoreEnvelope {
         writer_toolchain: current_toolchain(),
@@ -457,17 +507,6 @@ pub(crate) fn attach_observed(
         attachment: Attachment::new(image, opened),
         receipt,
     })
-}
-
-/// The binding fact that differs between the store's active binding and the incoming image,
-/// checked in a fixed order (durable contract, then interface). At least one differs because
-/// the caller has established `!facts_equal`.
-fn classify_delta(stored: &ActiveBinding, incoming: &ActiveBinding) -> ChangedFact {
-    if stored.durable_contract != incoming.durable_contract {
-        ChangedFact::DurableContract
-    } else {
-        ChangedFact::Interface
-    }
 }
 
 /// The exact released toolchain version performing this write, recorded in the envelope's

@@ -5,11 +5,13 @@ an accepted program or data change atomic.
 
 ## Today
 
-An identical program opens its store. A code-only change rebinds it and leaves
-every value in place. A changed durable contract or exported interface is
-refused by ordinary attachment without mutation; the prior program remains usable.
-Explicit apply adds sparse scalar fields while preserving old values and
-addresses, with exact acceptance of any standing-ceiling expansion
+An identical program opens its store. A code change that keeps the exported
+functions and their effect classes rebinds it and leaves every value in place. A
+changed durable contract, export set or effect class is refused by ordinary
+attachment without mutation; the prior program remains usable. Explicit apply
+adds sparse scalar fields while preserving old values and addresses, with exact
+acceptance of any standing-ceiling expansion and of any export that gains the
+ability to write
 ([changing the program](../operations/README.md#changing-the-program)).
 
 Sparse-field apply retains an admitted read-only store owner, checks the exact

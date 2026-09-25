@@ -63,10 +63,12 @@ ends, its writes commit as one change. If it faults, none of them apply, and the
 report names the
 [durable outcome](language/errors-and-transactions.md#interrupted-invocations).
 
-A code change meets stored data. A change to a function body reopens an existing
-store and keeps every value in it. Ordinary attachment refuses a changed durable
-contract or exported interface. Explicit `marrow apply` can add sparse scalar
-fields to populated data while preserving existing values and representations
+A code change meets stored data. A change to a function body that keeps each
+export's effect class reopens an existing store and keeps every value in it.
+Ordinary attachment refuses a changed durable contract, exports or effect
+classes. Explicit `marrow apply` can add sparse scalar fields to populated data,
+and lets an export start writing only when the operator accepts that change by
+identity, while preserving existing values and representations
 ([changing the program](operations/README.md#changing-the-program)). Broader
 evolution of stored data is described under
 [durable programming](future/durable-programming.md).

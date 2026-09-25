@@ -1,8 +1,8 @@
 //! The effect-ceiling corpus: one durable shape and two programs over it whose only
 //! difference is the durable authority they demand.
 //!
-//! Both variants share [`IDS`], so the durable contract and the exported interface hold
-//! still while the demand grows. That is what isolates an authority refusal from a
+//! Every variant shares [`IDS`], so the durable contract and the export set hold still
+//! while the demand grows. That is what isolates an authority refusal from a
 //! contract refusal: a case that varied the ledger too would not know which of the two
 //! it had provoked.
 
@@ -39,14 +39,27 @@ pub fn source_read_only() -> String {
 }
 
 /// The same export, same signature, broadened to also mutate — it now stamps the sparse
-/// `label` of a present counter. The durable contract and interface are unchanged; only the
-/// demand grows, by a write of `^counters.label` and the presence probe the guard makes.
+/// `label` of a present counter. The durable contract and export set are unchanged; the
+/// demand grows, by a write of `^counters.label` and the presence probe the guard makes, and
+/// the export becomes a writer.
 pub fn source_broadened() -> String {
     format!(
         "{SHAPE}\npub fn readValue(n: int): int {{\n    var result = 0\n    \
          transaction {{\n        ref slot = ^counters[n] else {{ return 0 }}\n        \
          if exists(slot) {{\n            slot.label = \"seen\"\n        }}\n        \
          result = ^counters[n].value ?? 0\n    }}\n    return result\n}}\n"
+    )
+}
+
+/// The broadened export narrowed without changing its class: it still stamps `label` but no
+/// longer reads `value`. Its demand is a strict subset of [`source_broadened`]'s, and both
+/// are writers, so a store bound to either admits the other as a code-only rebind.
+pub fn source_narrowed_writer() -> String {
+    format!(
+        "{SHAPE}\npub fn readValue(n: int): int {{\n    \
+         transaction {{\n        ref slot = ^counters[n] else {{ return 0 }}\n        \
+         if exists(slot) {{\n            slot.label = \"seen\"\n        }}\n    }}\n    \
+         return 0\n}}\n"
     )
 }
 
