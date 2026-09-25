@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 
 use marrow_compile::compile;
+use marrow_runner::Id32;
 
 use crate::Command;
 use crate::command_output::{Flags, OutputFormat, unknown_option, usage};
@@ -249,6 +250,17 @@ fn parse_args(operation: Operation, rest: &[String]) -> Result<Args, ExitCode> {
         }
     }
     let store = store.ok_or_else(|| usage(command, "`--store` must name the store directory"))?;
+    for (flag, id) in [
+        ("--accept-ceiling", &ceiling),
+        ("--accept-writers", &writers),
+    ] {
+        if id.as_deref().is_some_and(|id| Id32::from_hex(id).is_none()) {
+            return Err(usage(
+                command,
+                &format!("`{flag}` must be the 64-digit lowercase hex ID a refusal printed"),
+            ));
+        }
+    }
     let action = match operation {
         Operation::Doctor => Action::Inspect,
         Operation::Recover => selected_image.map_or(Action::Inspect, Action::RecoverImage),

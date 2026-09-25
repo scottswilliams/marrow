@@ -105,6 +105,18 @@ impl CliOutcome {
         String::from_utf8_lossy(&self.output.stderr)
     }
 
+    /// This outcome, after asserting that the command succeeded; `what` names the command
+    /// in the failure message, which carries both output streams.
+    pub fn expect_success(self, what: &str) -> Self {
+        assert!(
+            self.success(),
+            "{what}: {}{}",
+            self.stdout_text(),
+            self.stderr_text()
+        );
+        self
+    }
+
     /// The nonempty standard-output lines, for a `--format jsonl` run (one typed
     /// record per line).
     pub fn jsonl_lines(&self) -> Vec<String> {
@@ -132,18 +144,41 @@ pub fn unaccepted_ceiling_id(stderr: &str) -> String {
 pub fn deployment_image(toolchain: &Path, project: &Path) -> PathBuf {
     let preview = staged_marrow_in(toolchain, project, &["image", "--out", "img"]);
     let ceiling = unaccepted_ceiling_id(&preview.stderr_text());
-    let built = staged_marrow_in(
+    staged_marrow_in(
         toolchain,
         project,
         &["image", "--out", "img", "--accept-ceiling", &ceiling],
-    );
-    assert!(
-        built.success(),
-        "image: {}{}",
-        built.stdout_text(),
-        built.stderr_text()
-    );
+    )
+    .expect_success("image");
     project.join("img/program.image")
+}
+
+/// Provision a fresh store at `store` for the deployment `image` through the staged
+/// toolchain's runner, approving the provision report, and assert that it succeeded.
+pub fn provision_with_runner(toolchain: &Path, image: &Path, store: &Path) -> Output {
+    let provision = Command::new(toolchain.join("marrow-runner"))
+        .args(["provision", "--image"])
+        .arg(image)
+        .arg("--store")
+        .arg(store)
+        .arg("--yes")
+        .output()
+        .expect("provision");
+    assert!(
+        provision.status.success(),
+        "provision: {}",
+        String::from_utf8_lossy(&provision.stderr)
+    );
+    provision
+}
+
+/// A single-module project at `dir`: the default manifest, `source` as `src/main.mw`, and
+/// the identity ledger `ids`. Returns `dir`.
+pub fn write_project(dir: &Path, source: &str, ids: &str) -> PathBuf {
+    write(&dir.join("marrow.toml"), "edition = \"2026\"\n");
+    write(&dir.join("src/main.mw"), source);
+    write(&dir.join(".marrow/ids"), ids);
+    dir.to_path_buf()
 }
 
 // ---------------------------------------------------------------------------

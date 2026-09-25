@@ -90,26 +90,10 @@ test "two is two" {
 }
 "#;
 
-use crate::support::store::provision_approved as provision;
+use crate::support::store::{export, provision_approved as provision};
 use marrow_test_support::Scratch;
 
 use marrow_test_programs::program::{compile, compile_with_tests};
-
-fn export(image: &VerifiedImage, name: &str) -> ExportId {
-    image
-        .exports()
-        .iter()
-        .find(|export| {
-            image
-                .function(export.function())
-                .expect("verified function")
-                .body()
-                .name()
-                == name
-        })
-        .unwrap_or_else(|| panic!("export {name}"))
-        .id()
-}
 
 fn memory(image: &VerifiedImage) -> MemoryAttachment {
     match mint_ephemeral(prepare(image.clone())).into_mint() {

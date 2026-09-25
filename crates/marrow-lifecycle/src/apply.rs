@@ -8,8 +8,8 @@ use std::path::Path;
 use marrow_codes::Code;
 use marrow_image::{
     CeilingDescriptor, CeilingId, ClassDeltaId, DurableContractView, DurableMemberView,
-    DurableMemberViewKind, DurableMemberViews, EffectClass, ExportClassesDigest, ExportDemand,
-    ImageId, LedgerIdBytes, ValueShapeComparison, ValueShapeView,
+    DurableMemberViewKind, DurableMemberViews, EffectClass, ExportDemand, ImageId, LedgerIdBytes,
+    ValueShapeComparison, ValueShapeView,
 };
 use marrow_kernel::durable::NativeOpenAccess;
 use marrow_verify::VerifiedImage;
@@ -80,8 +80,8 @@ impl std::fmt::Display for PendingWriters {
         if self.widened.is_empty() {
             return write!(
                 f,
-                "the supplied --accept-writers id does not name this change's export-class \
-                 transition {}",
+                "pass --accept-writers {} or omit it: the supplied ID does not name this \
+                 change's export-class transition",
                 self.proposed.to_hex()
             );
         }
@@ -304,13 +304,19 @@ pub(crate) fn apply_observed(
         Err(Refusal::Exhausted) => return Err(ApplyError::ComparisonExhausted),
     }
     let admission = ImageAdmission::derive(&old, old_projection);
+    let old_binding = *admission.incoming();
     let names = admission.audit_names();
     let opened = open_admitted(dir, NativeOpenAccess::ReadOnly, seam, |head| {
         admission.admit(head, BindingStrictness::Exact)
     })
     .map_err(|error| audit_failure(audit::open_error(error)))?;
 
-    let writers = settle_writers(&old, &new, accepted_writers);
+    let new_admission = ImageAdmission::derive(&new, new_projection);
+    let delta = ClassDeltaId::between(
+        old_binding.export_classes,
+        new_admission.incoming().export_classes,
+    );
+    let writers = settle_writers(&old, &new, delta, accepted_writers);
     let demand = new.demand_union();
     let AcceptedCeiling {
         old: old_ceiling,
@@ -327,7 +333,6 @@ pub(crate) fn apply_observed(
         delta: writers_delta,
         widened,
     } = writers.map_err(ApplyError::WritersUnaccepted)?;
-    let new_admission = ImageAdmission::derive(&new, new_projection);
     let next_head = extend_head(&opened.head, *new_admission.incoming(), &new, payload)?;
     // Consume NEW's one projection through the same exact Head/layout validator
     // used by normal opening, without opening another engine or constructing service.
@@ -376,24 +381,19 @@ struct AcceptedWriters {
     widened: Vec<WidenedExport>,
 }
 
-/// Settle the export-class transition from OLD to NEW. A transition that lets no export
-/// write that could not before needs no acceptance; otherwise the owner must pass its exact
-/// identity. A supplied identity that is not this transition's refuses even when nothing
+/// Settle the export-class transition `delta` from OLD to NEW, the transition between the
+/// two images' bound export-class digests. A transition that lets no export write that
+/// could not before needs no acceptance; otherwise the owner must pass its exact identity. A supplied identity that is not this transition's refuses even when nothing
 /// widened, like a mismatched ceiling identity. OLD is the exactly admitted active image, so
-/// its classes are known even when the head still holds an earlier toolchain's slot.
+/// its classes are known even when the head binds its exports without effect classes.
 fn settle_writers(
     old: &VerifiedImage,
     new: &VerifiedImage,
+    delta: ClassDeltaId,
     accepted: Option<ClassDeltaId>,
 ) -> Result<AcceptedWriters, PendingWriters> {
-    let old_classes = export_classes(old);
-    let new_classes = export_classes(new);
-    let delta = ClassDeltaId::between(
-        ExportClassesDigest::of(&old_classes),
-        ExportClassesDigest::of(&new_classes),
-    );
-    let old_classes: BTreeMap<_, _> = old_classes.into_iter().collect();
-    let mut widened: Vec<WidenedExport> = new_classes
+    let old_classes: BTreeMap<_, _> = export_classes(old).into_iter().collect();
+    let mut widened: Vec<WidenedExport> = export_classes(new)
         .iter()
         .filter(|(_, class)| *class == EffectClass::Writer)
         .filter_map(|(id, _)| {

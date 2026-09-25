@@ -96,8 +96,9 @@ pub struct ActiveBinding {
     /// Which exports exist and whether each may write. A binding fact: any change refuses
     /// ordinary attach, and `marrow apply` settles it, requiring acceptance by identity when
     /// an export gains the ability to write. Signatures are a client-pin fact
-    /// ([`marrow_image::InterfaceId`]), not a store fact. On a head written by an earlier
-    /// toolchain the slot holds the v0 export-set digest until its first adoption.
+    /// ([`marrow_image::InterfaceId`]), not a store fact. A head an earlier toolchain wrote
+    /// binds the exports without effect classes here, the v0 export-set digest, until its
+    /// first adoption.
     pub export_classes: ExportClassesDigest,
 }
 

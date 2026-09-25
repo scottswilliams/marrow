@@ -482,9 +482,6 @@ impl SealedExport {
     pub fn function(&self) -> FunctionIndex {
         FunctionIndex(self.func)
     }
-    pub fn is_mutating(&self) -> bool {
-        self.mutating
-    }
 
     /// The export's effect class, the fact a store binds: a writer when its verified demand
     /// contains a write or an erase. The VM chooses a read or a transaction session from the

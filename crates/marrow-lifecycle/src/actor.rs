@@ -97,9 +97,9 @@ impl std::error::Error for AdmissionRefusal {}
 /// How strictly the persisted head must already bind the presented image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BindingStrictness {
-    /// The durable contract must match; a code-only difference is admitted and the caller
-    /// rebinds. The ceiling is judged first, so an over-demanding image is refused on
-    /// authority even when its contract also changed.
+    /// The durable contract and the export classes must match; a code-only difference is
+    /// admitted and the caller rebinds. The ceiling is judged first, so an over-demanding
+    /// image is refused on authority even when its contract also changed.
     Compatible,
     /// The head must already bind exactly this image. The binding is judged first, so a
     /// stale or foreign image is named as such before its demand is measured.
@@ -110,7 +110,8 @@ pub(crate) enum BindingStrictness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindingMatch {
     /// The head binds this image: every fact is equal, or the image, format and contract are
-    /// equal and the export-class slot is this image's legacy digest.
+    /// equal and the slot binds this image's exports without effect classes (the legacy
+    /// digest).
     Exact,
     /// The contract and export classes are equal; only the code differs.
     CodeOnly,
@@ -125,8 +126,9 @@ enum BindingMatch {
 pub(crate) struct ImageAdmission<'a> {
     image: &'a VerifiedImage,
     incoming: ActiveBinding,
-    /// The v0 export-set digest of the same image, the only value an earlier toolchain's
-    /// head can hold in the export-class slot for it. Recognition only; never written.
+    /// The v0 export-set digest of the same image, binding its exports without effect
+    /// classes: the only value an earlier toolchain's head can hold in the export-class slot
+    /// for it. Recognition only; never written.
     legacy: [u8; 32],
     nodes: Result<ProjectedNodes, HeadMapPinMismatch>,
     projection: StoreProjection,
@@ -332,9 +334,9 @@ impl std::fmt::Display for ContractChanged {
             ChangedFact::LegacyBinding => {
                 return write!(
                     f,
-                    "the store's binding was recorded by an earlier Marrow toolchain and does \
-                     not record effect classes; the current binding was not changed. Adopt the \
-                     new program with `marrow apply`, naming the store's active program as OLD"
+                    "an earlier Marrow toolchain recorded the store's binding without effect \
+                     classes; the current binding was not changed. Adopt the new program with \
+                     `marrow apply`, naming the store's active program as OLD"
                 );
             }
         };
@@ -477,8 +479,8 @@ pub(crate) fn attach_observed(
         .map_err(LifecycleError::Audit)?;
 
     // Binding-only rebind: the durable contract, export classes and ceiling are unchanged
-    // and only the image code differs, or the head's legacy slot is adopted for this same
-    // image. Persist Pending before the head change, preserving the
+    // and only the image code differs, or a slot binding this same image's exports without
+    // effect classes is adopted. Persist Pending before the head change, preserving the
     // head map and reserved slots, and return service only after durable Active completion.
     let new_envelope = crate::envelope::StoreEnvelope {
         writer_toolchain: current_toolchain(),

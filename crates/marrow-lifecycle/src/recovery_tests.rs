@@ -532,6 +532,48 @@ fn interrupted_rebind_adopts_actual_head_and_preserves_populated_data() {
     }
 }
 
+/// An attach adopting a head that binds its exports without effect classes, cut before and
+/// after the head is replaced, recovers with the bound image either way: the prior head is
+/// exact-admissible through the legacy digest and the adopted head exactly, and recovery
+/// keeps whichever reached the disk.
+#[test]
+fn an_interrupted_adoption_of_a_v0_head_recovers_the_actual_head() {
+    let image = marrow_verify::verify(&compile_bytes(SOURCE)).expect("verify");
+    let ids: Vec<_> = image.exports().iter().map(|export| export.id()).collect();
+    let legacy = crate::ActiveBinding {
+        export_classes: marrow_image::ExportClassesDigest::from_bytes(
+            marrow_image::legacy_export_set_digest(&ids),
+        ),
+        ..active_binding(&image)
+    };
+    for (point, actual) in [
+        (Step::RebindPending, legacy),
+        (Step::RebindHead, active_binding(&image)),
+    ] {
+        let scratch = Scratch::new("recovery");
+        let instance = StoreInstanceId::draw().expect("instance");
+        let mut req = request(&image, instance);
+        req.head.binding = legacy;
+        provision(scratch.store(), req).expect("provision");
+        let binding = |store: &Path| {
+            LogicalHead::decode(&std::fs::read(store.join(crate::HEAD_FILE)).expect("head"))
+                .expect("decode head")
+                .binding
+        };
+        match attach_observed(scratch.store(), prepare(image.clone()), cut(point)) {
+            Err(crate::LifecycleError::Metadata(_)) => {}
+            Err(error) => panic!("{point:?}: wrong failure {error:?}"),
+            Ok(_) => panic!("{point:?}: a failed barrier must not return an attachment"),
+        }
+        assert_eq!(binding(scratch.store()), actual, "{point:?}");
+        let recovered = recover(scratch.store(), prepare(image.clone()))
+            .unwrap_or_else(|error| panic!("{point:?}: {:?}", error.fault));
+        assert_eq!(recovered.image_id, image.image_id());
+        assert_eq!(recovered.instance, instance);
+        assert_eq!(binding(scratch.store()), actual, "{point:?}");
+    }
+}
+
 /// One interrupted-rebind prefix: recovery adopts whichever head actually reached the
 /// disk and the populated data survives either way.
 fn an_interrupted_rebind_adopts_the_actual_head(

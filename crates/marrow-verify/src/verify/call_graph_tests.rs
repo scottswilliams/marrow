@@ -246,7 +246,7 @@ fn the_diamond_export_carries_the_closure(
     );
     assert_eq!(export.demand_id(), expected.demand_set_id());
     assert_eq!(export.reachable_sites(), &[SiteId::from_index(0)]);
-    assert!(!export.is_mutating());
+    assert_eq!(export.effect_class(), crate::EffectClass::Reader);
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn function_and_selected_demands_preserve_driver_semantics() {
     );
     assert_eq!(export.demand_id(), expected_id);
     assert_eq!(export.reachable_sites(), &[SiteId::from_index(0)]);
-    assert!(!export.is_mutating());
+    assert_eq!(export.effect_class(), crate::EffectClass::Reader);
     let test = &verified.test_entries()[0];
     assert_eq!(test.func(), FunctionIndex::new(4));
     assert_eq!(test.name(), "f4");
@@ -443,7 +443,7 @@ fn the_two_root_entry_points_carry_their_own_demands(
     );
     assert_eq!(export.demand_id(), a.demand_set_id());
     assert_eq!(export.reachable_sites(), &[SiteId::from_index(0)]);
-    assert!(!export.is_mutating());
+    assert_eq!(export.effect_class(), crate::EffectClass::Reader);
     let test = &verified.test_entries()[0];
     assert_eq!(test.func(), FunctionIndex::new(0));
     assert_eq!(test.name(), "f0");

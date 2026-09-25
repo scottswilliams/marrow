@@ -471,12 +471,16 @@ refusal adds `old_ceiling`, proposed `ceiling` and `added_effects` containing
 `export`, `effect` and nullable `path`. `store.writers_unaccepted`, and a ceiling
 refusal while writers are also pending, add `writers_delta` (the ID to accept)
 and `widened_exports` containing `export` and `from`, which is `"reader"` or
-`null` for a new export. Activation uncertainty retains `instance`.
+`null` for a new export. Each `export`, here and in `added_effects`, is the
+exported function's name without its module path, so exports of the same name
+in two modules are listed under one name; the ID still binds each exactly.
+`widened_exports` is sorted by name. Activation uncertainty retains `instance`.
 Default text output displays these same fields.
 
 Success exits `0`; companion or output-delivery failure exits `1`. Arguments
-rejected by the CLI parser exit `2`; companion validation, including a malformed
-ceiling or writers ID, exits `1` through the CLI. A metadata failure may have changed persistent metadata.
+rejected by the CLI parser, including a ceiling or writers ID that is not 64
+lowercase hex digits, exit `2`; companion validation exits `1` through the CLI.
+A metadata failure may have changed persistent metadata.
 Failed output writes or flushes attempt a diagnostic fallback with the known
 result. A missing receipt or nonzero exit does not establish rollback or permit
 automatic replay. Logical inspection does not verify physical checksums or

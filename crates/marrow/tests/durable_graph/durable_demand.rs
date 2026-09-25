@@ -11,7 +11,7 @@
 use crate::common::Project;
 use marrow_kernel::durable::DemandCoverage;
 use marrow_verify::{
-    DemandSetId, DemandView, ImageId, OperationClass, SealedExport, VerifiedImage,
+    DemandSetId, DemandView, EffectClass, ImageId, OperationClass, SealedExport, VerifiedImage,
 };
 
 const IDS: &str = "marrow ids v0\n\
@@ -115,7 +115,7 @@ fn each_export_demand_is_reconstructed_from_its_closure() {
     );
     assert!(demand_of(&image, read).reads());
     assert!(!demand_of(&image, read).writes());
-    assert!(!read.is_mutating());
+    assert_eq!(read.effect_class(), EffectClass::Reader);
 
     // `bump` proves the entry present, then reads and writes the `value` field.
     let bump = export_named(&image, "bump");
@@ -131,7 +131,7 @@ fn each_export_demand_is_reconstructed_from_its_closure() {
     );
     assert!(demand_of(&image, bump).reads());
     assert!(demand_of(&image, bump).writes());
-    assert!(bump.is_mutating());
+    assert_eq!(bump.effect_class(), EffectClass::Writer);
 
     // The two exports demand differently, so their demand ids differ, and neither
     // equals the other's export id.
@@ -187,7 +187,7 @@ fn a_family_populated_probe_demands_presence_on_the_family_node() {
     );
     assert!(demand_of(&image, any).reads());
     assert!(!demand_of(&image, any).writes());
-    assert!(!any.is_mutating());
+    assert_eq!(any.effect_class(), EffectClass::Reader);
 }
 
 #[test]

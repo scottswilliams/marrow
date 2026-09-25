@@ -2,8 +2,9 @@
 //!
 //! Envelopes, logical heads, the export-class binding and its transitions, entry content
 //! and complete backup framing have distinct typed 32-byte domain-separated SHA-256 (the
-//! identity rule): `SHA-256( kind ‖ u64_be(len(payload)) ‖ payload )`, minted through the shared [`frame_id`](crate::demand::frame_id) framing so
-//! the same payload frames to distinct digests under distinct kinds. The mint lives here,
+//! identity rule): `SHA-256( kind ‖ u64_be(len(payload)) ‖ payload )`, minted through the
+//! shared [`frame_id`](crate::demand::frame_id) framing so the same payload frames to
+//! distinct digests under distinct kinds. The mint lives here,
 //! beside every other image identity, because `sha2` is this crate's only dependency and
 //! the store owner (`marrow-lifecycle`) composes these into its envelope and head without
 //! taking a hash dependency of its own.
@@ -71,8 +72,8 @@ impl EffectClass {
     }
 }
 
-/// The v0 export-set digest over `export_ids`: the bytes a head written by an earlier
-/// toolchain carries in its export-class slot. Recognition only: its one caller is
+/// The v0 export-set digest over `export_ids`, binding the exports without effect classes:
+/// the bytes a head written by an earlier toolchain carries in its export-class slot. Recognition only: its one caller is
 /// lifecycle admission, which compares a stored slot with the presented image's legacy
 /// digest and never writes this value into a head. It is deleted, with every consumer the
 /// assertion below names, when the image format version changes.
@@ -90,8 +91,14 @@ pub fn legacy_export_set_digest(export_ids: &[ExportId]) -> [u8; 32] {
 const _: () = assert!(
     crate::IMAGE_FORMAT_VERSION == 0x01,
     "delete the v0 binding bridge: legacy_export_set_digest, LEGACY_EXPORT_SET_KIND, \
-     ImageAdmission::legacy, BindingMatch's legacy arms, ChangedFact::LegacyBinding, the \
-     v0-bound lifecycle tests and the v0 known answer"
+     ImageAdmission::legacy, BindingMatch's legacy arms, ChangedFact::LegacyBinding and its \
+     rendering, the marrow-lifecycle admission::effect_class::v0_binding tests, the \
+     recovery test an_interrupted_adoption_of_a_v0_head_recovers_the_actual_head, the v0 \
+     known answer, and every prose site: the ActiveBinding::export_classes doc, the \
+     BindingMatch::Exact and ImageAdmission::legacy docs, the attach_observed rebind \
+     comment, the settle_writers doc, docs/compatibility.md and docs/operations/README.md. \
+     Done when `rg 'without (their )?effect classes|legacy_export_set_digest' crates docs` \
+     finds nothing"
 );
 
 /// Render 32 identity bytes as their 64-character lowercase hex spelling, for diagnostics
@@ -170,9 +177,9 @@ store_digest! {
 
 impl ExportClassesDigest {
     /// The binding over `classes`. The pairs are sorted by the whole `(id, class)` tuple, so
-    /// the digest does not depend on input order even when an id repeats; like the
-    /// export-set digest it replaced, it does not deduplicate. The count fits its `u32`: a
-    /// verified image has at most `MAX_EXPORTS` exports.
+    /// the digest does not depend on input order even when an id repeats; repeated pairs
+    /// are not deduplicated. The count fits its `u32`: a verified image has at most
+    /// `MAX_EXPORTS` exports.
     pub fn of(classes: &[(ExportId, EffectClass)]) -> Self {
         let mut sorted = classes.to_vec();
         sorted.sort_unstable();

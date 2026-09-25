@@ -12,7 +12,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use crate::common::{MARROW_BIN, stage_toolchain, staged_marrow_in, unaccepted_ceiling_id, write};
+use crate::common::{
+    MARROW_BIN, provision_with_runner, stage_toolchain, staged_marrow_in, unaccepted_ceiling_id,
+    write,
+};
 use marrow_test_support::{Scratch, store_files};
 
 const SOURCE: &str = r#"resource Counter {
@@ -248,19 +251,11 @@ pub fn oldValue(): int { return ^counters[0].value ?? -1 }
         .to_hex();
     let store = temp.path().join("store");
     let store_arg = store.to_str().expect("store path");
-    let provision = record(
+    record(
         temp.path(),
         "provision",
-        Command::new(toolchain.join("marrow-runner"))
-            .args(["provision", "--image"])
-            .arg(&old_image)
-            .arg("--store")
-            .arg(&store)
-            .arg("--yes")
-            .output()
-            .expect("provision"),
+        provision_with_runner(toolchain, &old_image, &store),
     );
-    assert!(provision.status.success(), "{}", text(&provision.stderr));
     run_ok(
         cx,
         "seed",
@@ -661,15 +656,7 @@ fn backup_restores_absent_ancestor_descendants_without_a_project(toolchain: &Pat
     );
     let image = project.join("deployment/program.image");
     let store = temp.path().join("source");
-    let provision = Command::new(toolchain.join("marrow-runner"))
-        .args(["provision", "--image"])
-        .arg(&image)
-        .arg("--store")
-        .arg(&store)
-        .arg("--yes")
-        .output()
-        .expect("provision");
-    assert!(provision.status.success(), "{}", text(&provision.stderr));
+    provision_with_runner(toolchain, &image, &store);
     run(
         &project,
         &["run", "main.seed", "--store", store.to_str().unwrap()],

@@ -14,7 +14,7 @@ use marrow_lifecycle::{
     ProvisionReport, ProvisionRequest, Provisioned, StoreEnvelope, StoreInstanceId,
     accepted_ceiling, active_binding, attach, head_map, prepare, provision, provision_image,
 };
-use marrow_verify::VerifiedImage;
+use marrow_verify::{ExportId, VerifiedImage};
 
 /// A fresh envelope for a store this suite is about to publish.
 pub fn envelope(instance: StoreInstanceId) -> StoreEnvelope {
@@ -84,6 +84,23 @@ pub fn try_provision_approved(
 /// [`try_provision_approved`] where the publication is expected to succeed.
 pub fn provision_approved(dir: &Path, image: &VerifiedImage) {
     try_provision_approved(dir, image).expect("provision");
+}
+
+/// The identity of `image`'s export whose function is named `name`.
+pub fn export(image: &VerifiedImage, name: &str) -> ExportId {
+    image
+        .exports()
+        .iter()
+        .find(|export| {
+            image
+                .function(export.function())
+                .expect("verified function")
+                .body()
+                .name()
+                == name
+        })
+        .unwrap_or_else(|| panic!("export {name}"))
+        .id()
 }
 
 pub fn attach_image(dir: &Path, image: &VerifiedImage) -> Result<AttachOutcome, LifecycleError> {

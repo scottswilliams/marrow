@@ -186,22 +186,23 @@ result with that binding:
 - An identical program opens an active store without changing its program binding.
 - A program whose code changed, and whose resources, store roots, indexes,
   exported functions and their effect classes are unchanged, rebinds the store
-  to the new code. Every
-  stored value stays in place, and the next run uses the new code. The transition
-  first checks logical contents read-only, then prepares writable service under
-  the same owner lock. An inconsistent store is refused before preparation.
-  Preparation errors stop before binding metadata changes; physical recovery
-  may already have changed engine bookkeeping and the owner marker. The transition records the exact
-  old and new heads before replacing the head; activation is confirmed only
-  after the metadata barriers and final Head/envelope verification.
+  to the new code. Every stored value stays in place, and the next run uses the
+  new code. The transition first checks logical contents read-only, then
+  prepares writable service under the same owner lock. An inconsistent store is
+  refused before preparation. Preparation errors stop before binding metadata
+  changes; physical recovery may already have changed engine bookkeeping and
+  the owner marker. The transition records the exact old and new heads before
+  replacing the head; activation is confirmed only after the metadata barriers
+  and final Head/envelope verification.
 - A program whose durable contract changed, which adds, removes, renames or
-  moves an exported function, or whose exported function changed effect class is
-  `store.contract_changed`, decided before engine opening even if that engine
-  would fail to open. An exported function is a *writer* when its verified
-  demand writes or erases durable data, directly or through a function it calls,
-  and a *reader* otherwise. So an edit that lets a reader write, or a writer stop
-  writing, refuses here and goes through `marrow apply`. The prior program remains the accepted binding.
-  The refusal preserves the owner marker as well as the binding and engine.
+  moves an exported function, or one of whose exported functions changed effect
+  class is `store.contract_changed`, decided before engine opening even if that
+  engine would fail to open. An exported function is a *writer* when its
+  verified demand writes or erases durable data, directly or through a function
+  it calls, and a *reader* otherwise. So an edit that lets a reader write, or a
+  writer stop writing, refuses here and goes through `marrow apply`. The prior
+  program remains the accepted binding. The refusal preserves the owner marker
+  as well as the binding and engine.
 - A program whose durable demand exceeds the current standing ceiling is
   `store.demand_exceeds_ceiling`. The refusal names the export,
   the path, and the access. The store is untouched.
@@ -279,11 +280,11 @@ these checks do not establish its historical authorship.
 
 A store bound by an earlier Marrow toolchain records its exported functions
 without their effect classes. Such a store adopts the current binding on its
-first rebind: `run --store` with the unchanged program records the classes of the
-program it already runs, and `marrow apply` records NEW's, requiring writer
-acceptance exactly as above because OLD is the admitted active program. Until
-then, any code edit is `store.contract_changed` on every path, with a message
-naming `marrow apply`; pass the store's active program as OLD.
+first `run --store` of the unchanged program, which records the classes of the
+program it already runs, or its first `marrow apply`, which records NEW's,
+requiring writer acceptance exactly as above because OLD is the admitted active
+program. Until then, any code edit is `store.contract_changed` on every path,
+with a message naming `marrow apply`; pass the store's active program as OLD.
 
 `marrow import` into an existing store never rebinds. It fills the store only
 when the compiled program is exactly the active binding; a code edit that keeps

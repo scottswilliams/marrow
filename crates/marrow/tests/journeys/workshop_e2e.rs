@@ -19,7 +19,7 @@
 //! production entry point, which the durable model forbids.
 
 use marrow_image::CeilingDescriptor;
-use marrow_verify::{SealedExport, VerifiedImage};
+use marrow_verify::{EffectClass, SealedExport, VerifiedImage};
 use marrow_vm::Value;
 
 use crate::common::{Project, conformance_dir};
@@ -164,7 +164,11 @@ fn verified_demand_distinguishes_readers_from_mutators() {
         .function(add.function())
         .expect("verified function")
         .demand();
-    assert!(add.is_mutating(), "add mutates durable state");
+    assert_eq!(
+        add.effect_class(),
+        EffectClass::Writer,
+        "add mutates durable state"
+    );
     assert!(add_demand.writes(), "add demands writes");
 
     let name = export_named(&image, "assetName");
@@ -172,7 +176,11 @@ fn verified_demand_distinguishes_readers_from_mutators() {
         .function(name.function())
         .expect("verified function")
         .demand();
-    assert!(!name.is_mutating(), "assetName is read-only");
+    assert_eq!(
+        name.effect_class(),
+        EffectClass::Reader,
+        "assetName is read-only"
+    );
     assert!(name_demand.reads(), "assetName demands a read");
     assert!(!name_demand.writes(), "assetName demands no write");
 
@@ -181,7 +189,11 @@ fn verified_demand_distinguishes_readers_from_mutators() {
         .function(count.function())
         .expect("verified function")
         .demand();
-    assert!(!count.is_mutating(), "catalogued is read-only");
+    assert_eq!(
+        count.effect_class(),
+        EffectClass::Reader,
+        "catalogued is read-only"
+    );
     assert!(count_demand.reads(), "catalogued demands traversal reads");
     assert!(!count_demand.writes(), "catalogued demands no write");
 

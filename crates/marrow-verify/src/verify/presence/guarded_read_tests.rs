@@ -330,7 +330,7 @@ fn a_guarded_key_pair_verifies_and_an_unguarded_one_is_refused() {
     let export = &verified.exports()[0];
     assert_eq!(export.id(), ExportId::of_local("", "inspect"));
     assert_eq!(export.function().index(), 0);
-    assert!(!export.is_mutating());
+    assert_eq!(export.effect_class(), crate::EffectClass::Reader);
     assert_eq!(
         export.reachable_sites(),
         &[SiteId::from_index(0), SiteId::from_index(1)]

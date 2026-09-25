@@ -5,9 +5,12 @@
 //! was. `marrow apply` names the widened export and the acceptance id, and publishes the
 //! edit only when that id is passed back. The edited program then runs against the store.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::{CliOutcome, deployment_image, stage_toolchain, staged_marrow_in, write};
+use crate::common::{
+    deployment_image, marrow_in, provision_with_runner, stage_toolchain, staged_marrow_in,
+    write_project,
+};
 use marrow_test_support::{Scratch, store_files};
 
 const DECLARATIONS: &str = r#"resource Book {
@@ -73,57 +76,35 @@ const IDS: &str = "marrow ids v0\n\
      high-water 0\n\
      end\n";
 
-/// A project at `dir` holding the declarations plus `title` under the fixed ledger.
-fn project(dir: &Path, title: &str) -> PathBuf {
-    write(&dir.join("marrow.toml"), "edition = \"2026\"\n");
-    write(&dir.join("src/main.mw"), format!("{DECLARATIONS}{title}"));
-    write(&dir.join(".marrow/ids"), IDS);
-    dir.to_path_buf()
-}
-
-fn ok(outcome: CliOutcome, what: &str) -> CliOutcome {
-    assert!(
-        outcome.success(),
-        "{what}: {}{}",
-        outcome.stdout_text(),
-        outcome.stderr_text()
-    );
-    outcome
-}
-
 #[test]
 fn a_reader_that_gains_a_write_needs_an_accepted_apply() {
     let toolchain = stage_toolchain();
     let toolchain = toolchain.path();
     let temp = Scratch::new("writer-acceptance");
-    let old = project(&temp.path().join("old"), TITLE_READS);
-    let new = project(&temp.path().join("new"), TITLE_WRITES);
+    let old = write_project(
+        &temp.path().join("old"),
+        &format!("{DECLARATIONS}{TITLE_READS}"),
+        IDS,
+    );
+    let new = write_project(
+        &temp.path().join("new"),
+        &format!("{DECLARATIONS}{TITLE_WRITES}"),
+        IDS,
+    );
     let store = temp.path().join("store");
     let store_arg = store.to_str().expect("store path");
 
     let old_image = deployment_image(toolchain, &old);
     let new_image = deployment_image(toolchain, &new);
-    let provision = std::process::Command::new(toolchain.join("marrow-runner"))
-        .args(["provision", "--image"])
-        .arg(&old_image)
-        .arg("--store")
-        .arg(&store)
-        .arg("--yes")
-        .output()
-        .expect("provision");
-    assert!(
-        provision.status.success(),
-        "{}",
-        String::from_utf8_lossy(&provision.stderr)
-    );
+    provision_with_runner(toolchain, &old_image, &store);
     let run = |project: &Path, args: &[&str]| {
         let mut argv = vec!["run", args[0], "--store", store_arg, "--"];
         argv.extend_from_slice(&args[1..]);
         staged_marrow_in(toolchain, project, &argv)
     };
-    ok(run(&old, &["main.shelve", "1", "Dune"]), "shelve");
-    ok(run(&old, &["main.lend", "1"]), "lend");
-    let read = ok(run(&old, &["main.title", "1"]), "title");
+    run(&old, &["main.shelve", "1", "Dune"]).expect_success("shelve");
+    run(&old, &["main.lend", "1"]).expect_success("lend");
+    let read = run(&old, &["main.title", "1"]).expect_success("title");
     assert_eq!(read.stdout_text(), "Dune\n");
     let before = store_files(&store);
 
@@ -182,11 +163,50 @@ fn a_reader_that_gains_a_write_needs_an_accepted_apply() {
     );
 
     // Passing the printed id publishes the edit, and the edited program runs.
-    let applied = ok(apply(&["--accept-writers", &accept]), "accepted apply");
+    let applied = apply(&["--accept-writers", &accept]).expect_success("accepted apply");
     let receipt: serde_json::Value =
         serde_json::from_str(&applied.stdout_text()).expect("apply receipt");
     assert_eq!(receipt["outcome"], "applied");
     assert_eq!(receipt["writers_delta"], accept.as_str());
-    let read = ok(run(&new, &["main.title", "1"]), "title");
+    let read = run(&new, &["main.title", "1"]).expect_success("title");
     assert_eq!(read.stdout_text(), "Dune\n");
+}
+
+/// An acceptance ID that is not 64 lowercase hex digits is a usage error naming its flag,
+/// decided before any artifact or store is read.
+#[test]
+fn a_malformed_acceptance_id_is_a_usage_error_naming_its_flag() {
+    let temp = Scratch::new("writer-acceptance-usage");
+    let upper = "A".repeat(64);
+    let short = "a".repeat(63);
+    let long = "a".repeat(65);
+    let non_hex = "g".repeat(64);
+    for flag in ["--accept-ceiling", "--accept-writers"] {
+        for id in [upper.as_str(), &short, &long, &non_hex, ""] {
+            let refused = marrow_in(
+                temp.path(),
+                &[
+                    "apply",
+                    "--store",
+                    "store",
+                    "--old-image",
+                    "old.image",
+                    "--new-image",
+                    "new.image",
+                    flag,
+                    id,
+                ],
+            );
+            let stderr = refused.stderr_text();
+            assert_eq!(refused.code(), Some(2), "{flag} {id:?}: {stderr}");
+            assert!(
+                stderr.starts_with(&format!("`{flag}` must be")),
+                "{flag} {id:?}: {stderr}"
+            );
+        }
+    }
+    assert!(
+        !temp.path().join("store").exists(),
+        "a usage error touches no store"
+    );
 }

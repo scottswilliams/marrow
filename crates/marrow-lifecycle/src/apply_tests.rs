@@ -60,6 +60,81 @@ fn a_corrupt_accepted_ceiling_is_refused_as_corruption_before_the_engine_opens()
     );
 }
 
+/// The exact text of each writer-acceptance refusal: the widened entries in their given
+/// order joined by `; `, the mismatch form when nothing widened, the ceiling refusal that
+/// also names pending writers, and the refusal on a store bound without effect classes.
+#[test]
+fn writer_refusals_render_exactly() {
+    use super::{PendingWriters, WidenedExport, WidenedFrom};
+    use crate::{ChangedFact, ContractChanged};
+    use marrow_image::{CeilingId, ClassDeltaId};
+
+    let proposed = ClassDeltaId::from_bytes([0xab; 32]);
+    let hex = proposed.to_hex();
+    let widened = |export: &str, from| WidenedExport {
+        export: export.to_string(),
+        from,
+    };
+    let two = PendingWriters {
+        proposed,
+        widened: vec![
+            widened("purge", WidenedFrom::New),
+            widened("title", WidenedFrom::Reader),
+        ],
+    };
+    assert_eq!(
+        ApplyError::WritersUnaccepted(two.clone()).to_string(),
+        format!(
+            "accept the new writing exports with --accept-writers {hex}: purge: new → writer; \
+             title: reader → writer"
+        )
+    );
+    let mismatch = PendingWriters {
+        proposed,
+        widened: Vec::new(),
+    };
+    let mismatch_text = format!(
+        "pass --accept-writers {hex} or omit it: the supplied ID does not name this change's \
+         export-class transition"
+    );
+    assert_eq!(
+        ApplyError::WritersUnaccepted(mismatch.clone()).to_string(),
+        mismatch_text
+    );
+    let ceiling = CeilingId::from_bytes([0xcd; 32]);
+    let ceiling_refusal = |writers| ApplyError::CeilingUnaccepted {
+        old: ceiling,
+        proposed: ceiling,
+        added: Vec::new(),
+        writers,
+    };
+    let ceiling_text = format!(
+        "accept the proposed standing ceiling with --accept-ceiling {}",
+        ceiling.to_hex()
+    );
+    assert_eq!(ceiling_refusal(None).to_string(), ceiling_text);
+    assert_eq!(
+        ceiling_refusal(Some(Box::new(two))).to_string(),
+        format!(
+            "{ceiling_text}; also accept the new writing exports with --accept-writers {hex}: \
+             purge: new → writer; title: reader → writer"
+        )
+    );
+    assert_eq!(
+        ceiling_refusal(Some(Box::new(mismatch))).to_string(),
+        format!("{ceiling_text}; also {mismatch_text}")
+    );
+    assert_eq!(
+        ContractChanged {
+            changed: ChangedFact::LegacyBinding
+        }
+        .to_string(),
+        "an earlier Marrow toolchain recorded the store's binding without effect classes; the \
+         current binding was not changed. Adopt the new program with `marrow apply`, naming \
+         the store's active program as OLD"
+    );
+}
+
 fn sparse_images() -> (Vec<u8>, Vec<u8>) {
     let source = format!(
         "{SOURCE}\npub fn setValue(n: int, v: int) {{ transaction {{ ^counters[n] = Counter(value: v) }} }}\n"

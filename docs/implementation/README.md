@@ -170,9 +170,11 @@ sequentially, then calls lifecycle apply once. Lifecycle compares the retained
 verified graphs, including each stored struct and payload leaf's name through
 `marrow-image`'s `ValueShapeComparison`, and names the first unsupported change as
 an `UnsupportedChange`, which the runner writes as the receipt's `reason`. It then
-extends the accepted physical map and standing ceiling, audits OLD read-only, and
-publishes through the existing metadata owner. Receipt delivery is fallible and
-retains the known outcome in a best-effort diagnostic.
+settles the export-class transition, requiring the owner's exact `ClassDeltaId`
+when an export widens to writer, extends the accepted physical map and standing
+ceiling, audits OLD read-only, and publishes through the existing metadata owner.
+Receipt delivery is fallible and retains the known outcome in a best-effort
+diagnostic.
 
 `marrow recover --store <dir>` shares companion dispatch with doctor through
 `cmd_store`. An explicit `--image` bypasses project capture and compilation;

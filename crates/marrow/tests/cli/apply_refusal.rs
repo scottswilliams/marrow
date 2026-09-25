@@ -6,9 +6,9 @@
 //! `marrow apply` with a typed reason. The store is left byte-for-byte as it was, and the
 //! old program still reads what it wrote.
 
-use std::path::{Path, PathBuf};
-
-use crate::common::{CliOutcome, deployment_image, stage_toolchain, staged_marrow_in, write};
+use crate::common::{
+    deployment_image, provision_with_runner, stage_toolchain, staged_marrow_in, write_project,
+};
 use marrow_test_support::{Scratch, store_files};
 
 const SOURCE: &str = r#"struct Pos {
@@ -46,60 +46,29 @@ const IDS: &str = "marrow ids v0\n\
      high-water 0\n\
      end\n";
 
-/// A project at `dir` holding `source` under the fixed ledger.
-fn project(dir: &Path, source: &str) -> PathBuf {
-    write(&dir.join("marrow.toml"), "edition = \"2026\"\n");
-    write(&dir.join("src/main.mw"), source);
-    write(&dir.join(".marrow/ids"), IDS);
-    dir.to_path_buf()
-}
-
-fn ok(outcome: CliOutcome, what: &str) -> CliOutcome {
-    assert!(
-        outcome.success(),
-        "{what}: {}{}",
-        outcome.stdout_text(),
-        outcome.stderr_text()
-    );
-    outcome
-}
-
 #[test]
 fn a_positional_leaf_swap_is_refused_and_the_old_binding_reads_back() {
     let toolchain = stage_toolchain();
     let toolchain = toolchain.path();
     let temp = Scratch::new("apply-refusal");
-    let old = project(&temp.path().join("old"), SOURCE);
-    let new = project(
+    let old = write_project(&temp.path().join("old"), SOURCE, IDS);
+    let new = write_project(
         &temp.path().join("new"),
         &SOURCE.replace("    x: int\n    y: int\n", "    y: int\n    x: int\n"),
+        IDS,
     );
     let store = temp.path().join("store");
     let store_arg = store.to_str().expect("store path");
 
     let old_image = deployment_image(toolchain, &old);
     let new_image = deployment_image(toolchain, &new);
-    let provision = std::process::Command::new(toolchain.join("marrow-runner"))
-        .args(["provision", "--image"])
-        .arg(&old_image)
-        .arg("--store")
-        .arg(&store)
-        .arg("--yes")
-        .output()
-        .expect("provision");
-    assert!(
-        provision.status.success(),
-        "{}",
-        String::from_utf8_lossy(&provision.stderr)
-    );
-    ok(
-        staged_marrow_in(
-            toolchain,
-            &old,
-            &["run", "main.put", "--store", store_arg, "--", "1", "7"],
-        ),
-        "put",
-    );
+    provision_with_runner(toolchain, &old_image, &store);
+    staged_marrow_in(
+        toolchain,
+        &old,
+        &["run", "main.put", "--store", store_arg, "--", "1", "7"],
+    )
+    .expect_success("put");
     let before = store_files(&store);
 
     let swapped = staged_marrow_in(
@@ -148,13 +117,11 @@ fn a_positional_leaf_swap_is_refused_and_the_old_binding_reads_back() {
         "a refused apply changes no store file"
     );
 
-    let read = ok(
-        staged_marrow_in(
-            toolchain,
-            &old,
-            &["run", "main.read", "--store", store_arg, "--", "1"],
-        ),
-        "old read",
-    );
+    let read = staged_marrow_in(
+        toolchain,
+        &old,
+        &["run", "main.read", "--store", store_arg, "--", "1"],
+    )
+    .expect_success("old read");
     assert_eq!(read.stdout_text(), "7\n");
 }
