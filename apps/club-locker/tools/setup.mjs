@@ -103,9 +103,19 @@ execFileSync("node", ["tools/stage.mjs"], { cwd: APP, stdio: "inherit" });
 console.log("\n5/5 verifying the deployment");
 execFileSync("node", ["gate/verify-deployment.mjs", "deploy"], { cwd: APP, stdio: "inherit" });
 
-if (!existsSync(join(APP, "node_modules", "electron", "dist"))) {
+const electronDist = join(APP, "node_modules", "electron", "dist");
+const electronBinary =
+  process.platform === "darwin"
+    ? join(electronDist, "Electron.app", "Contents", "MacOS", "Electron")
+    : process.platform === "win32"
+      ? join(electronDist, "electron.exe")
+      : join(electronDist, "electron");
+if (!existsSync(electronBinary)) {
   console.log("\nfetching the Electron binary (first run only)");
   execFileSync("node", [join("node_modules", "electron", "install.js")], { cwd: APP, stdio: "inherit" });
+  if (!existsSync(electronBinary)) {
+    fail(`Electron's installer completed without producing ${electronBinary}`);
+  }
 }
 
 console.log("\nready — launch with: npm start");
